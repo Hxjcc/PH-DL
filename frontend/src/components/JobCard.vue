@@ -793,8 +793,10 @@ async function downloadExportTxt() {
                 v-else-if="isAvatarValid(visual.avatars[0])"
                 :src="visual.avatars[0].avatarUrl"
                 :alt="visual.avatars[0].name"
+                width="40"
+                height="40"
                 class="w-10 h-10 rounded-full object-cover bg-secondary ring-1 ring-border/70 shadow-2xs"
-                loading="lazy"
+                decoding="sync"
                 referrerpolicy="no-referrer"
                 @error="markAvatarBroken(visual.avatars[0].avatarUrl)"
               />
@@ -823,11 +825,13 @@ async function downloadExportTxt() {
                     v-if="isAvatarValid(av)"
                     :src="av.avatarUrl"
                     :alt="av.name"
+                    width="24"
+                    height="24"
                     :class="[
                       'w-6 h-6 rounded-full object-cover bg-secondary ring-2 ring-card absolute',
                       idx === 0 ? 'top-0 left-0 z-10' : 'bottom-0 right-0',
                     ]"
-                    loading="lazy"
+                    decoding="sync"
                     referrerpolicy="no-referrer"
                     @error="markAvatarBroken(av.avatarUrl)"
                   />

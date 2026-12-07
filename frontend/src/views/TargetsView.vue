@@ -534,7 +534,96 @@ function targetInitial(t: TargetRecord) {
   return (name[0] || 'P').toUpperCase()
 }
 
+const MAX_WARMED_AVATARS = 120
+const warmedAvatars = new Map<string, HTMLImageElement>()
+let avatarWarmHandle: number | null = null
+let avatarWarmUsesIdle = false
+
+function cancelAvatarWarmSchedule() {
+  if (avatarWarmHandle === null) return
+  if (avatarWarmUsesIdle && typeof window !== 'undefined' && typeof window.cancelIdleCallback === 'function') {
+    window.cancelIdleCallback(avatarWarmHandle)
+  } else {
+    clearTimeout(avatarWarmHandle)
+  }
+  avatarWarmHandle = null
+  avatarWarmUsesIdle = false
+}
+
+function warmAvatarUrl(url: string | null | undefined) {
+  if (typeof Image === 'undefined') return
+  const src = String(url || '').trim()
+  if (!src) return
+  const existing = warmedAvatars.get(src)
+  if (existing) {
+    warmedAvatars.delete(src)
+    warmedAvatars.set(src, existing)
+    return
+  }
+  const img = new Image()
+  img.referrerPolicy = 'no-referrer'
+  img.decoding = 'async'
+  img.onerror = () => {
+    if (warmedAvatars.get(src) === img) warmedAvatars.delete(src)
+  }
+  img.src = src
+  if (typeof img.decode === 'function') {
+    void img.decode().catch(() => {})
+  }
+  warmedAvatars.set(src, img)
+  while (warmedAvatars.size > MAX_WARMED_AVATARS) {
+    const oldest = warmedAvatars.keys().next().value
+    if (!oldest) break
+    warmedAvatars.delete(oldest)
+  }
+}
+
+function warmTargetPageAvatars(page: number) {
+  const size = pageSize.value
+  if (size <= 0 || size > 48 || page < 1 || page > totalPages.value) return
+  const start = (page - 1) * size
+  const slice = filteredTargets.value.slice(start, start + size)
+  for (const t of slice) {
+    if (t.avatar_url) warmAvatarUrl(t.avatar_url)
+  }
+}
+
+function isDeferredTargetCard(idx: number) {
+  return pagedTargets.value.length > 48 && idx >= 36
+}
+
+watch(
+  pagedTargets,
+  (list) => {
+    cancelAvatarWarmSchedule()
+    if (list.length === 0) return
+    // Pin visible page avatars in Blink's in-memory image cache so revisiting pages or toggling
+    // grid/table views renders cached bitmaps synchronously without a 1-frame gray flash.
+    const immediateLimit = Math.min(list.length, 48)
+    for (let i = 0; i < immediateLimit; i++) {
+      if (list[i]?.avatar_url) warmAvatarUrl(list[i].avatar_url)
+    }
+    if (pageSize.value <= 0 || pageSize.value > 48 || totalPages.value <= 1) return
+    const page = currentPage.value
+    const run = () => {
+      avatarWarmHandle = null
+      avatarWarmUsesIdle = false
+      warmTargetPageAvatars(page + 1)
+      warmTargetPageAvatars(page - 1)
+    }
+    if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
+      avatarWarmUsesIdle = true
+      avatarWarmHandle = window.requestIdleCallback(run, { timeout: 600 })
+    } else if (typeof window !== 'undefined') {
+      avatarWarmUsesIdle = false
+      avatarWarmHandle = window.setTimeout(run, 120)
+    }
+  },
+  { immediate: true },
+)
+
 function handleAvatarError(t: TargetRecord) {
+  if (t.avatar_url) warmedAvatars.delete(t.avatar_url)
   t.avatar_url = ''
 }
 
@@ -601,6 +690,7 @@ onActivated(() => {
 function clearLoadingTimer() {
   if (loadingTimer !== null) clearTimeout(loadingTimer)
   cancelTargetHistoryPrefetchTimer()
+  cancelAvatarWarmSchedule()
   loading.value = false
 }
 
@@ -611,7 +701,10 @@ onDeactivated(() => {
   editModalOpen.value = false
   subsModalOpen.value = false
 })
-onUnmounted(clearLoadingTimer)
+onUnmounted(() => {
+  clearLoadingTimer()
+  warmedAvatars.clear()
+})
 
 async function saveSchedule() {
   if (!schedule.time) return false
@@ -1124,7 +1217,7 @@ async function handleDelete(t: TargetRecord) {
           :key="t.id"
           :class="[
             'group p-4 sm:p-5 flex flex-col justify-between gap-3 sm:gap-4 transition-all duration-200 hover:border-brand/35',
-            idx >= 12 && 'cv-deferred-target-card',
+            isDeferredTargetCard(idx) && 'cv-deferred-target-card',
           ]"
         >
           <!-- Card Top Row: Status Pill + Enable Switch -->
@@ -1161,8 +1254,11 @@ async function handleDelete(t: TargetRecord) {
                 v-if="t.avatar_url"
                 :src="t.avatar_url"
                 :alt="targetDisplayName(t)"
+                width="44"
+                height="44"
                 class="w-11 h-11 rounded-full object-cover shrink-0 shadow-xs bg-secondary ring-1 ring-border/60"
-                loading="lazy"
+                :loading="isDeferredTargetCard(idx) ? 'lazy' : 'eager'"
+                :decoding="isDeferredTargetCard(idx) ? 'async' : 'sync'"
                 referrerpolicy="no-referrer"
                 @error="handleAvatarError(t)"
               />
@@ -1308,7 +1404,7 @@ async function handleDelete(t: TargetRecord) {
             </thead>
             <tbody class="divide-y divide-border">
               <tr
-                v-for="t in pagedTargets"
+                v-for="(t, idx) in pagedTargets"
                 :key="t.id"
                 class="hover:bg-accent/50 transition-colors"
               >
@@ -1321,8 +1417,11 @@ async function handleDelete(t: TargetRecord) {
                       v-if="t.avatar_url"
                       :src="t.avatar_url"
                       :alt="targetDisplayName(t)"
+                      width="32"
+                      height="32"
                       class="w-8 h-8 rounded-full object-cover shrink-0 bg-secondary ring-1 ring-border/60"
-                      loading="lazy"
+                      :loading="isDeferredTargetCard(idx) ? 'lazy' : 'eager'"
+                      :decoding="isDeferredTargetCard(idx) ? 'async' : 'sync'"
                       referrerpolicy="no-referrer"
                       @error="handleAvatarError(t)"
                     />
@@ -1452,6 +1551,7 @@ async function handleDelete(t: TargetRecord) {
             variant="outline"
             size="xs"
             :disabled="currentPage <= 1"
+            @pointerenter="warmTargetPageAvatars(currentPage - 1)"
             @click="goTargetPage(currentPage - 1)"
           >
             <ChevronLeft class="w-3.5 h-3.5" />
@@ -1461,6 +1561,7 @@ async function handleDelete(t: TargetRecord) {
             variant="outline"
             size="xs"
             :disabled="currentPage >= totalPages"
+            @pointerenter="warmTargetPageAvatars(currentPage + 1)"
             @click="goTargetPage(currentPage + 1)"
           >
             下一页
