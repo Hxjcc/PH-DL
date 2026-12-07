@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch, type ComponentPublicInstance } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   Download,
@@ -36,6 +36,79 @@ const mobileOpen = ref(false)
 const headerAvatarBroken = ref(false)
 const loggingOut = ref(false)
 
+const navContainerRef = ref<HTMLElement | null>(null)
+const navItemEls = new Map<string, HTMLElement>()
+const navPill = reactive({
+  visible: false,
+  animate: false,
+  top: 0,
+  height: 36,
+})
+let collapseTrackRaf = 0
+let navResizeObserver: ResizeObserver | null = null
+
+function setNavItemRef(name: string, el: Element | ComponentPublicInstance | null) {
+  const dom =
+    el instanceof HTMLElement
+      ? el
+      : el && '$el' in el && el.$el instanceof HTMLElement
+        ? el.$el
+        : null
+  if (dom) navItemEls.set(name, dom)
+  else navItemEls.delete(name)
+}
+
+function stopCollapseTrack() {
+  if (collapseTrackRaf) {
+    cancelAnimationFrame(collapseTrackRaf)
+    collapseTrackRaf = 0
+  }
+}
+
+function syncNavPill(animate: boolean) {
+  const container = navContainerRef.value
+  const activeName = typeof route.name === 'string' ? route.name : ''
+  const target = activeName ? navItemEls.get(activeName) : undefined
+  if (!container || !target) {
+    navPill.visible = false
+    return
+  }
+  const cRect = container.getBoundingClientRect()
+  const tRect = target.getBoundingClientRect()
+  if (cRect.height === 0 || tRect.height === 0) return
+  const wasVisible = navPill.visible
+  navPill.animate = animate && wasVisible
+  navPill.top = Math.round(tRect.top - cRect.top + container.scrollTop)
+  navPill.height = Math.round(tRect.height)
+  navPill.visible = true
+}
+
+function trackNavPillDuringCollapse() {
+  stopCollapseTrack()
+  const deadline = performance.now() + 260
+  const tick = () => {
+    syncNavPill(false)
+    if (performance.now() < deadline) {
+      collapseTrackRaf = requestAnimationFrame(tick)
+    } else {
+      collapseTrackRaf = 0
+    }
+  }
+  collapseTrackRaf = requestAnimationFrame(tick)
+}
+
+watch(
+  () => route.name,
+  () => {
+    stopCollapseTrack()
+    nextTick(() => syncNavPill(true))
+  }
+)
+
+watch(collapsed, () => {
+  trackNavPillDuringCollapse()
+})
+
 watch(
   () => store.accountAvatarUrl,
   () => {
@@ -56,6 +129,9 @@ watch(mobileOpen, (open) => {
 })
 
 onBeforeUnmount(() => {
+  stopCollapseTrack()
+  navResizeObserver?.disconnect()
+  navResizeObserver = null
   if (typeof document !== 'undefined') {
     document.body.style.overflow = ''
   }
@@ -140,6 +216,13 @@ onMounted(() => {
   if (!store.overviewLoaded && !store.hydratedFromCache) {
     store.refreshOverview()
   }
+  nextTick(() => syncNavPill(false))
+  if (typeof ResizeObserver !== 'undefined' && navContainerRef.value) {
+    navResizeObserver = new ResizeObserver(() => {
+      if (!collapseTrackRaf) syncNavPill(false)
+    })
+    navResizeObserver.observe(navContainerRef.value)
+  }
 })
 </script>
 
@@ -170,73 +253,110 @@ onMounted(() => {
 
       <!-- Grouped Navigation -->
       <div
-        :class="[
-          'flex-1 overflow-y-auto overflow-x-hidden px-3.5 py-3 transition-all duration-200',
-          collapsed ? 'space-y-1' : 'space-y-4',
-        ]"
+        ref="navContainerRef"
+        class="relative flex-1 overflow-y-auto overflow-x-hidden px-3.5 py-3"
       >
-        <div v-for="(group, groupIdx) in navGroups" :key="group.label" class="space-y-1">
-          <div
-            v-if="groupIdx > 0"
+        <div
+          v-if="navPill.visible"
+          aria-hidden="true"
+          :class="[
+            'pointer-events-none absolute left-3.5 right-3.5 top-0 z-0 rounded-md bg-secondary',
+            navPill.animate
+              ? 'transition-[transform,opacity,box-shadow] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none'
+              : 'transition-none',
+            collapsed ? 'ring-1 ring-border/80 shadow-2xs' : '',
+          ]"
+          :style="{
+            height: `${navPill.height}px`,
+            transform: `translate3d(0, ${navPill.top}px, 0)`,
+          }"
+        >
+          <span
             :class="[
-              'mx-1.5 bg-border/80 transition-all duration-200',
-              collapsed ? 'my-2 h-px opacity-100' : 'my-0 h-0 opacity-0',
+              'absolute left-0 top-2.5 bottom-2.5 w-[3px] rounded-r-full bg-brand transition-[opacity,transform] duration-150',
+              collapsed ? 'opacity-0 scale-y-0' : 'opacity-100 scale-y-100',
             ]"
           />
-          <div
-            :class="[
-              'px-2.5 flex items-center text-[11px] font-semibold uppercase tracking-wider text-muted-foreground/80 whitespace-nowrap overflow-hidden transition-all duration-200',
-              collapsed ? 'h-0 opacity-0' : 'h-6 opacity-100 delay-75',
-            ]"
-          >
-            {{ group.label }}
+        </div>
+        <div
+          :class="[
+            'relative z-10 transition-all duration-200',
+            collapsed ? 'space-y-1' : 'space-y-4',
+          ]"
+        >
+          <div v-for="(group, groupIdx) in navGroups" :key="group.label" class="space-y-1">
+            <div
+              v-if="groupIdx > 0"
+              :class="[
+                'mx-1.5 bg-border/80 transition-all duration-200',
+                collapsed ? 'my-2 h-px opacity-100' : 'my-0 h-0 opacity-0',
+              ]"
+            />
+            <div
+              :class="[
+                'px-2.5 flex items-center text-[11px] font-semibold uppercase tracking-wider text-muted-foreground/80 whitespace-nowrap overflow-hidden transition-all duration-200',
+                collapsed ? 'h-0 opacity-0' : 'h-6 opacity-100 delay-75',
+              ]"
+            >
+              {{ group.label }}
+            </div>
+            <RouterLink
+              v-for="item in group.items"
+              :key="item.name"
+              :ref="(el) => setNavItemRef(item.name, el)"
+              :to="item.path"
+              :title="collapsed ? item.label : undefined"
+              :class="[
+                'group relative flex items-center h-9 px-2.5 gap-2.5 rounded-md text-[13px] whitespace-nowrap overflow-hidden transition-colors duration-150 no-underline',
+                route.name === item.name
+                  ? [
+                      'text-foreground font-medium',
+                      !navPill.visible ? 'bg-secondary' : '',
+                      !navPill.visible && collapsed ? 'ring-1 ring-border/80 shadow-2xs' : '',
+                    ]
+                  : 'text-muted-foreground hover:text-foreground',
+              ]"
+            >
+              <span
+                v-if="route.name !== item.name"
+                aria-hidden="true"
+                class="pointer-events-none absolute inset-0 rounded-md bg-accent/80 opacity-0 transition-[opacity,transform] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] group-hover:opacity-100 group-active:scale-[0.98] motion-reduce:transition-none motion-reduce:group-active:scale-100"
+              />
+              <span
+                v-if="route.name === item.name && !navPill.visible"
+                :class="[
+                  'absolute left-0 top-2.5 bottom-2.5 w-[3px] rounded-r-full bg-brand transition-[opacity,transform] duration-150',
+                  collapsed ? 'opacity-0 scale-y-0' : 'opacity-100 scale-y-100',
+                ]"
+              />
+              <component
+                :is="item.icon"
+                :class="[
+                  'relative z-10 w-4 h-4 shrink-0 transition-[color,transform] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] group-active:scale-90 motion-reduce:transition-none motion-reduce:group-active:scale-100',
+                  route.name === item.name ? 'text-brand' : '',
+                ]"
+              />
+              <span
+                :class="[
+                  'relative z-10 flex-1 truncate transition-opacity duration-150',
+                  collapsed ? 'opacity-0 pointer-events-none' : 'opacity-100 delay-75',
+                ]"
+              >
+                {{ item.label }}
+              </span>
+              <span
+                v-if="item.name === 'jobs' && activeJobCount > 0"
+                :class="[
+                  'shrink-0 bg-brand text-brand-foreground transition-opacity duration-150',
+                  collapsed
+                    ? 'absolute z-10 top-1.5 right-1.5 w-1.5 h-1.5 rounded-full status-dot-glow-brand animate-pulse'
+                    : 'relative z-10 min-w-[18px] h-[18px] px-1 rounded-full text-[10px] font-semibold tabular-nums flex items-center justify-center',
+                ]"
+              >
+                {{ collapsed ? '' : activeJobCount }}
+              </span>
+            </RouterLink>
           </div>
-          <RouterLink
-            v-for="item in group.items"
-            :key="item.name"
-            :to="item.path"
-            :title="collapsed ? item.label : undefined"
-            :class="[
-              'group relative flex items-center h-9 px-2.5 gap-2.5 rounded-md text-[13px] whitespace-nowrap overflow-hidden transition-colors duration-100 no-underline',
-              route.name === item.name
-                ? [
-                    'bg-secondary text-foreground font-medium',
-                    collapsed ? 'ring-1 ring-border/80 shadow-2xs' : '',
-                  ]
-                : 'text-muted-foreground hover:text-foreground hover:bg-accent/80',
-            ]"
-          >
-            <span
-              v-if="route.name === item.name"
-              :class="[
-                'absolute left-0 top-2.5 bottom-2.5 w-[3px] rounded-r-full bg-brand transition-[opacity,transform] duration-150',
-                collapsed ? 'opacity-0 scale-y-0' : 'opacity-100 scale-y-100',
-              ]"
-            />
-            <component
-              :is="item.icon"
-              :class="['w-4 h-4 shrink-0', route.name === item.name ? 'text-brand' : '']"
-            />
-            <span
-              :class="[
-                'flex-1 truncate transition-opacity duration-150',
-                collapsed ? 'opacity-0 pointer-events-none' : 'opacity-100 delay-75',
-              ]"
-            >
-              {{ item.label }}
-            </span>
-            <span
-              v-if="item.name === 'jobs' && activeJobCount > 0"
-              :class="[
-                'shrink-0 bg-brand text-brand-foreground transition-opacity duration-150',
-                collapsed
-                  ? 'absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full status-dot-glow-brand animate-pulse'
-                  : 'min-w-[18px] h-[18px] px-1 rounded-full text-[10px] font-semibold tabular-nums flex items-center justify-center',
-              ]"
-            >
-              {{ collapsed ? '' : activeJobCount }}
-            </span>
-          </RouterLink>
         </div>
       </div>
 
