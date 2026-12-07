@@ -1,4 +1,4 @@
-import { onBeforeUnmount, watch, type Ref } from 'vue'
+import { onBeforeUnmount, onDeactivated, watch, type Ref } from 'vue'
 
 export function useCloseOnExternalScroll(open: Ref<boolean>, thresholdPx = 4) {
   let active = false
@@ -52,5 +52,9 @@ export function useCloseOnExternalScroll(open: Ref<boolean>, thresholdPx = 4) {
     { immediate: true }
   )
 
+  onDeactivated(() => {
+    open.value = false
+    detach()
+  })
   onBeforeUnmount(detach)
 }

@@ -43,10 +43,12 @@ let Player: typeof Artplayer | null = null
 let HlsCtor: typeof Hls | null = null
 let hlsClient: Hls | null = null
 let controller: AbortController | null = null
+let statusProbe: AbortController | null = null
 let timer: ReturnType<typeof setTimeout> | null = null
 let bufferTimer: ReturnType<typeof setTimeout> | null = null
 let attempt = 0
 let closed = false
+let renewedAutomatically = false
 let resume = { time: 0, playing: true, rate: 1, muted: false, volume: 0.8 }
 
 function snapshot() {
@@ -64,6 +66,8 @@ function snapshot() {
 function releasePlayer() {
   if (timer !== null) clearTimeout(timer)
   timer = null
+  statusProbe?.abort()
+  statusProbe = null
   stopBuffering()
   fullscreenTarget.value = null
   const instance = player
@@ -108,10 +112,33 @@ function connect(index: number, previous: typeof resume) {
   error.value = ''
 
   const isCurrent = () => id === attempt && !closed
-  function failed() {
+  function failed(status?: number) {
     if (!isCurrent()) return
+    if (status === 410 && !renewedAutomatically) {
+      renewedAutomatically = true
+      void loadSources(true)
+      return
+    }
     resume = snapshot()
     showError('视频暂时无法加载，请重试。')
+  }
+
+  function checkMediaError() {
+    if (!isCurrent() || statusProbe) return
+    if (renewedAutomatically) {
+      failed()
+      return
+    }
+    // HTMLMediaElement errors do not include the HTTP response status.
+    const probe = new AbortController()
+    statusProbe = probe
+    const deadline = setTimeout(() => probe.abort(), 5000)
+    void api.playbackRelayStatus(source.relay_url, sourceFormat.value, probe.signal)
+      .then(failed, () => failed())
+      .finally(() => {
+        clearTimeout(deadline)
+        if (statusProbe === probe) statusProbe = null
+      })
   }
 
   timer = setTimeout(failed, 35_000)
@@ -158,13 +185,19 @@ function connect(index: number, previous: typeof resume) {
             hls.loadSource(url)
             hls.attachMedia(video)
             hls.on(Hls.Events.ERROR, (_evt, data) => {
-              if (!isCurrent() || !data?.fatal) return
+              if (!isCurrent() || !data) return
+              const status = data.response?.code
+              if (status === 410 && !renewedAutomatically) {
+                queueMicrotask(() => failed(status))
+                return
+              }
+              if (!data.fatal) return
               if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecoveryTries < 2) {
                 mediaRecoveryTries += 1
                 hls.recoverMediaError()
                 return
               }
-              queueMicrotask(failed)
+              queueMicrotask(() => failed(status))
             })
           } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
             video.src = url
@@ -211,7 +244,7 @@ function connect(index: number, previous: typeof resume) {
     for (const event of ['canplay', 'playing', 'seeked', 'pause', 'ended']) {
       instance.on(`video:${event}`, onPlayable)
     }
-    instance.on('video:error', () => queueMicrotask(failed))
+    instance.on('video:error', () => queueMicrotask(checkMediaError))
   } catch {
     if (isCurrent()) showError('播放器初始化失败，请重试。')
   }
@@ -223,7 +256,8 @@ function syncFullscreen() {
   fullscreenTarget.value = element && mountPoint.value?.contains(element) && element.tagName !== 'VIDEO' ? element : null
 }
 
-async function loadSources() {
+async function loadSources(automatic = false) {
+  if (!automatic) renewedAutomatically = false
   const previous = snapshot()
   const previousQuality = sources.value[activeIndex.value]?.quality
   resume = previous

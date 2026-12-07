@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { getErrorMessage } from '../utils/errors'
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onDeactivated, ref, watch } from 'vue'
 import { Search, Check, RefreshCw, UserRound, Camera } from 'lucide-vue-next'
 import { useAppStore } from '../stores/app'
 import type { SiteKey, SubscriptionItem, TargetRecord } from '../types/api'
@@ -51,6 +51,7 @@ const fetchedAt = ref(0)
 const fromCache = ref(false)
 const failedAvatarUrls = ref(new Set<string>())
 let requestVersion = 0
+let subscriptionRequest: AbortController | null = null
 
 const SITE_OPTIONS = [
   { value: 'pornhub', label: 'PornHub', dot: 'bg-[#ff9000]' },
@@ -176,8 +177,16 @@ function handleOpenAutoFocus(event: Event) {
   focusSearch()
 }
 
+function cancelSubscriptionRequest() {
+  requestVersion++
+  subscriptionRequest?.abort()
+  subscriptionRequest = null
+  loading.value = false
+}
+
 async function loadSubs(force = false) {
-  const version = ++requestVersion
+  cancelSubscriptionRequest()
+  const version = requestVersion
   const targetSite = activeSite.value
   error.value = ''
   const cached = !force && store.getCachedSubscriptions(sourceUser.value, targetSite)
@@ -190,9 +199,11 @@ async function loadSubs(force = false) {
     await focusSearch()
     return
   }
+  const request = new AbortController()
+  subscriptionRequest = request
   loading.value = true
   try {
-    const res = await store.loadSubscriptions(sourceUser.value, force, targetSite)
+    const res = await store.loadSubscriptions(sourceUser.value, force, targetSite, request.signal)
     if (version !== requestVersion || !props.open || activeSite.value !== targetSite) return
     items.value = res.subscriptions
     const availableKeys = new Set(res.subscriptions.map(subKey))
@@ -205,7 +216,10 @@ async function loadSubs(force = false) {
   } catch (err: unknown) {
     if (version === requestVersion) error.value = getErrorMessage(err, '获取订阅列表失败')
   } finally {
-    if (version === requestVersion) loading.value = false
+    if (subscriptionRequest === request) {
+      subscriptionRequest = null
+      loading.value = false
+    }
   }
 }
 
@@ -238,10 +252,12 @@ watch(() => props.open, (isOpen) => {
     if (store.targetsCache === null) store.ensureTargets()
     loadSubs()
   } else {
-    requestVersion++
-    loading.value = false
+    cancelSubscriptionRequest()
   }
 })
+
+onDeactivated(cancelSubscriptionRequest)
+onBeforeUnmount(cancelSubscriptionRequest)
 
 async function handleAvatarPicked(event: Event) {
   const input = event.target as HTMLInputElement

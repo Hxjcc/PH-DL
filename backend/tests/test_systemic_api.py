@@ -5,6 +5,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
@@ -139,10 +140,10 @@ async def test_history_delete_keeps_file_while_a_download_is_publishing_its_ledg
     await repo.update_job(job["id"], status="running")
     await repo.add_job_items_batch(job["id"], [{"viewkey": "vkey", "status": "downloading"}])
 
-    result = await videos.delete_video_record("vkey", True, SimpleNamespace(
-        env=env, repo=repo, events=manager.events,
-    ))
-    assert result["deleted"] and not result["deleted_local_file"]
+    with pytest.raises(HTTPException) as rejected:
+        await videos.delete_video_record("vkey", True, SimpleNamespace(env=env, repo=repo, events=manager.events))
+    assert rejected.value.status_code == 409
+    assert (await repo.get_video("vkey"))["local_path"] == str(path)
     assert path.read_bytes() == b"remuxed file from the current job"
 
 

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from typing import Dict, List, Tuple
+from urllib.parse import quote, urlparse
 
 import aiohttp
 
-from ..config import RuntimeSettings
+from ..config import RuntimeSettings, normalize_serverchan_api_url
 from .http_proxy import create_aiohttp_connector, effective_request_proxy
 
 
@@ -22,8 +23,13 @@ async def send_serverchan(
     if not (settings.serverchan_send_key or "").strip():
         return False, "未配置 ServerChan SendKey"
 
-    api_url = f"{settings.serverchan_api_url.rstrip('/')}/{settings.serverchan_send_key.strip()}.send"
-    is_turbo = "sctapi.ftqq.com" in api_url
+    try:
+        base = normalize_serverchan_api_url(settings.serverchan_api_url)
+    except ValueError as err:
+        return False, str(err)
+    key = quote(settings.serverchan_send_key.strip(), safe="")
+    api_url = f"{base}/{key}.send"
+    is_turbo = urlparse(api_url).hostname == "sctapi.ftqq.com"
     payload = {"title": title, "desp": content.replace("\n", "\n\n")}
 
     try:

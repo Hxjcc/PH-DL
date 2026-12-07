@@ -282,6 +282,36 @@ MIGRATIONS: list[tuple[int, list[str]]] = [
                     WHERE d.survivor = t.id AND other.preferred_quality != '' ORDER BY other.id LIMIT 1
                 ), '')
                 WHERE t.id IN (SELECT survivor FROM duplicate_targets);""",
+            """WITH group_members(survivor, id) AS (
+                    SELECT survivor, id FROM duplicate_targets
+                    UNION SELECT survivor, survivor FROM duplicate_targets
+                ), latest_dates AS (
+                    SELECT m.survivor, MAX(NULLIF(t.today_new_date, '')) AS day
+                    FROM group_members m JOIN targets t ON t.id = m.id
+                    GROUP BY m.survivor
+                ), day_members AS (
+                    SELECT m.survivor, t.id, t.today_new_count, t.today_new_viewkeys
+                    FROM group_members m JOIN targets t ON t.id = m.id
+                    JOIN latest_dates d ON d.survivor = m.survivor AND d.day = t.today_new_date
+                ), day_keys AS (
+                    SELECT DISTINCT m.survivor, m.id, TRIM(k.value) AS viewkey
+                    FROM day_members m, json_each(CASE WHEN json_valid(m.today_new_viewkeys)
+                        THEN m.today_new_viewkeys ELSE '[]' END) k
+                    WHERE k.type = 'text' AND TRIM(k.value) != ''
+                ), distinct_keys AS (
+                    SELECT DISTINCT survivor, viewkey FROM day_keys ORDER BY survivor, viewkey
+                ), untracked_counts AS (
+                    SELECT m.survivor, SUM(MAX(0, m.today_new_count - (
+                        SELECT COUNT(*) FROM day_keys k WHERE k.id = m.id
+                    ))) AS count
+                    FROM day_members m GROUP BY m.survivor
+                )
+                UPDATE targets AS t SET
+                    today_new_date = d.day,
+                    today_new_count = u.count + (SELECT COUNT(*) FROM distinct_keys k WHERE k.survivor = t.id),
+                    today_new_viewkeys = (SELECT json_group_array(k.viewkey) FROM distinct_keys k WHERE k.survivor = t.id)
+                FROM latest_dates d JOIN untracked_counts u ON u.survivor = d.survivor
+                WHERE t.id = d.survivor;""",
             """UPDATE jobs SET params_json = json_set(params_json, '$.target_id', d.survivor)
                 FROM duplicate_targets d
                 WHERE d.id = CASE WHEN json_valid(params_json) THEN json_extract(params_json, '$.target_id') END;""",

@@ -45,6 +45,8 @@ _HLS_URI_ATTR_RE = re.compile(r'URI="([^"]+)"')
 _MAX_PLAYLIST_BYTES = 4 * 1024 * 1024
 _MAX_HLS_ASSETS = 6_000
 _MAX_PLAYBACK_SESSIONS = 32
+_PLAYBACK_IDLE_SECONDS = 30 * 60
+_PLAYBACK_MAX_SECONDS = 4 * 60 * 60
 _MAX_SOCKS_CLIENTS = 2
 NO_CACHE = {"Cache-Control": "private, no-store"}
 
@@ -105,6 +107,7 @@ class _Playback:
     hls_asset_bytes: int = 0
     hls_asset_urls: dict[int, list[str]] = field(default_factory=dict)
     hls_asset_index: dict[int, dict[str, int]] = field(default_factory=dict)
+    absolute_expires_at: float = float("inf")
 
     def register_hls_asset(self, index: int, url: str) -> int:
         idx_map = self.hls_asset_index.setdefault(index, {})
@@ -281,8 +284,8 @@ class PlaybackService:
         entry = _Playback(
             viewkey=viewkey, sources=tuple(sources.values()),
             referer=detail.referer_url if is_site_url(detail.referer_url, site) else page,
-            cookie=cookie, proxy_url=settings.normalized_proxy, expires_at=now + 30 * 60,
-            format=selected_format, site=site,
+            cookie=cookie, proxy_url=settings.normalized_proxy, expires_at=now + _PLAYBACK_IDLE_SECONDS,
+            format=selected_format, site=site, absolute_expires_at=now + _PLAYBACK_MAX_SECONDS,
         )
         self._sessions[ticket] = entry
         while len(self._sessions) > _MAX_PLAYBACK_SESSIONS:
@@ -307,10 +310,13 @@ class PlaybackService:
             del self._sessions[key]
 
     def _session(self, viewkey: str, ticket: str) -> _Playback:
-        self._prune_expired_sessions(time.monotonic())
+        now = time.monotonic()
+        self._prune_expired_sessions(now)
         entry = self._sessions.get(ticket)
         if not entry or entry.viewkey != viewkey:
             raise HTTPException(410, "播放地址已失效，请重新获取")
+        entry.expires_at = min(now + _PLAYBACK_IDLE_SECONDS, entry.absolute_expires_at)
+        self._sessions.move_to_end(ticket)
         return entry
 
     async def stream(self, viewkey: str, ticket: str, index: int, byte_range: Optional[str]) -> Response:

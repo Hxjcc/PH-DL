@@ -37,6 +37,34 @@ _BENIGN_COOKIE_VALUES = frozenset(
     }
 )
 
+
+def parse_hhmm(time_str: str) -> Optional[Tuple[int, int]]:
+    match = re.fullmatch(r"([0-9]{1,2}):([0-9]{1,2})", (time_str or "").strip())
+    if match:
+        hour, minute = map(int, match.groups())
+        if hour < 24 and minute < 60:
+            return hour, minute
+    return None
+
+
+def normalize_serverchan_api_url(raw_url: str) -> str:
+    url = raw_url.strip().rstrip("/")
+    try:
+        parsed = urlsplit(url)
+        host = parsed.hostname or ""
+        official = host in {"sctapi.ftqq.com", "sc.ftqq.com"} or bool(re.fullmatch(
+            r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+push\.ft07\.com", host,
+        ))
+        if (
+            url and not re.search(r"[\s\x00-\x1f\x7f\\]", url)
+            and parsed.scheme == "https" and official and parsed.port in {None, 443}
+            and parsed.username is None and parsed.password is None and "?" not in url and "#" not in url
+        ):
+            return url
+    except ValueError:
+        pass
+    raise ValueError("serverchan_api_url 必须是官方 ServerChan HTTPS 地址")
+
 SENSITIVE_RUNTIME_FIELDS = frozenset(
     {
         "ph_password",
@@ -319,6 +347,15 @@ class RuntimeSettings(BaseModel):
             raise ValueError("重试基础退避（retry_delay_base）不能大于最大退避（retry_delay_max）")
         return self
 
+    @model_validator(mode="after")
+    def _validate_schedule(self) -> "RuntimeSettings":
+        time = self.schedule_time.strip()
+        parsed = parse_hhmm(time)
+        if parsed is None and (time or self.schedule_enabled):
+            raise ValueError("定时追更时间必须使用有效的 HH:MM 格式，启用时不能为空")
+        self.schedule_time = f"{parsed[0]:02d}:{parsed[1]:02d}" if parsed else ""
+        return self
+
     @property
     def normalized_proxy(self) -> Optional[str]:
         p = (self.proxy_url or "").strip()
@@ -418,4 +455,15 @@ class RuntimeSettings(BaseModel):
                 current["selectors"] = merged_sel
             else:
                 current[key] = value
-        return RuntimeSettings.model_validate(current)
+        updated = RuntimeSettings.model_validate(current)
+        if "serverchan_api_url" in patch and patch["serverchan_api_url"] != REDACTED_PLACEHOLDER:
+            updated.serverchan_api_url = normalize_serverchan_api_url(updated.serverchan_api_url)
+            try:
+                old_host = urlsplit(self.serverchan_api_url).hostname
+            except ValueError:
+                old_host = None
+            new_key = patch.get("serverchan_send_key")
+            if (urlsplit(updated.serverchan_api_url).hostname != old_host and updated.serverchan_send_key.strip()
+                    and (not isinstance(new_key, str) or new_key.strip() in {"", REDACTED_PLACEHOLDER})):
+                raise ValueError("修改 ServerChan 主机时请重新填写 SendKey，或清空原 SendKey")
+        return updated

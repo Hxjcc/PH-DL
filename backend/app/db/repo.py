@@ -10,7 +10,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 import aiosqlite
 
-from ..config import RuntimeSettings
+from ..config import RuntimeSettings, parse_hhmm
 from ..parsers.video import build_video_page_url
 from ..redaction import redact_diagnostic
 from .database import Database
@@ -103,6 +103,10 @@ def _parse_iso_utc(raw: Optional[str]) -> Optional[datetime]:
         return None
 
 
+def video_page_for_total(page: int, page_size: int, total: int) -> int:
+    return min(page, (total + page_size - 1) // page_size) if total > 0 else page
+
+
 class Repository:
     def __init__(self, db: Database, *, rclone_bin: str = "rclone") -> None:
         self.db = db
@@ -145,6 +149,10 @@ class Repository:
             data = json.loads(row["value_json"])
             if isinstance(data, dict):
                 data["rclone_bin"] = self._rclone_bin
+                # Preserve other settings when loading an invalid schedule saved by an older API.
+                if "schedule_time" in data and not parse_hhmm(str(data["schedule_time"] or "")):
+                    data["schedule_enabled"] = False
+                    data["schedule_time"] = ""
                 # Safely normalize any legacy stored range inversions without dropping settings on upgrade.
                 if "page_delay_min" in data and "page_delay_max" in data:
                     try:
@@ -1219,7 +1227,9 @@ class Repository:
             SELECT viewkey FROM videos WHERE ? AND viewkey IN ({placeholders})
             UNION
             SELECT i.viewkey FROM job_items i JOIN jobs j ON j.id = i.job_id
-            WHERE i.viewkey IN ({placeholders}) AND i.status IN ('downloading', 'uploading')
+            WHERE i.viewkey IN ({placeholders})
+              AND (i.status IN ('downloading', 'uploading') OR
+                   (i.status = 'downloaded' AND i.upload_requested = 1 AND i.local_path != ''))
               AND j.status IN ('scanning', 'running')
             """,
             (include_ledger, *keys, *keys), conn=conn,
@@ -1273,6 +1283,7 @@ class Repository:
         known_total: Optional[int] = None,
         conn: Optional[aiosqlite.Connection] = None,
         snapshot_version: Optional[int] = None,
+        clamp_page: bool = False,
     ) -> Tuple[List[Dict[str, Any]], int]:
         clauses = []
         params: List[Any] = []
@@ -1368,7 +1379,8 @@ class Repository:
                 "v.viewkey DESC"
             )
 
-        offset = max(0, (page - 1) * page_size)
+        query_page = video_page_for_total(page, page_size, known_total) if clamp_page and known_total is not None else page
+        offset = min((1 << 63) - 1, max(0, (query_page - 1) * page_size))
         async with (self.db.read() if conn is None else nullcontext(conn)) as read_conn:
             effective_snapshot = (
                 snapshot_version
@@ -1414,17 +1426,14 @@ class Repository:
                 params.extend(search_params)
 
             where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-            rows = await self.db.fetch_all(
-                f"""
+            page_sql = f"""
                 SELECT v.*
                 FROM videos v
                 {where_sql}
                 ORDER BY {order_sql}
                 LIMIT ? OFFSET ?
-                """,
-                [*params, page_size, offset],
-                conn=read_conn,
-            )
+            """
+            rows = await self.db.fetch_all(page_sql, [*params, page_size, offset], conn=read_conn)
             if known_total is not None:
                 total = int(known_total)
             elif len(rows) < page_size and (offset == 0 or len(rows) > 0):
@@ -1436,6 +1445,12 @@ class Repository:
                     conn=read_conn,
                 )
                 total = int(total_row["cnt"]) if total_row else 0
+            if clamp_page:
+                last_page = video_page_for_total(query_page, page_size, total)
+                if last_page != query_page:
+                    rows = await self.db.fetch_all(
+                        page_sql, [*params, page_size, (last_page - 1) * page_size], conn=read_conn,
+                    )
             display_map = (
                 await self._get_target_display_map(conn=read_conn, snapshot_version=effective_snapshot)
                 if rows
@@ -2182,13 +2197,20 @@ class Repository:
     async def finish_job(
         self, job_id: int, status: str, error_message: str = "", *, cancel_items: bool = False,
         cancel_requested: Optional[Callable[[], bool]] = None,
+        on_finalizing: Optional[Callable[[], None]] = None,
     ) -> Optional[Dict[str, Any]]:
         async with self.db.transaction() as conn:
             job = await self.get_job(job_id, conn=conn)
             if job is None or job["status"] not in {"scanning", "running"}:
                 return None
-            if status == "completed" and cancel_requested is not None and cancel_requested():
-                status, error_message, cancel_items = "cancelled", "已取消", True
+            if on_finalizing is not None:
+                on_finalizing()
+            if status != "cancelled" and cancel_requested is not None and cancel_requested():
+                unfinished_scan = job_scan_incomplete(job) or any(
+                    marker in job["error_message"] for marker in ("扫描未完成", "目标检查失败")
+                )
+                status, cancel_items = "cancelled", True
+                error_message = "扫描未完成，已取消" if unfinished_scan else "已取消"
             return await self._finish_job(conn, job, status, error_message, cancel_items=cancel_items)
 
     async def _finish_job(

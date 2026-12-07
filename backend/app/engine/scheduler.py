@@ -6,20 +6,9 @@ import asyncio
 from datetime import datetime, time, timedelta
 from typing import Awaitable, Callable, Optional, Tuple
 
+from ..config import parse_hhmm
 from ..db.repo import Repository
 from .events import EventBus
-
-
-def parse_hhmm(time_str: str) -> Optional[Tuple[int, int]]:
-    parts = (time_str or "").strip().split(":")
-    if len(parts) != 2:
-        return None
-    if not (parts[0].isdigit() and parts[1].isdigit()):
-        return None
-    hour, minute = int(parts[0]), int(parts[1])
-    if 0 <= hour <= 23 and 0 <= minute <= 59:
-        return hour, minute
-    return None
 
 
 def _next_schedule(now: datetime, hhmm: Tuple[int, int], last_run: Optional[str]) -> Tuple[datetime, bool]:

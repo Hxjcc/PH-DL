@@ -13,7 +13,7 @@ export type HistoryFacets = {
   uploader_labels?: Record<string, string>
   qualities: string[]
 }
-export type HistoryPage = { items: VideoRecord[]; total: number }
+export type HistoryPage = { items: VideoRecord[]; total: number; page?: number }
 export type HistoryMeta = { stats: HistoryStats; facets: HistoryFacets }
 export type HistoryPrefetchKind = 'page' | 'hover'
 
@@ -61,12 +61,12 @@ export function readHistoryQueryCache(key: string): HistoryPage | null {
   }
   queryCache.delete(key)
   queryCache.set(key, entry)
-  return { items: entry.items, total: entry.total }
+  return { items: entry.items, total: entry.total, ...(entry.page !== undefined ? { page: entry.page } : {}) }
 }
 
-export function writeHistoryQueryCache(key: string, items: VideoRecord[], total: number): void {
+export function writeHistoryQueryCache(key: string, items: VideoRecord[], total: number, page?: number): void {
   queryCache.delete(key)
-  queryCache.set(key, { items, total, ts: Date.now() })
+  queryCache.set(key, { items, total, page, ts: Date.now() })
   if (queryCache.size > HISTORY_QUERY_CACHE_MAX) {
     const oldestKey = queryCache.keys().next().value
     if (oldestKey !== undefined) queryCache.delete(oldestKey)
@@ -155,11 +155,12 @@ export function prefetchHistoryQuery(
       if (controller.signal.aborted) return null
       const nextItems = res.items || []
       const nextTotal = res.total || 0
-      writeHistoryQueryCache(key, nextItems, nextTotal)
+      const actualPage = res.page || query.page
+      writeHistoryQueryCache(buildHistoryQueryKey({ ...query, page: actualPage }), nextItems, nextTotal, actualPage)
       if (res.stats && res.facets) {
         writeHistoryMetaCache(query.site, res.stats, res.facets)
       }
-      return { items: nextItems, total: nextTotal }
+      return { items: nextItems, total: nextTotal, page: actualPage }
     })
     .catch(() => null)
     .finally(() => {

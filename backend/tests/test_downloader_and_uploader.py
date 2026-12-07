@@ -23,6 +23,66 @@ from tests.media_fixtures import mp4_payload
 VALID_MP4 = mp4_payload()
 
 
+def test_transient_rclone_user_rate_limit_does_not_trigger_failover():
+    rate_limit = "googleapi: Error 403: User rate limit exceeded., userRateLimitExceeded"
+    assert uploader.summarize_rclone_error([rate_limit], rc=1, remote_type="drive") == (rate_limit, "")
+    message, cooldown = uploader.summarize_rclone_error([rate_limit, "Fatal error received"], rc=1, remote_type="drive")
+    assert "750GB" in message and cooldown == message
+
+
+@pytest.mark.parametrize("mode", ["match", "mismatch", "oversized"])
+async def test_renamed_remote_verification_hashes_cat_stdout_without_a_temp_file(tmp_path, monkeypatch, mode):
+    path = tmp_path / "clip.mp4"
+    path.write_bytes(VALID_MP4)
+    stop = asyncio.Event()
+
+    async def run(cmd, **kwargs):
+        assert kwargs["cancel_event"] is stop
+        if cmd[1] == "lsjson":
+            return 0, json.dumps({"IsDir": False, "Size": len(VALID_MP4)}), ""
+        assert cmd[1:3] == ["cat", "cloud:videos/2026-01-01_clip.mp4"]
+        content = VALID_MP4 if mode == "match" else (VALID_MP4 + b"extra" if mode == "oversized" else mp4_payload(b"z"))
+        for offset in range(0, len(content), 13):
+            kwargs["on_stdout_chunk"](content[offset:offset + 13])
+        return 0, "", ""
+
+    def no_temp(*args, **kwargs):
+        pytest.fail("renamed verification should stream without a temporary file")
+
+    monkeypatch.setattr(uploader, "_run_cmd", run)
+    monkeypatch.setattr(uploader.tempfile, "TemporaryDirectory", no_temp)
+    snapshot = uploader.file_snapshot(path)
+    assert snapshot is not None
+    result = await uploader._verify_remote_file_detailed(
+        "rclone", "cloud:videos", tmp_path, path, path.name, snapshot,
+        RuntimeSettings(min_file_size_bytes=64, rclone_verify_download=True),
+        remote_relative="2026-01-01_clip.mp4", cancel_event=stop,
+    )
+    assert result.ok == (mode == "match")
+    if mode == "oversized":
+        assert "超过预期大小" in result.reason
+
+
+async def test_rclone_streaming_stdout_has_no_capture_limit_and_can_be_cancelled():
+    size = 9 * 1024 * 1024
+    digest = hashlib.sha256()
+    rc, output, error = await uploader._run_cmd(
+        [sys.executable, "-c", f"import sys; sys.stdout.buffer.write(b'x' * {size})"],
+        timeout=10, on_stdout_chunk=digest.update,
+    )
+    assert (rc, output, error) == (0, "", "")
+    assert digest.digest() == hashlib.sha256(b"x" * size).digest()
+
+    stop = asyncio.Event()
+    long_command = [sys.executable, "-c", "import sys,time; sys.stdout.write('x'); sys.stdout.flush(); time.sleep(30)"]
+    rc, _, _ = await asyncio.wait_for(uploader._run_cmd(
+        long_command, timeout=10, cancel_event=stop, on_stdout_chunk=lambda _: stop.set(),
+    ), 5)
+    assert rc == 130
+    rc, _, _ = await asyncio.wait_for(uploader._run_cmd(long_command, timeout=0.5, on_stdout_chunk=lambda _: None), 5)
+    assert rc == 124
+
+
 @pytest.mark.parametrize("flag", ["--buffer-size=32Mi", "--buffer-size 32Mi"])
 def test_rclone_copy_memory_flags_allow_user_overrides(flag):
     defaults = uploader.build_rclone_copy_opts(RuntimeSettings())

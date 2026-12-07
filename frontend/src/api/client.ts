@@ -104,12 +104,12 @@ export const api = {
 
   // Overview & Subscriptions
   overview: (): Promise<OverviewResponse> => request('/api/overview'),
-  subscriptions: (username = '', site: SiteKey = 'pornhub'): Promise<SubscriptionsResponse> => {
+  subscriptions: (username = '', site: SiteKey = 'pornhub', signal?: AbortSignal): Promise<SubscriptionsResponse> => {
     const sp = new URLSearchParams()
     if (username) sp.set('username', username)
     if (site && site !== 'pornhub') sp.set('site', site)
     const qs = sp.toString() ? `?${sp.toString()}` : ''
-    return request(`/api/subscriptions${qs}`, { cache: 'no-store' })
+    return request(`/api/subscriptions${qs}`, { cache: 'no-store', signal })
   },
 
   // Targets
@@ -165,13 +165,25 @@ export const api = {
   },
   videoPlayback: (viewkey: string, signal?: AbortSignal): Promise<PlaybackResolution> =>
     request(`/api/videos/${encodeURIComponent(viewkey)}/playback`, { signal, cache: 'no-store' }),
+  async playbackRelayStatus(url: string, format: PlaybackResolution['format'], signal: AbortSignal): Promise<number> {
+    const response = await fetch(url, {
+      cache: 'no-store', signal,
+      headers: format === 'mp4' ? { Range: 'bytes=0-0' } : undefined,
+    })
+    void response.body?.cancel().catch(() => {})
+    return response.status
+  },
   deleteVideo: (viewkey: string, deleteLocalFile = false): Promise<{ deleted: true; deleted_local_file: boolean }> =>
     request(
       `/api/videos/${encodeURIComponent(viewkey)}${deleteLocalFile ? '?delete_local_file=true' : ''}`,
       { method: 'DELETE' }
     ),
   batchDeleteVideos: (viewkeys: string[], deleteLocalFiles = false): Promise<{
-    deleted_count: number; deleted_viewkeys: string[]; deleted_files_count: number
+    deleted_count: number
+    deleted_viewkeys: string[]
+    deleted_files_count: number
+    skipped_active_count?: number
+    skipped_viewkeys?: string[]
   }> =>
     request('/api/videos/batch-delete', {
       method: 'POST',

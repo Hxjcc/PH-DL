@@ -13,8 +13,7 @@ from typing import Any, Dict, Optional, Tuple
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, ValidationError
 
-from ..config import RuntimeSettings
-from ..engine.scheduler import parse_hhmm
+from ..config import REDACTED_PLACEHOLDER, RuntimeSettings
 from ..parsers.xhamster import check_xhamster_cookie_valid
 from ..services.captcha import CaptchaError, get_yescaptcha_balance
 from ..services.cookie import (
@@ -25,7 +24,7 @@ from ..services.cookie import (
     prefer_cased_username,
 )
 from ..services.notifier import send_serverchan
-from ..services.uploader import list_rclone_remotes, test_rclone_remotes
+from ..services.uploader import list_rclone_remotes, parse_safe_rclone_extra_flags, test_rclone_remotes
 from .deps import AppContainer, require_auth
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
@@ -98,28 +97,16 @@ async def update_settings(
     patch: Dict[str, Any],
     container: AppContainer = Depends(require_auth),
 ):
-    current = await container.repo.get_settings()
-    next_schedule_enabled = (
-        bool(patch["schedule_enabled"])
-        if "schedule_enabled" in patch
-        else current.schedule_enabled
-    )
-    next_schedule_time = (
-        str(patch["schedule_time"] or "").strip()
-        if "schedule_time" in patch
-        else (current.schedule_time or "").strip()
-    )
-    if "schedule_time" in patch and next_schedule_time:
-        if parse_hhmm(next_schedule_time) is None:
-            raise HTTPException(status_code=400, detail="定时追更时间格式无效，应为 HH:MM（如 04:00）")
-    if next_schedule_enabled and (not next_schedule_time or parse_hhmm(next_schedule_time) is None):
-        raise HTTPException(status_code=400, detail="开启定时追更时必须设置有效时间（HH:MM，如 04:00）")
-
     try:
+        flags = patch.get("rclone_extra_flags")
+        if isinstance(flags, str) and flags != REDACTED_PLACEHOLDER:
+            parse_safe_rclone_extra_flags(flags, strict=True)
         current, updated = await container.repo.patch_settings(patch)
     except ValidationError as err:
         fields = [".".join(map(str, e["loc"])) or e["msg"] for e in err.errors(include_input=False, include_context=False)]
         raise HTTPException(status_code=400, detail=f"配置校验失败: {', '.join(fields)}") from err
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err
 
     if updated.ph_cookie != current.ph_cookie or updated.proxy_url != current.proxy_url:
         container.tasks.reset_cookie_status()

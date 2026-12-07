@@ -204,6 +204,9 @@ class AdaptiveDiskScheduler:
                     level, allowed, free, headroom = self.compute_waterline()
                     too_many_pending = self.pending_upload_count >= self.max_pending_upload_files
                     space_blocked = req > 0 and self.keep_free_bytes > 0 and headroom < req
+                    no_releasable_work = self.pending_upload_count == 0 and self.active_downloads == 0
+                    if level == "red" and headroom > 0 and no_releasable_work:
+                        allowed = 1  # The write budget still enforces the disk floor.
                     if space_blocked and not registered_large:
                         self._waiting_large.append(req)
                         registered_large = True
@@ -234,7 +237,6 @@ class AdaptiveDiskScheduler:
                         return True, ""
 
                     # True physical disk limit: nothing in flight or queued for upload can free space.
-                    no_releasable_work = self.pending_upload_count == 0 and self.active_downloads == 0
                     if no_releasable_work and self.keep_free_bytes > 0:
                         if space_blocked:
                             return (

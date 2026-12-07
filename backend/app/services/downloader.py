@@ -807,7 +807,7 @@ async def download_mp4_with_resume(
         checkpoint = read_download_checkpoint(part) if offset and not force_fresh else None
         request_fingerprint = _fingerprint(url)
         renewed = bool(
-            renewed_from and checkpoint and checkpoint.completed_ranges is not None
+            renewed_from and checkpoint
             and checkpoint.request_fingerprint == _fingerprint(renewed_from[0])
             and checkpoint.response_fingerprint == _fingerprint(renewed_from[1])
             and _media_resource(renewed_from[0]) == _media_resource(url)

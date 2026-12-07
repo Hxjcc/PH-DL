@@ -195,6 +195,7 @@ class TaskManager:
         self._current_job_id: Optional[int] = None
         self._current_cancel_event: Optional[asyncio.Event] = None
         self._cancelling_job_id: Optional[int] = None
+        self._finalizing_job_id: Optional[int] = None
         self._current_halt_reason: str = ""
         self._last_cookie_valid: Optional[bool] = None
         self._last_cookie_message: str = "未检测"
@@ -335,9 +336,18 @@ class TaskManager:
             await asyncio.wait({worker}, timeout=5.0)
         if not worker.done():
             worker.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
+        try:
             await worker
-        self._worker_task = None
+        except asyncio.CancelledError:
+            pass
+        except Exception as err:
+            self.events.emit_log("ERROR", f"任务队列已退出: {err}")
+        finally:
+            self._worker_task = None
+
+    @property
+    def worker_healthy(self) -> bool:
+        return self._stopping or (self._worker_task is not None and not self._worker_task.done())
 
     @property
     def current_job_id(self) -> Optional[int]:
@@ -423,7 +433,9 @@ class TaskManager:
     async def cancel_job(self, job_id: int) -> bool:
         async with self._queue_lock:
             if self._current_job_id == job_id and self._current_cancel_event is not None:
-                if not self._current_cancel_event.is_set():
+                if self._finalizing_job_id == job_id:
+                    return False
+                if self._cancelling_job_id != job_id:
                     self._begin_cancelling_job(job_id, self._current_cancel_event)
                     self.events.emit_log("INFO", "收到停止指令，正在安全中止当前任务...", job_id=job_id)
                     self.events.broadcast("overview_changed", {})
@@ -534,14 +546,52 @@ class TaskManager:
             finally:
                 self._queue.task_done()
 
+    async def _commit_job(
+        self, job_id: int, status: str, message: str, *,
+        cancel_requested: Optional[Callable[[], bool]] = None, cancel_items: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        def begin_finalizing() -> None:
+            self._finalizing_job_id = job_id
+
+        try:
+            return await self.repo.finish_job(
+                job_id, status, message, cancel_items=cancel_items,
+                cancel_requested=cancel_requested if not self._current_halt_reason else None,
+                on_finalizing=begin_finalizing,
+            )
+        except BaseException:
+            self._finalizing_job_id = None
+            raise
+
     async def _fail_job(self, job_id: int, err: Exception) -> Optional[Dict[str, Any]]:
         self.events.emit_log("ERROR", f"任务执行发生未捕获异常: {err}", job_id=job_id)
-        job = await self.repo.get_job(job_id)
-        message = str(err)
-        if job and (job_scan_incomplete(job) or "扫描未完成" in job["error_message"]
-                    or "目标检查失败" in job["error_message"]):
-            message = f"扫描未完成：{message}"
-        return await self.repo.finish_job(job_id, "failed", message)
+        if isinstance(err, sqlite3.OperationalError):
+            await asyncio.sleep(0.2)
+        for attempt in range(5):
+            try:
+                job = await self.repo.get_job(job_id)
+                if job and job["status"] == "queued":
+                    async with self._queue_lock:
+                        if self._cancelling_job_id == job_id:
+                            return await self.repo.cancel_queued_job(job_id)
+                        if not self._stopping and job_id not in self._pending_tokens:
+                            self._enqueue(job_id)
+                    return None
+                if not job or job["status"] not in {"scanning", "running"}:
+                    return job
+                message = str(err)
+                if job_scan_incomplete(job) or any(
+                    marker in job["error_message"] for marker in ("扫描未完成", "目标检查失败")
+                ):
+                    message = f"扫描未完成：{message}"
+                # An internal pipeline failure also sets the stop event to wake sibling workers.
+                return await self._commit_job(
+                    job_id, "failed", message, cancel_requested=lambda: self._cancelling_job_id == job_id,
+                )
+            except sqlite3.OperationalError:
+                if attempt == 4:
+                    raise
+                await asyncio.sleep(0.2 * 2 ** attempt)
 
     async def _cancel_active_job(self, job_id: int, message: str) -> Optional[Dict[str, Any]]:
         job = await self.repo.get_job(job_id)
@@ -549,7 +599,7 @@ class TaskManager:
             return None
         if job_scan_incomplete(job) or any(marker in job["error_message"] for marker in ("扫描未完成", "目标检查失败")):
             message = f"扫描未完成，{message}"
-        return await self.repo.finish_job(job_id, "cancelled", message, cancel_items=True)
+        return await self._commit_job(job_id, "cancelled", message, cancel_items=True)
 
     async def _require_cookie_snapshot(
         self, prefix: str, settings: RuntimeSettings, username: str = "",
@@ -820,6 +870,8 @@ class TaskManager:
         return None
 
     def _publish_job_finished(self, job_id: int, finished: Optional[Dict[str, Any]]) -> None:
+        if self._finalizing_job_id == job_id:
+            self._finalizing_job_id = None
         if self._current_job_id == job_id:
             self._current_job_id = None
             self._current_cancel_event = None
@@ -843,10 +895,10 @@ class TaskManager:
 
         finished = None
         try:
-            started = await self.repo.claim_queued_job(job_id)
-            if not started:
-                return
             try:
+                started = await self.repo.claim_queued_job(job_id)
+                if not started:
+                    return
                 if cancel_event.is_set():
                     raise StopRequested
                 self.events.broadcast("job_updated", started)
@@ -855,10 +907,7 @@ class TaskManager:
             except StopRequested:
                 finished = await self._cancel_active_job(job_id, "已取消")
             except Exception as err:
-                if self._cancelling_job_id == job_id and not self._current_halt_reason:
-                    finished = await self._cancel_active_job(job_id, "已取消")
-                else:
-                    finished = await self._fail_job(job_id, err)
+                finished = await self._fail_job(job_id, err)
         except asyncio.CancelledError:
             cancel_event.set()
             finished = await self._cancel_active_job(job_id, "服务停止，可点击续传或重试")
@@ -902,7 +951,9 @@ class TaskManager:
                     ), cancel_event,
                 )
                 if checked_settings is None:
-                    return await self.repo.finish_job(job_id, "failed", scan_error_prefix + self._last_cookie_message)
+                    return await self._commit_job(
+                        job_id, "failed", scan_error_prefix + self._last_cookie_message, cancel_requested=cancel_event.is_set,
+                    )
                 settings = checked_settings
 
             if needs_xh_cookie:
@@ -910,7 +961,9 @@ class TaskManager:
                     self._ensure_valid_xh_cookie(settings, job_id, cancel_event=cancel_event), cancel_event,
                 )
                 if checked_xh is None:
-                    return await self.repo.finish_job(job_id, "failed", scan_error_prefix + self._last_xh_cookie_message)
+                    return await self._commit_job(
+                        job_id, "failed", scan_error_prefix + self._last_xh_cookie_message, cancel_requested=cancel_event.is_set,
+                    )
                 settings = checked_xh
             elif (
                 needs_xh_ctx
@@ -990,7 +1043,7 @@ class TaskManager:
                 elif kind == "resume_temp":
                     await self._exec_resume_temp(job_id, params, settings, ctx)
                 else:
-                    return await self.repo.finish_job(job_id, "failed", f"未知任务类型: {kind}")
+                    return await self._commit_job(job_id, "failed", f"未知任务类型: {kind}", cancel_requested=cancel_event.is_set)
             finally:
                 self._current_xh_ctx = None
 
@@ -1014,9 +1067,8 @@ class TaskManager:
                 final_status = "partial_failed"
             else:
                 final_status = "completed"
-            final_job = await self.repo.finish_job(
-                job_id, final_status, message, cancel_items=cancel_event.is_set(),
-                cancel_requested=cancel_event.is_set if kind == "baseline_sync" else None,
+            final_job = await self._commit_job(
+                job_id, final_status, message, cancel_items=cancel_event.is_set(), cancel_requested=cancel_event.is_set,
             )
         return final_job
 

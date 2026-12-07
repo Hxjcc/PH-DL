@@ -27,7 +27,7 @@
           var hasSessionCache = false
           try {
             hasSessionCache = Boolean(
-              window.sessionStorage && window.sessionStorage.getItem('phdl-session-cache:v1')
+              window.sessionStorage && window.sessionStorage.getItem('phdl-session-cache-v1')
             )
           } catch (e) {}
           if (!isLogin && !hasSessionCache) {

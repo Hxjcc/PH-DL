@@ -30,7 +30,13 @@ async def _wait_for_cleanup(task: asyncio.Task[_T]) -> _T:
     return task.result()
 
 
-async def _read_stdout(stream: asyncio.StreamReader) -> tuple[bytes, bool]:
+async def _read_stdout(
+    stream: asyncio.StreamReader, consume: Callable[[bytes], None] | None,
+) -> tuple[bytes, bool]:
+    if consume is not None:
+        while chunk := await stream.read(_PIPE_CHUNK):
+            consume(chunk)
+        return b"", False
     output = bytearray()
     overflow = False
     while chunk := await stream.read(_PIPE_CHUNK):
@@ -74,6 +80,7 @@ async def run_bounded_process(
     cancel_event: asyncio.Event | None,
     env: dict[str, str] | None = None,
     capture_stdout: bool = True,
+    consume_stdout: Callable[[bytes], None] | None = None,
     filter_stderr: Callable[[str], str | None] | None = None,
     track_upload_net: bool = False,
 ) -> tuple[int, str, str]:
@@ -84,7 +91,7 @@ async def run_bounded_process(
     spawn = asyncio.create_task(asyncio.create_subprocess_exec(
         *cmd,
         stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE if capture_stdout else asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE if capture_stdout or consume_stdout else asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.PIPE,
         env=env,
     ))
@@ -101,7 +108,7 @@ async def run_bounded_process(
 
     assert proc.stderr is not None
     stderr_task = asyncio.create_task(_read_stderr(proc.stderr, filter_stderr))
-    stdout_task = asyncio.create_task(_read_stdout(proc.stdout)) if proc.stdout is not None else None
+    stdout_task = asyncio.create_task(_read_stdout(proc.stdout, consume_stdout)) if proc.stdout is not None else None
     tasks = [asyncio.create_task(proc.wait()), stderr_task]
     if stdout_task is not None:
         tasks.append(stdout_task)

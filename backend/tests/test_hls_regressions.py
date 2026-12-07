@@ -5,6 +5,7 @@ import json
 import os
 import stat
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 import aiohttp
@@ -87,6 +88,41 @@ def fallback_args(tmp_path, **kwargs):
         title="Fixture", playlist_url=url, page_url="", referer_url="", quality="720p",
         download_dir=tmp_path / "downloads", temp_dir=tmp_path / "temp", max_attempts=1, min_file_size_bytes=16,
     ) | kwargs
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_hls_removes_unpublished_remux_before_reservation_and_after_failure(tmp_path, monkeypatch, cancelled):
+    stop = asyncio.Event()
+    args = fallback_args(tmp_path, cancel_event=stop)
+    folder = args["temp_dir"] / "Fixture [xhFixture1].hls"
+    folder.mkdir(parents=True)
+    original = folder / "stream.mp4"
+    original.write_bytes(mp4_payload())
+    draft = folder / "remuxed.mp4"
+    draft.write_bytes(b"previous remux draft")
+    manifest = {"engine": "yt-dlp", "version": hls._HLS_MANIFEST_VERSION, "viewkey": "xhFixture1",
+                "quality": "720", "playlist_resource": "/stream.m3u8"}
+    hls._write_hls_manifest_atomic(folder, manifest)
+
+    class Budget:
+        @contextmanager
+        def reserve(self, size):
+            assert size == original.stat().st_size
+            assert not draft.exists()
+            yield
+
+    async def failed_remux(**kwargs):
+        kwargs["output_path"].write_bytes(b"new remux draft")
+        if cancelled:
+            stop.set()
+        return False, "fixture failure"
+
+    monkeypatch.setattr(hls, "_remux_stream_to_mp4", failed_remux)
+    monkeypatch.setattr(hls.shutil, "which", lambda _: "ffmpeg")
+    result = await hls.download_hls_to_mp4(**args, disk_budget=Budget())
+    assert not result.success and result.cancelled == cancelled
+    assert not draft.exists() and original.read_bytes() == mp4_payload()
+    assert hls._read_hls_manifest(folder) == manifest
 
 
 @pytest.mark.parametrize("track", [1, 2])

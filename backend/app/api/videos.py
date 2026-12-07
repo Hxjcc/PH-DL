@@ -11,7 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
 from .deps import AppContainer, require_auth
-from ..db.repo import normalize_site
+from ..db.repo import normalize_site, video_page_for_total
 from ..parsers.video import safe_video_page_url
 from ..services.downloader import _await_file_io
 from ..services.playback import NO_CACHE
@@ -62,21 +62,21 @@ async def _remove_deleted_local_videos(
         return await _await_file_io(asyncio.create_task(asyncio.to_thread(unlink_files, keys - blocked)))
 
 
-async def _delete_records_and_local_files(
-    container: AppContainer, viewkeys: list[str],
-) -> tuple[list[str], int]:
+async def _delete_video_records(
+    container: AppContainer, viewkeys: list[str], *, delete_local_files: bool,
+) -> tuple[list[str], int, list[str]]:
     repo = container.repo
+    keys = list(dict.fromkeys(key.strip() for key in viewkeys if key.strip()))
+    candidates = {}
     async with repo.db.transaction() as conn:
-        records = await repo.get_videos_by_viewkeys(viewkeys, conn=conn)
-        blocked = await repo.video_cleanup_blocked(
-            (record["viewkey"] for record in records), conn=conn, include_ledger=False,
-        )
-        candidates = await asyncio.to_thread(
-            _capture_local_videos, container.env.downloads_dir,
-            [record for record in records if record["viewkey"] not in blocked],
-        )
-        deleted = await repo.delete_videos(viewkeys, conn=conn)
-    return deleted, await _remove_deleted_local_videos(container, candidates, deleted)
+        blocked = await repo.video_cleanup_blocked(keys, conn=conn, include_ledger=False)
+        allowed = [key for key in keys if key not in blocked]
+        if delete_local_files and allowed:
+            records = await repo.get_videos_by_viewkeys(allowed, conn=conn)
+            candidates = await asyncio.to_thread(_capture_local_videos, container.env.downloads_dir, records)
+        deleted = await repo.delete_videos(allowed, conn=conn)
+    removed = await _remove_deleted_local_videos(container, candidates, deleted)
+    return deleted, removed, [key for key in keys if key in blocked]
 
 
 @router.get("")
@@ -105,6 +105,7 @@ async def list_videos(
         sort_by=sort_by,
         page=page,
         page_size=page_size,
+        clamp_page=True,
     )
     if include_meta:
         async with repo.db.read() as conn:
@@ -121,6 +122,8 @@ async def list_videos(
             if stats_cached and repo.db.video_meta_version != snapshot_version:
                 stats = await repo.get_video_stats(site=site, conn=conn)
                 if unfiltered:
+                    if video_page_for_total(page, page_size, total) != video_page_for_total(page, page_size, stats["total"]):
+                        items, _ = await repo.query_videos(**filters, known_total=stats["total"], conn=conn)
                     total = stats["total"]
             facets = await repo.get_video_filter_facets(
                 site=site, conn=conn, snapshot_version=snapshot_version,
@@ -131,7 +134,7 @@ async def list_videos(
     return {
         "items": items,
         "total": total,
-        "page": page,
+        "page": video_page_for_total(page, page_size, total),
         "page_size": page_size,
         "facets": facets,
         "stats": stats,
@@ -173,16 +176,18 @@ async def batch_delete_video_records(
 ):
     if not payload.viewkeys:
         raise HTTPException(status_code=400, detail="请至少选择一条视频记录")
-    if payload.delete_local_files:
-        deleted, deleted_files = await _delete_records_and_local_files(container, payload.viewkeys)
-    else:
-        deleted, deleted_files = await container.repo.delete_videos(payload.viewkeys), 0
+    deleted, deleted_files, skipped = await _delete_video_records(
+        container, payload.viewkeys, delete_local_files=payload.delete_local_files,
+    )
     if deleted:
+        container.events.broadcast("history_changed", {})
         container.events.broadcast("overview_changed", {})
     return {
         "deleted_count": len(deleted),
         "deleted_viewkeys": deleted,
         "deleted_files_count": deleted_files,
+        "skipped_active_count": len(skipped),
+        "skipped_viewkeys": skipped,
     }
 
 
@@ -226,14 +231,14 @@ async def delete_video_record(
     delete_local_file: bool = Query(default=False),
     container: AppContainer = Depends(require_auth),
 ):
-    vk = viewkey.strip()
-    if delete_local_file:
-        deleted, removed_files = await _delete_records_and_local_files(container, [vk])
-        ok = bool(deleted)
-    else:
-        ok, removed_files = await container.repo.delete_video(vk), 0
-    if not ok:
+    deleted, removed_files, skipped = await _delete_video_records(
+        container, [viewkey], delete_local_files=delete_local_file,
+    )
+    if skipped:
+        raise HTTPException(status_code=409, detail="视频正在下载或上传，请在任务结束后删除")
+    if not deleted:
         raise HTTPException(status_code=404, detail="视频记录不存在")
+    container.events.broadcast("history_changed", {})
     container.events.broadcast("overview_changed", {})
     return {"deleted": True, "deleted_local_file": bool(removed_files)}
 

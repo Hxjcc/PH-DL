@@ -460,6 +460,41 @@ async def test_mp4_resumes_only_missing_ranges_after_cancel_or_signed_url_expiry
     assert not list(state.iterdir())
 
 
+async def test_single_stream_resumes_a_contiguous_checkpoint_after_signature_refresh(tmp_path, monkeypatch):
+    media = mp4_payload()
+    offset = len(media) // 2
+    requests = []
+
+    async def handler(request):
+        requests.append((request.query["token"], request.headers.get("Range"), request.headers.get("If-Range")))
+        if request.query["token"] == "expired":
+            return web.Response(status=403)
+        start, end = range_bounds(request.headers["Range"], len(media))
+        return range_response(media, start, end)
+
+    async with media_server(handler) as url, aiohttp.ClientSession() as session:
+        old_url = url + "?token=expired"
+        part = tmp_path / "temp" / "Fixture [fixture].mp4.tmp"
+        part.parent.mkdir()
+        part.write_bytes(media[:offset])
+        old_fingerprint = downloader._fingerprint(old_url)
+        downloader._write_checkpoint(part, downloader.DownloadCheckpoint(
+            "fixture", "1080p", old_fingerprint, old_fingerprint, ETAG, len(media),
+        ))
+
+        async def refresh(*_args, **_kwargs):
+            return VideoDetail("fixture", "Fixture", url, url, quality="1080p", download_url=url + "?token=fresh")
+
+        monkeypatch.setattr(downloader, "fetch_single_video_detail", refresh)
+        result = await downloader.download_mp4_with_resume(**media_args(
+            tmp_path, session, old_url, partial_path=part, max_attempts=2, range_connections=1,
+            retry_delay_base=0, retry_delay_max=0,
+        ))
+
+    assert result.success and result.local_path.read_bytes() == media
+    assert requests == [("expired", f"bytes={offset}-", ETAG), ("fresh", f"bytes={offset}-", ETAG)]
+
+
 async def test_mp4_ranges_keep_verified_prefix_from_legacy_checkpoint(tmp_path):
     media = large_mp4(11 * MIB)
     prefix_size = 120_001

@@ -6,10 +6,12 @@ import asyncio
 import json
 from collections import Counter
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 
 import httpx
 import pytest
 from aiohttp import web
+from fastapi import HTTPException
 from starlette.requests import ClientDisconnect
 
 from app.config import EnvSettings
@@ -49,6 +51,25 @@ async def app_client(path, monkeypatch, definitions):
 
 def mp4(url, quality):
     return {"format": "mp4", "videoUrl": url, "quality": quality}
+
+
+async def test_playback_access_extends_idle_expiry_within_the_absolute_limit(tmp_path, monkeypatch):
+    definitions = {"page": [mp4("https://media.phncdn.com/clip.mp4", "720")]}
+    now = 0
+    monkeypatch.setattr(playback, "time", SimpleNamespace(monotonic=lambda: now))
+    async with app_client(tmp_path, monkeypatch, definitions) as (_, container):
+        service = container.playback
+        record = await container.repo.get_video("fixture")
+        resolved = await service.resolve(record, await container.repo.get_settings())
+        ticket = resolved["sources"][0]["relay_url"].split("/")[5]
+        assert service._session("fixture", ticket).expires_at == 30 * 60
+        for minute in range(29, 240, 29):
+            now = minute * 60
+            assert service._session("fixture", ticket).expires_at == min((minute + 30) * 60, 4 * 3600)
+        now = 4 * 3600
+        with pytest.raises(HTTPException) as expired:
+            service._session("fixture", ticket)
+        assert expired.value.status_code == 410
 
 
 async def test_playback_resolves_multiple_qualities_and_keeps_auth_and_cookies_private(tmp_path, monkeypatch):

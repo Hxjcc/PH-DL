@@ -161,7 +161,10 @@ def create_app(env_settings: Optional[EnvSettings] = None) -> FastAPI:
         return JSONResponse({"detail": detail}, status_code=422)
 
     @app.get("/api/health", tags=["health"])
-    async def health():
+    async def health(request: Request):
+        container = getattr(request.app.state, "container", None)
+        if container is None or not container.tasks.worker_healthy:
+            return JSONResponse({"status": "worker_unavailable", "version": "1.0.0"}, status_code=503)
         return {"status": "ok", "version": "1.0.0"}
 
     app.include_router(auth_router.router)

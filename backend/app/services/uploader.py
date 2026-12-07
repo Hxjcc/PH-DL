@@ -95,11 +95,8 @@ def summarize_rclone_error(
     joined_lower = "\n".join(cleaned).lower()
     rtype = (remote_type or "").strip().lower()
 
-    if (
-        "userratelimitexceeded" in joined_lower
-        or "user rate limit exceeded" in joined_lower
-        or "upload limit" in joined_lower
-    ):
+    user_rate_limited = "userratelimitexceeded" in joined_lower or "user rate limit exceeded" in joined_lower
+    if "upload limit" in joined_lower or (user_rate_limited and (rc == 7 or "fatal error" in joined_lower)):
         msg = "已达到 Google Drive 每日 750GB 上传上限（请等待配额恢复或切换网盘后重试）"
         return msg, msg
 
@@ -186,6 +183,7 @@ async def _run_cmd(
     timeout: Optional[float] = None,
     cancel_event: Optional[asyncio.Event] = None,
     on_stderr_line: Optional[Callable[[str], None]] = None,
+    on_stdout_chunk: Optional[Callable[[bytes], None]] = None,
 ) -> Tuple[int, str, str]:
     env = os.environ.copy()
     env.setdefault("GOGC", "50")
@@ -210,6 +208,7 @@ async def _run_cmd(
             cmd, timeout=timeout, cancel_event=cancel_event, env=env,
             capture_stdout=len(cmd) < 2 or cmd[1] not in {"copy", "copyto", "mkdir"},
             filter_stderr=filter_line if on_stderr_line is not None else None,
+            consume_stdout=on_stdout_chunk,
             track_upload_net=is_upload_transfer,
         )
     except FileNotFoundError as err:
@@ -239,64 +238,73 @@ def _parse_listremotes_long(output: str) -> Dict[str, str]:
     return mapping
 
 
-_BLOCKED_EXTRA_FLAGS = frozenset(
+_RCLONE_BOOL_FLAGS = frozenset(
     {
-        "--config",
-        "--password-command",
-        "--log-file",
-        "--files-from",
-        "--files-from-raw",
-        "--include-from",
-        "--exclude-from",
-        "--filter-from",
-        "--rc",
-        "--rc-addr",
-        "--rc-user",
-        "--rc-pass",
-        "--rc-no-auth",
-        "--dry-run",
-        "--backup-dir",
-        "--delete-after",
-        "--delete-before",
-        "--delete-during",
-        "--delete-excluded",
-        "--max-delete",
-        "--cache-dir",
-        "--temp-dir",
+        "--use-mmap", "--fast-list", "--no-gzip-encoding", "--disable-http2",
+        "--checksum", "--size-only", "--ignore-existing", "--ignore-size", "--ignore-times",
+        "--update", "--no-traverse", "--drive-stop-on-upload-limit", "--drive-acknowledge-abuse",
+        "--drive-use-trash", "--drive-server-side-across-configs",
     }
 )
+_RCLONE_BOOL_VALUES = frozenset({"true", "false", "1", "0", "t", "f"})
+_RCLONE_NUMBER = r"[0-9]{1,12}(?:\.[0-9]{1,6})?"
+_RCLONE_SIZE = rf"(?:off|{_RCLONE_NUMBER}(?:[bkmgtpe]|[kmgtpe]i?b|[kmgtpe]i)?)"
+_RCLONE_RATE = rf"{_RCLONE_SIZE}(?::{_RCLONE_SIZE})?"
+_RCLONE_RATE_TIME = r"(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)-)?(?:[01][0-9]|2[0-3]):[0-5][0-9]"
+_RCLONE_VALUE_PATTERNS = {
+    **dict.fromkeys((
+        "--buffer-size", "--multi-thread-cutoff", "--drive-chunk-size", "--drive-upload-cutoff",
+        "--s3-chunk-size", "--s3-upload-cutoff", "--onedrive-chunk-size", "--dropbox-chunk-size",
+        "--pikpak-chunk-size", "--sftp-chunk-size",
+    ), re.compile(_RCLONE_SIZE, re.I)),
+    **dict.fromkeys((
+        "--transfers", "--checkers", "--tpslimit-burst", "--low-level-retries", "--retries",
+        "--multi-thread-streams", "--max-backlog", "--drive-pacer-burst", "--s3-upload-concurrency",
+        "--pikpak-upload-concurrency", "--webdav-concurrency", "--sftp-concurrency",
+    ), re.compile(r"[0-9]{1,9}")),
+    **dict.fromkeys((
+        "--retries-sleep", "--timeout", "--contimeout", "--drive-pacer-min-sleep", "--sftp-idle-timeout",
+    ), re.compile(rf"(?:0|(?:{_RCLONE_NUMBER}(?:ns|us|µs|ms|s|m|h|d|w|M|y))+)")),
+    "--tpslimit": re.compile(_RCLONE_NUMBER),
+    "--bwlimit": re.compile(rf"(?:{_RCLONE_RATE}|{_RCLONE_RATE_TIME},{_RCLONE_RATE}(?:\s+{_RCLONE_RATE_TIME},{_RCLONE_RATE})*)", re.I),
+    "--order-by": re.compile(r"(?:name|size|modtime|random)(?:,(?:ascending|descending|mixed(?:,[0-9]{1,3})?))?", re.I),
+    "--user-agent": re.compile(r"[^\x00-\x1f\x7f]{1,512}"),
+}
 
 
-def parse_safe_rclone_extra_flags(raw: str, *, blocked: frozenset[str] = frozenset()) -> List[str]:
-    """Parse user-provided extra rclone tuning flags while filtering unsafe/positional arguments."""
-    text = (raw or "").strip()
-    if not text:
-        return []
+def parse_safe_rclone_extra_flags(
+    raw: str, *, blocked: frozenset[str] = frozenset(), strict: bool = False,
+) -> List[str]:
+    """Accept typed tuning options only. Ignore unsupported values in legacy settings."""
     try:
-        tokens = shlex.split(text)
-    except ValueError:
+        tokens = shlex.split(raw or "")
+    except ValueError as err:
+        if strict:
+            raise ValueError("rclone_extra_flags 的引号格式无效") from err
         return []
+
     safe: List[str] = []
-    idx = 0
-    while idx < len(tokens):
-        tok = tokens[idx]
-        if not tok.startswith("--") or tok == "--":
-            idx += 1
-            continue
-        flag_name = tok.split("=", 1)[0].strip().lower()
-        if flag_name in _BLOCKED_EXTRA_FLAGS or flag_name in blocked or flag_name.startswith(("--rc-", "--dump")):
-            # Skip blocked flag and its separate value token if present
-            if "=" not in tok and idx + 1 < len(tokens) and not tokens[idx + 1].startswith("-"):
-                idx += 2
-            else:
-                idx += 1
-            continue
-        safe.append(tok)
-        if "=" not in tok and idx + 1 < len(tokens) and not tokens[idx + 1].startswith("-"):
-            safe.append(tokens[idx + 1])
-            idx += 2
-        else:
-            idx += 1
+    index = 0
+    while index < len(tokens):
+        name, equals, value = tokens[index].partition("=")
+        name = name.lower()
+        index += 1
+        if name in _RCLONE_BOOL_FLAGS:
+            if not equals and index < len(tokens) and tokens[index].lower() in _RCLONE_BOOL_VALUES:
+                equals, value = "=", tokens[index]
+                index += 1
+            if name not in blocked and (not equals or value.lower() in _RCLONE_BOOL_VALUES):
+                safe.append(f"{name}={value.lower()}" if equals else name)
+                continue
+        elif (pattern := _RCLONE_VALUE_PATTERNS.get(name)) is not None:
+            if not equals and index < len(tokens) and not tokens[index].startswith("-"):
+                value = tokens[index]
+                index += 1
+            if name not in blocked and pattern.fullmatch(value):
+                safe.extend([f"{name}={value}"] if equals else [name, value])
+                continue
+        if strict:
+            raise ValueError("rclone_extra_flags 含不受支持的调优选项或参数值")
     return safe
 
 
@@ -548,35 +556,37 @@ async def _verify_remote_file_detailed(
         detail = err_lines[-1] if err_lines else f"check exit={rc}"
         return _RemoteVerification(False, f"远端回下校验未通过 ({detail})")
 
-    with tempfile.TemporaryDirectory(prefix="phdl_verify_") as tmp_dir:
-        verify_copy = Path(tmp_dir) / Path(remote_rel).name
-        rc_dl, _, stderr_dl = await _run_cmd(
-            [
-                rclone,
-                "copyto",
-                f"{remote_dir}/{remote_rel}",
-                str(verify_copy),
-                f"--log-level={settings.rclone_log_level}",
-            ],
-            timeout=settings.rclone_timeout_seconds,
-            cancel_event=cancel_event,
+    remote_digest = hashlib.sha256()
+    received = 0
+
+    def hash_chunk(chunk: bytes) -> None:
+        nonlocal received
+        received += len(chunk)
+        if received > local_size:
+            raise ValueError("远端回下数据超过预期大小")
+        remote_digest.update(chunk)
+
+    try:
+        rc, _, stderr = await _run_cmd(
+            [rclone, "cat", f"{remote_dir}/{remote_rel}", f"--log-level={settings.rclone_log_level}"],
+            timeout=settings.rclone_timeout_seconds, cancel_event=cancel_event, on_stdout_chunk=hash_chunk,
         )
-        if rc_dl != 0 or not verify_copy.is_file():
-            err_lines = [line.strip() for line in (stderr_dl or "").splitlines() if line.strip()]
-            detail = err_lines[-1] if err_lines else f"copyto exit={rc_dl}"
-            return _RemoteVerification(False, f"远端回下校验未通过 ({detail})")
-
-        def _same_sha256() -> bool:
-            return _hash_file(local_path, "sha256", cancel_event) == _hash_file(verify_copy, "sha256", cancel_event)
-
-        try:
-            if await asyncio.to_thread(_same_sha256):
-                return _RemoteVerification(True)
-        except StopRequested:
-            return _RemoteVerification(False, "已取消校验")
-        except OSError:
-            return _RemoteVerification(False, "读取文件计算校验和失败")
-        return _RemoteVerification(False, "远端回下校验内容不一致")
+    except ValueError as err:
+        return _RemoteVerification(False, str(err))
+    if rc != 0:
+        err_lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+        detail = err_lines[-1] if err_lines else f"cat exit={rc}"
+        return _RemoteVerification(False, f"远端回下校验未通过 ({detail})")
+    if received != local_size:
+        return _RemoteVerification(False, "远端回下大小不一致")
+    try:
+        if await asyncio.to_thread(_hash_file, local_path, "sha256", cancel_event) == remote_digest.hexdigest():
+            return _RemoteVerification(True)
+    except StopRequested:
+        return _RemoteVerification(False, "已取消校验")
+    except OSError:
+        return _RemoteVerification(False, "读取文件计算校验和失败")
+    return _RemoteVerification(False, "远端回下校验内容不一致")
 
 
 async def verify_remote_file(

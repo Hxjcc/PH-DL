@@ -547,13 +547,13 @@ function nudgeQuickRail(dir: -1 | 1) {
 
 function handleQuickTargetsWheel(event: WheelEvent) {
   const el = event.currentTarget as HTMLElement | null
-  if (!el || el.scrollWidth <= el.clientWidth) return
-  if (Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
-    event.preventDefault()
-    stopQuickGlide({ immediate: true })
-    el.scrollLeft += event.deltaY
-    updateQuickScrollState()
-  }
+  if (!el || event.ctrlKey || Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return
+  const maxScroll = el.scrollWidth - el.clientWidth
+  if (maxScroll <= 0 || (event.deltaY > 0 ? el.scrollLeft >= maxScroll : el.scrollLeft <= 0)) return
+  event.preventDefault()
+  stopQuickGlide({ immediate: true })
+  el.scrollLeft += event.deltaY
+  updateQuickScrollState()
 }
 
 const quickRailMaskClass = computed(() => {
@@ -587,6 +587,7 @@ watch(quickRailRef, (el, prev) => {
 
 onDeactivated(() => {
   isRouteActive.value = false
+  subsModalOpen.value = false
   resetQuickScrollReady()
   stopQuickGlide({ immediate: true })
 })

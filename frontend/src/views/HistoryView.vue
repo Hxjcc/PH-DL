@@ -286,6 +286,7 @@ const qualityOptions = computed(() => [
 ])
 
 let debounceTimer: Timer | null = null
+let historyRefreshTimer: Timer | null = null
 let loadingTimer: Timer | null = null
 let fetchingTimer: Timer | null = null
 let prefetchTimer: Timer | null = null
@@ -436,7 +437,11 @@ function isDefaultFilters() {
   )
 }
 
-function applyVideoList(nextItems: VideoRecord[], nextTotal: number) {
+function applyVideoList(nextItems: VideoRecord[], nextTotal: number, page?: number) {
+  if (page && page !== filters.page) {
+    filters.page = page
+    syncHistoryQueryToUrl()
+  }
   items.value = nextItems
   total.value = nextTotal
   if (selectedViewkeys.value.size > 0) {
@@ -450,11 +455,15 @@ function applyVideoList(nextItems: VideoRecord[], nextTotal: number) {
 
 async function loadVideos({ silent = false, includeMeta = true, useCache = false } = {}) {
   if (!routeActive) return
+  clearTimeout(historyRefreshTimer ?? undefined)
+  historyRefreshTimer = null
   if (useCache && !hasLoadedMeta()) {
     applyMetaCache(filters.site)
   }
   const effectiveIncludeMeta = includeMeta || !hasLoadedMeta()
   const cacheKey = currentQueryCacheKey()
+  const revision = store.historyRevision
+  const isCurrentQuery = (seq: number) => seq === reqSeq && revision === store.historyRevision && cacheKey === currentQueryCacheKey()
   if (useCache) {
     if (!effectiveIncludeMeta) {
       const hit = readHistoryQueryCache(cacheKey)
@@ -466,7 +475,7 @@ async function loadVideos({ silent = false, includeMeta = true, useCache = false
         ++reqSeq
         clearTimeout(loadingTimer ?? undefined)
         clearTimeout(fetchingTimer ?? undefined)
-        applyVideoList(hit.items, hit.total)
+        applyVideoList(hit.items, hit.total, hit.page)
         loading.value = false
         fetching.value = false
         scheduleAdjacentPrefetch()
@@ -492,11 +501,16 @@ async function loadVideos({ silent = false, includeMeta = true, useCache = false
       if (seq !== reqSeq) return
       clearTimeout(loadingTimer ?? undefined)
       clearTimeout(fetchingTimer ?? undefined)
+      if (!isCurrentQuery(seq)) {
+        fetching.value = false
+        loading.value = false
+        return
+      }
       if (prefetched) {
         if (pending.includesMeta) {
           applyMetaCache(filters.site)
         }
-        applyVideoList(prefetched.items, prefetched.total)
+        applyVideoList(prefetched.items, prefetched.total, prefetched.page)
         loading.value = false
         fetching.value = false
         scheduleAdjacentPrefetch()
@@ -525,13 +539,13 @@ async function loadVideos({ silent = false, includeMeta = true, useCache = false
     }, 100)
   }
   try {
-    const query = effectiveIncludeMeta ? filters : { ...filters, include_meta: false }
+    const query = { ...filters, include_meta: effectiveIncludeMeta }
     const res = await api.listVideos(query, { signal: controller.signal })
-    if (seq !== reqSeq) return
+    if (!isCurrentQuery(seq)) return
     const nextItems = res.items || []
     const nextTotal = res.total || 0
-    applyVideoList(nextItems, nextTotal)
-    writeHistoryQueryCache(cacheKey, nextItems, nextTotal)
+    applyVideoList(nextItems, nextTotal, res.page)
+    writeHistoryQueryCache(currentQueryCacheKey(), nextItems, nextTotal, res.page)
     if (res.facets) {
       facets.value = res.facets
       if (filters.uploader) {
@@ -562,7 +576,7 @@ async function loadVideos({ silent = false, includeMeta = true, useCache = false
     scheduleAdjacentPrefetch()
   } catch (err: unknown) {
     if (typeof err === 'object' && err !== null && 'name' in err && err.name === 'AbortError') return
-    if (seq === reqSeq) {
+    if (isCurrentQuery(seq)) {
       store.notify(getErrorMessage(err), 'error')
     }
   } finally {
@@ -740,10 +754,6 @@ async function handleDelete(v: VideoRecord) {
     )
     invalidateQueryCache()
     await loadVideos({ silent: true, includeMeta: true })
-    if (items.value.length === 0 && filters.page > 1) {
-      filters.page -= 1
-      await loadVideos({ silent: true, includeMeta: false })
-    }
   } catch (err: unknown) {
     store.notify(getErrorMessage(err), 'error')
   }
@@ -757,14 +767,11 @@ async function handleBatchDelete() {
     const res = await api.batchDeleteVideos(viewkeys, deleteLocalBatch.value)
     deleteLocalBatch.value = false
     const fileNote = res.deleted_files_count > 0 ? `（含 ${res.deleted_files_count} 个本地视频文件）` : ''
-    store.notify(`已从去重库删除 ${res.deleted_count} 条记录${fileNote}`, 'info')
+    const skipped = res.skipped_active_count || 0
+    store.notify(`已从去重库删除 ${res.deleted_count} 条记录${fileNote}${skipped ? `，跳过 ${skipped} 条处理中记录` : ''}`, 'info')
     clearSelection()
     invalidateQueryCache()
     await loadVideos({ silent: true, includeMeta: true })
-    if (items.value.length === 0 && filters.page > 1) {
-      filters.page -= 1
-      await loadVideos({ silent: true, includeMeta: false })
-    }
   } catch (err: unknown) {
     store.notify(getErrorMessage(err), 'error')
   } finally {
@@ -810,6 +817,16 @@ watch(overviewVideosSignature, (next, prev) => {
   }
 })
 
+watch(() => store.historyRevision, () => {
+  invalidateQueryCache()
+  if (!routeActive || isDefaultFilters()) return
+  clearTimeout(historyRefreshTimer ?? undefined)
+  historyRefreshTimer = setTimeout(() => {
+    historyRefreshTimer = null
+    if (routeActive && !isDefaultFilters()) void loadVideos({ silent: true, includeMeta: true })
+  }, 180)
+})
+
 watch(
   () => store.historyCache,
   (val) => {
@@ -846,7 +863,8 @@ watch(
       val.stats || { total: 0, uploaded: 0, downloaded: 0, baseline: 0 }
     )
     statsSite.value = ''
-  }
+  },
+  { flush: 'sync' },
 )
 
 function applyRouteQueryFilters() {
@@ -934,6 +952,8 @@ function stopHistoryRequests() {
   routeActive = false
   ++reqSeq
   clearTimeout(debounceTimer ?? undefined)
+  clearTimeout(historyRefreshTimer ?? undefined)
+  historyRefreshTimer = null
   clearTimeout(loadingTimer ?? undefined)
   clearTimeout(fetchingTimer ?? undefined)
   cancelAllPrefetches()

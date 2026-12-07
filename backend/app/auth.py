@@ -29,7 +29,11 @@ class AuthManager:
         generation: Optional[int] = None,
     ) -> None:
         self._admin_password = admin_password
-        self._secret_key = secret_key.encode("utf-8")
+        self._secret_key = hmac.digest(
+            secret_key.encode("utf-8"),
+            b"phdl-session-key\x00" + admin_password.encode("utf-8"),
+            "sha256",
+        )
         self._ttl_seconds = max(3600, int(ttl_hours) * 3600)
         self.cookie_secure = cookie_secure
         self._failed_attempts: OrderedDict[str, List[float]] = OrderedDict()

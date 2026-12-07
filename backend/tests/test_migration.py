@@ -89,8 +89,14 @@ async def test_v14_deduplicates_creators_without_losing_history_or_queued_target
                 (2, "pornhub", "alice", "pornstar", 1, ""),
                 (3, "pornhub", "alice", "favorites", 1, ""),
                 (4, "xhamster", "alice", "creator", 1, ""),
+                (5, "pornhub", "ALICE", "model", 0, ""),
             ],
         )
+        conn.executemany("UPDATE targets SET today_new_date=?, today_new_count=?, today_new_viewkeys=? WHERE id=?", [
+            ("2026-12-05", 2, '["a", "b"]', 1),
+            ("2026-12-05", 3, '["b", "c"]', 2),
+            ("2026-12-04", 1, '["yesterday"]', 5),
+        ])
         conn.execute("INSERT INTO jobs(kind, params_json, created_at) VALUES('baseline_sync', ?, '2026-01-01')",
                      (json.dumps({"target_id": 1}),))
         conn.execute("INSERT INTO jobs(kind, params_json, created_at) VALUES('auto_update', ?, '2026-01-01')",
@@ -105,6 +111,10 @@ async def test_v14_deduplicates_creators_without_losing_history_or_queued_target
         targets = {target["id"]: target for target in await repo.list_targets()}
         assert set(targets) == {2, 3, 4}
         assert targets[2]["enabled"] and targets[2]["display_name"] == "Alice Display"
+        merged = await db.fetch_one("SELECT today_new_date, today_new_count, today_new_viewkeys FROM targets WHERE id=2")
+        assert merged["today_new_date"] == "2026-12-05"
+        assert merged["today_new_count"] == 4  # three unique IDs and one unattributed count
+        assert json.loads(merged["today_new_viewkeys"]) == ["a", "b", "c"]
         assert all(not target["baseline_pending"] for target in targets.values())
         assert (await repo.get_job(1))["params"]["target_id"] == 2
         assert (await repo.get_job(2))["params"]["target_ids"] == [2, 3, 4]

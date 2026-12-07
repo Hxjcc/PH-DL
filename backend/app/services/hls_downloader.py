@@ -1633,43 +1633,46 @@ async def download_hls_to_mp4(
                         raw_size += audio_stream.stat().st_size
                     emit_progress(raw_size, raw_size, 0.0, "remuxing")
 
-                    # Reserve disk space roughly equal to downloaded stream for lossless faststart MP4 remux.
-                    with disk.reserve(raw_size):
-                        remuxed_mp4 = hls_dir / "remuxed.mp4"
-                        with contextlib.suppress(OSError):
-                            remuxed_mp4.unlink(missing_ok=True)
-                        is_ts = await asyncio.to_thread(_looks_like_ts, raw_stream)
-                        ok_remux, remux_err = await _remux_stream_to_mp4(
-                            ffmpeg_bin=ffmpeg_bin,
-                            input_path=raw_stream,
-                            output_path=remuxed_mp4,
-                            is_ts=is_ts,
-                            cancel_event=stop,
-                            **({"audio_path": audio_stream} if audio_stream is not None else {}),
-                        )
-                        if stop.is_set():
-                            raise StopRequested
-                        if not ok_remux:
-                            last_error = f"HLS 封装失败: {remux_err}"
-                            should_retry = True
-                        else:
-                            final_size = remuxed_mp4.stat().st_size if remuxed_mp4.is_file() else 0
-                            if not await asyncio.to_thread(is_valid_video_file, remuxed_mp4, min_file_size_bytes, final_size):
-                                with contextlib.suppress(OSError):
-                                    remuxed_mp4.unlink(missing_ok=True)
-                                last_error = "封装后的 MP4 未通过完整性校验"
+                    remuxed_mp4 = hls_dir / "remuxed.mp4"
+                    remuxed_mp4.unlink(missing_ok=True)
+                    try:
+                        # Reserve room for the new faststart MP4 after removing the old draft.
+                        with disk.reserve(raw_size):
+                            is_ts = await asyncio.to_thread(_looks_like_ts, raw_stream)
+                            ok_remux, remux_err = await _remux_stream_to_mp4(
+                                ffmpeg_bin=ffmpeg_bin,
+                                input_path=raw_stream,
+                                output_path=remuxed_mp4,
+                                is_ts=is_ts,
+                                cancel_event=stop,
+                                **({"audio_path": audio_stream} if audio_stream is not None else {}),
+                            )
+                            if stop.is_set():
+                                raise StopRequested
+                            if not ok_remux:
+                                last_error = f"HLS 封装失败: {remux_err}"
                                 should_retry = True
                             else:
-                                final = download_dir / f"{base_name}.mp4"
-                                if final.exists() and not replace_existing:
-                                    tag = normalized_quality(current_quality)
-                                    stem = f"{base_name}.{tag + 'p' if tag else 'download'}"
-                                    final = download_dir / f"{stem}.mp4"
-                                    suffix = 2
-                                    while final.exists():
-                                        final = download_dir / f"{stem}.{suffix}.mp4"
-                                        suffix += 1
-                                os.replace(remuxed_mp4, final)
+                                final_size = remuxed_mp4.stat().st_size if remuxed_mp4.is_file() else 0
+                                if not await asyncio.to_thread(is_valid_video_file, remuxed_mp4, min_file_size_bytes, final_size):
+                                    last_error = "封装后的 MP4 未通过完整性校验"
+                                    should_retry = True
+                                else:
+                                    if stop.is_set():
+                                        raise StopRequested
+                                    final = download_dir / f"{base_name}.mp4"
+                                    if final.exists() and not replace_existing:
+                                        tag = normalized_quality(current_quality)
+                                        stem = f"{base_name}.{tag + 'p' if tag else 'download'}"
+                                        final = download_dir / f"{stem}.mp4"
+                                        suffix = 2
+                                        while final.exists():
+                                            final = download_dir / f"{stem}.{suffix}.mp4"
+                                            suffix += 1
+                                    os.replace(remuxed_mp4, final)
+                    finally:
+                        with contextlib.suppress(OSError):
+                            remuxed_mp4.unlink(missing_ok=True)
 
                     if not should_retry:
                         shutil.rmtree(hls_dir, ignore_errors=True)

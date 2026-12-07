@@ -482,24 +482,99 @@ test('older REST job detail cannot replace progress received from the WebSocket 
   }
 })
 
-test('resync_required reloads the jobs list, overview, and a pinned task detail', async () => {
+test.each(['resync_required', 'reconnect'])('%s reloads job details and cached workspace resources', async (kind) => {
   vi.useFakeTimers()
   mockSessionStorage('/jobs')
   const store = seedRouteStore()
   const task = job(1, 'completed', 1)
   const listJobs = vi.spyOn(api, 'listJobs').mockResolvedValue({ items: [task] })
   const overviewApi = vi.spyOn(api, 'overview').mockResolvedValue(overview)
+  const listTargets = vi.spyOn(api, 'listTargets').mockResolvedValue({ items: [] })
+  const tempFiles = vi.spyOn(api, 'listTempFiles').mockResolvedValue({ items: [] })
+  const listVideos = vi.spyOn(api, 'listVideos').mockResolvedValue({ ...history, items: [], total: 0 })
   const detail = vi.spyOn(api, 'getJob').mockResolvedValue({ job: task, items: [] })
   const unpin = store.pinJobDetail(1)
   const send = startTestEventStream(store)
   try {
-    send({ type: 'resync_required', data: {} })
+    if (kind === 'reconnect') {
+      const socket = (store._wsClient as EventStreamClient).ws!
+      socket.onopen?.(new Event('open'))
+      socket.onclose?.({ code: 1006 } as CloseEvent)
+      await vi.advanceTimersByTimeAsync(1000)
+      ;(store._wsClient as EventStreamClient).ws?.onopen?.(new Event('open'))
+    } else {
+      send({ type: 'resync_required', data: {} })
+    }
     await vi.advanceTimersByTimeAsync(300)
     assert.equal(listJobs.mock.calls.length, 1)
     assert.equal(overviewApi.mock.calls.length, 1)
     assert.deepEqual(detail.mock.calls, [[1]])
+    assert.equal(listTargets.mock.calls.length, 1)
+    assert.equal(tempFiles.mock.calls.length, 1)
+    assert.equal(listVideos.mock.calls.length, 1)
+    assert.deepEqual(store.targetsCache, [])
+    assert.deepEqual(store.tempFiles, [])
+    assert.equal(store.historyCache?.total, 0)
+    assert.equal(store.historyRevision, 1)
   } finally {
     unpin()
+    store.handleUnauthorized()
+  }
+})
+
+test.each(['terminal', 'retry', 'job_items_changed', 'resync_required'])('stale slice prefetch is discarded after %s', async (kind) => {
+  vi.useFakeTimers()
+  mockSessionStorage('/jobs')
+  const store = seedRouteStore()
+  const active = { ...job(31, kind === 'retry' ? 'failed' : 'running', 1), total_items: 900 }
+  const query = { page: 2, page_size: 50, status: 'all' }
+  store.jobs = [active]
+  const response: JobDetailResponse = {
+    job: active, items: [makeJobItem(1, 31, { status: 'failed' })], paginated: true,
+    total: 900, total_all: 900, page: 2, page_size: 50, status: 'all', status_counts: { failed: 1 },
+  }
+  let resolveOld!: (result: JobDetailResponse) => void
+  vi.spyOn(api, 'getJob')
+    .mockResolvedValueOnce({ ...response, page: 1 })
+    .mockImplementationOnce(() => new Promise(resolve => { resolveOld = resolve }))
+    .mockResolvedValue({ ...response, items: [makeJobItem(2, 31, { status: 'done' })] })
+  vi.spyOn(api, 'listJobs').mockResolvedValue({ items: [active] })
+  vi.spyOn(api, 'overview').mockResolvedValue(overview)
+  vi.spyOn(api, 'listTargets').mockResolvedValue({ items: [target] })
+  vi.spyOn(api, 'listTempFiles').mockResolvedValue({ items: [] })
+  vi.spyOn(api, 'listVideos').mockResolvedValue(history)
+  const send = startTestEventStream(store)
+  try {
+    await store.loadJobDetail(31, { ...query, page: 1 })
+    const old = store.prefetchJobDetailSlice(31, query)
+    if (kind === 'resync_required') send({ type: 'resync_required', data: {} })
+    else if (kind === 'job_items_changed') send({ type: 'job_items_changed', ts: '', data: { job_id: 31 } })
+    else send({ type: 'job_updated', ts: '', data: { ...active, ...job(31, kind === 'terminal' ? 'completed' : 'queued', 2, 1) } })
+
+    await store.prefetchJobDetailSlice(31, query)
+    resolveOld(response)
+    await old
+    assert.equal(store.activateJobDetailSlice(31, query).fresh, true)
+    assert.deepEqual(store.jobItems[31]?.map(item => item.id), [2])
+  } finally {
+    store.handleUnauthorized()
+  }
+})
+
+test('an aborted subscription dialog request cannot populate the cache', async () => {
+  const store = seedRouteStore()
+  const controller = new AbortController()
+  let resolveList!: (result: Awaited<ReturnType<typeof api.subscriptions>>) => void
+  const subscriptions = vi.spyOn(api, 'subscriptions').mockImplementation(() => new Promise(resolve => { resolveList = resolve }))
+  try {
+    const pending = store.loadSubscriptions('', true, 'xhamster', controller.signal)
+    await Promise.resolve()
+    assert.equal(subscriptions.mock.calls[0]?.[2], controller.signal)
+    controller.abort()
+    resolveList({ site: 'xhamster', username: 'fixture', subscriptions: [] })
+    await assert.rejects(pending, { name: 'AbortError' })
+    assert.deepEqual(store.subscriptionsCache, {})
+  } finally {
     store.handleUnauthorized()
   }
 })

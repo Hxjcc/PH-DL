@@ -604,7 +604,13 @@ function clearLoadingTimer() {
   loading.value = false
 }
 
-onDeactivated(clearLoadingTimer)
+onDeactivated(() => {
+  clearLoadingTimer()
+  addModalOpen.value = false
+  baselineModalOpen.value = false
+  editModalOpen.value = false
+  subsModalOpen.value = false
+})
 onUnmounted(clearLoadingTimer)
 
 async function saveSchedule() {

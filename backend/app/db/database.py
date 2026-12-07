@@ -207,16 +207,18 @@ class Database:
             conn = self.read_conn
             self._read_owner = owner
             try:
-                if conn is self.conn or conn.isolation_level is not None or conn.in_transaction:
+                if conn is self.conn or conn.isolation_level is not None:
                     yield conn
                 else:
-                    try:
+                    async def begin() -> None:
                         async with conn.execute("BEGIN DEFERRED"):
                             pass
+
+                    try:
+                        await _settle_sql(begin())
                         yield conn
                     finally:
-                        if conn.in_transaction:
-                            await _settle_sql(conn.rollback())
+                        await _settle_sql(conn.rollback())
             finally:
                 self._read_owner = None
 

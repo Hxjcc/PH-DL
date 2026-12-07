@@ -475,6 +475,7 @@ interface WsEventData {
   job_scheduler: SchedulerStatus | { job_id: number; cleared: true }
   job_scan: ScanStatusEntry | { job_id: number; cleared: true }
   overview_changed: Record<string, never>
+  history_changed: Record<string, never>
   targets_changed: Record<string, unknown>
   subscriptions_changed: Record<string, unknown>
 }
