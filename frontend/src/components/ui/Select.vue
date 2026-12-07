@@ -1,5 +1,5 @@
 <script setup lang="ts" generic="T extends string | number | null | undefined">
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
 import {
   SelectRoot,
   SelectTrigger,
@@ -16,6 +16,7 @@ import type { ClassValue } from 'clsx'
 import { Check, ChevronsUpDown } from 'lucide-vue-next'
 import { cn } from '../../lib/utils'
 import { useRipple } from '../../composables/useRipple'
+import { useCloseOnExternalScroll } from '../../composables/useCloseOnExternalScroll'
 
 defineOptions({ inheritAttrs: false })
 
@@ -37,7 +38,17 @@ const props = withDefaults(defineProps<{
   class: '',
 })
 
-const emit = defineEmits<{ 'update:modelValue': [value: EncodedValue]; change: [value: EncodedValue] }>()
+const emit = defineEmits<{
+  'update:modelValue': [value: EncodedValue]
+  change: [value: EncodedValue]
+  'option-hover': [value: EncodedValue]
+  'open-change': [open: boolean]
+}>()
+const open = ref(false)
+useCloseOnExternalScroll(open)
+watch(open, (val) => {
+  emit('open-change', val)
+})
 const { ripples, handlePointerDown } = useRipple(() => props.disabled)
 
 const normalizedOptions = computed(() =>
@@ -82,10 +93,16 @@ function handleUpdate(value: AcceptableValue) {
   emit('update:modelValue', next)
   emit('change', next)
 }
+
+function handleOptionHover(encoded: string, event: PointerEvent) {
+  if (event.pointerType === 'touch') return
+  emit('option-hover', (encoded === EMPTY_SENTINEL ? '' : encoded) as EncodedValue)
+}
 </script>
 
 <template>
   <SelectRoot
+    v-model:open="open"
     :model-value="encodedValue"
     :disabled="disabled"
     @update:model-value="handleUpdate"
@@ -113,14 +130,16 @@ function handleUpdate(value: AcceptableValue) {
         align="start"
         :body-lock="false"
         :side-offset="5"
-        :collision-padding="8"
-        class="select-content z-[60] max-h-72 min-w-[var(--reka-select-trigger-width)] max-w-[var(--reka-select-content-available-width)] overflow-hidden rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg outline-none data-[state=open]:animate-select-in data-[state=closed]:animate-select-out"
+        :hide-when-detached="true"
+        :collision-padding="{ top: 64, right: 8, bottom: 8, left: 8 }"
+        class="select-content z-[60] max-h-72 min-w-[var(--reka-select-trigger-width)] max-w-[var(--reka-select-content-available-width)] overflow-hidden rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg outline-none data-[state=open]:animate-select-in data-[state=closed]:animate-select-out data-[state=closed]:pointer-events-none"
       >
-        <SelectViewport>
+        <SelectViewport class="overscroll-contain">
           <SelectItem
             v-for="option in normalizedOptions"
             :key="option.encoded"
             :value="option.encoded"
+            @pointerenter="handleOptionHover(option.encoded, $event)"
             :class="
               cn(
                 'relative flex w-full cursor-pointer select-none items-center rounded-sm outline-none transition-colors duration-100 data-[disabled]:pointer-events-none data-[disabled]:opacity-50 data-[highlighted]:bg-accent data-[highlighted]:text-accent-foreground data-[state=checked]:bg-brand/10 data-[state=checked]:font-medium data-[state=checked]:text-brand',

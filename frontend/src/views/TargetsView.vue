@@ -32,6 +32,7 @@ import type { CreateTargetRequest, RuntimeSettings, SiteKey, SubscriptionItem, T
 import { useAppStore } from '../stores/app'
 import { avatarGradient, formatDateTime, siteMeta, targetTypeMeta } from '../utils/format'
 import { buildTargetProfileVideosUrl, extractTargetFromInput, parseTargetUsernames } from '../utils/targetInput'
+import { prefetchHistoryQuery, readHistoryMetaCache } from '../utils/historyCache'
 import {
   TARGETS_PAGE_SIZES,
   readListPreference,
@@ -326,16 +327,56 @@ function targetVideoCountTitle(t: TargetRecord) {
   return `共索引 ${total} 个视频（已入库 ${saved} · 仅基线 ${baseline}），点击前往历史记录查看`
 }
 
-function openTargetHistory(t: TargetRecord) {
-  const site = t.site || 'pornhub'
+let targetHistoryPrefetchTimer: ReturnType<typeof setTimeout> | null = null
+
+function resolveTargetHistoryFilter(t: TargetRecord): { site: SiteKey; uploader: string } | null {
+  const site: SiteKey = t.site === 'xhamster' ? 'xhamster' : 'pornhub'
   const uploader =
     t.target_type === 'liked'
       ? 'My_Liked'
       : site === 'xhamster' && t.target_type === 'favorites'
         ? 'My_Favorites'
         : String(t.username || '').trim()
-  if (!uploader) return
-  router.push({ name: 'history', query: { uploader, site } })
+  return uploader ? { site, uploader } : null
+}
+
+function cancelTargetHistoryPrefetchTimer() {
+  if (targetHistoryPrefetchTimer !== null) {
+    clearTimeout(targetHistoryPrefetchTimer)
+    targetHistoryPrefetchTimer = null
+  }
+}
+
+function scheduleTargetHistoryPrefetch(t: TargetRecord, event: PointerEvent) {
+  if (event.pointerType === 'touch') return
+  cancelTargetHistoryPrefetchTimer()
+  const target = resolveTargetHistoryFilter(t)
+  if (!target) return
+  targetHistoryPrefetchTimer = setTimeout(() => {
+    targetHistoryPrefetchTimer = null
+    prefetchHistoryQuery(
+      {
+        site: target.site,
+        search: '',
+        uploader: target.uploader,
+        status: '',
+        quality: '',
+        time_range: '',
+        sort_by: 'activity',
+        page: 1,
+        page_size: store.historyPageSize,
+        include_meta: !readHistoryMetaCache(target.site),
+      },
+      'hover',
+    )
+  }, 90)
+}
+
+function openTargetHistory(t: TargetRecord) {
+  cancelTargetHistoryPrefetchTimer()
+  const target = resolveTargetHistoryFilter(t)
+  if (!target) return
+  router.push({ name: 'history', query: { uploader: target.uploader, site: target.site } })
 }
 
 function parseCreatedTs(iso: string | null | undefined) {
@@ -559,6 +600,7 @@ onActivated(() => {
 
 function clearLoadingTimer() {
   if (loadingTimer !== null) clearTimeout(loadingTimer)
+  cancelTargetHistoryPrefetchTimer()
   loading.value = false
 }
 
@@ -1143,6 +1185,8 @@ async function handleDelete(t: TargetRecord) {
                     type="button"
                     class="inline-flex items-center gap-1 rounded-full border border-border/80 bg-surface-subtle px-2 py-0 text-[11px] font-medium text-muted-foreground tabular-nums transition-colors hover:border-brand/35 hover:text-foreground cursor-pointer"
                     :title="targetVideoCountTitle(t)"
+                    @pointerenter="scheduleTargetHistoryPrefetch(t, $event)"
+                    @pointerleave="cancelTargetHistoryPrefetchTimer"
                     @click="openTargetHistory(t)"
                   >
                     <Film class="w-3 h-3 opacity-75 shrink-0" />
@@ -1307,6 +1351,8 @@ async function handleDelete(t: TargetRecord) {
                     type="button"
                     class="inline-flex items-center gap-1 rounded-full border border-border/80 bg-surface-subtle px-2.5 py-0.5 text-xs font-medium text-muted-foreground tabular-nums transition-colors hover:border-brand/35 hover:text-foreground cursor-pointer"
                     :title="targetVideoCountTitle(t)"
+                    @pointerenter="scheduleTargetHistoryPrefetch(t, $event)"
+                    @pointerleave="cancelTargetHistoryPrefetchTimer"
                     @click="openTargetHistory(t)"
                   >
                     <Film class="w-3 h-3 opacity-75 shrink-0" />

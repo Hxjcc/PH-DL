@@ -560,12 +560,17 @@ class Repository:
         if not sets:
             return
         params.append(target_id)
-        await self.db.execute(f"UPDATE targets SET {', '.join(sets)} WHERE id = ?", params)
+        await self.db.execute(
+            f"UPDATE targets SET {', '.join(sets)} WHERE id = ?",
+            params,
+            touches_video_meta=bool((display_name or "").strip()),
+        )
 
     async def mark_unchecked_target_baseline_pending(self, target_id: int) -> None:
         await self.db.execute(
             "UPDATE targets SET baseline_pending = 1 WHERE id = ? AND last_checked_at IS NULL",
             (target_id,),
+            touches_video_meta=False,
         )
 
     async def update_target_profile_by_username(
@@ -733,6 +738,7 @@ class Repository:
                 json.dumps(merged_vkeys, ensure_ascii=False),
                 target_id,
             ),
+            touches_video_meta=False,
         )
 
     async def delete_target(self, target_id: int) -> bool:
@@ -1235,7 +1241,7 @@ class Repository:
             return cached[1]
         rows = await self.db.fetch_all(
             """
-            SELECT LOWER(site) AS site_low, LOWER(username) AS uname, display_name
+            SELECT LOWER(site) AS site_low, LOWER(TRIM(username)) AS uname, display_name
             FROM targets
             WHERE display_name != ''
             ORDER BY id ASC
@@ -1266,23 +1272,70 @@ class Repository:
         page_size: int = 30,
         known_total: Optional[int] = None,
         conn: Optional[aiosqlite.Connection] = None,
+        snapshot_version: Optional[int] = None,
     ) -> Tuple[List[Dict[str, Any]], int]:
         clauses = []
         params: List[Any] = []
         site_filter = normalize_site(site) if (site or "").strip() else ""
-        if site_filter:
+        search_clean = search.strip()
+        uploader_clean = uploader.strip()
+        uploader_lower = uploader_clean.lower()
+
+        site_folded_into_uploader = False
+        if uploader_clean:
+            if uploader_lower == "my_liked":
+                if site_filter:
+                    clauses.append(
+                        "v.rowid IN ("
+                        "SELECT rowid FROM videos WHERE site = ? AND LOWER(uploader) = 'my_liked' "
+                        "UNION "
+                        "SELECT rowid FROM videos WHERE LOWER(target_type) = 'liked' AND site = ?"
+                        ")"
+                    )
+                    params.extend((site_filter, site_filter))
+                    site_folded_into_uploader = True
+                else:
+                    clauses.append(
+                        "v.rowid IN ("
+                        "SELECT rowid FROM videos WHERE LOWER(uploader) = 'my_liked' "
+                        "UNION "
+                        "SELECT rowid FROM videos WHERE LOWER(target_type) = 'liked'"
+                        ")"
+                    )
+            elif uploader_lower == "my_favorites":
+                if site_filter == "xhamster":
+                    clauses.append(
+                        "v.rowid IN ("
+                        "SELECT rowid FROM videos WHERE site = 'xhamster' AND LOWER(uploader) = 'my_favorites' "
+                        "UNION "
+                        "SELECT rowid FROM videos WHERE LOWER(target_type) = 'favorites' AND site = 'xhamster'"
+                        ")"
+                    )
+                    site_folded_into_uploader = True
+                elif site_filter:
+                    clauses.append("v.site = ?")
+                    params.append(site_filter)
+                    clauses.append("LOWER(v.uploader) = 'my_favorites'")
+                    site_folded_into_uploader = True
+                else:
+                    clauses.append(
+                        "v.rowid IN ("
+                        "SELECT rowid FROM videos WHERE LOWER(uploader) = 'my_favorites' "
+                        "UNION "
+                        "SELECT rowid FROM videos WHERE LOWER(target_type) = 'favorites' AND site = 'xhamster'"
+                        ")"
+                    )
+            else:
+                if site_filter:
+                    clauses.append("v.site = ?")
+                    params.append(site_filter)
+                    site_folded_into_uploader = True
+                clauses.append("LOWER(v.uploader) = LOWER(?)")
+                params.append(uploader_clean)
+
+        if site_filter and not site_folded_into_uploader:
             clauses.append("v.site = ?")
             params.append(site_filter)
-        search_clean = search.strip()
-        if uploader.strip():
-            u_clean = uploader.strip()
-            if u_clean.lower() == "my_liked":
-                clauses.append("(LOWER(v.uploader) = 'my_liked' OR LOWER(v.target_type) = 'liked')")
-            elif u_clean.lower() == "my_favorites":
-                clauses.append("(LOWER(v.uploader) = 'my_favorites' OR (v.site = 'xhamster' AND LOWER(v.target_type) = 'favorites'))")
-            else:
-                clauses.append("LOWER(v.uploader) = LOWER(?)")
-                params.append(u_clean)
         if status.strip():
             clauses.append("v.status = ?")
             params.append(status.strip())
@@ -1317,6 +1370,11 @@ class Repository:
 
         offset = max(0, (page - 1) * page_size)
         async with (self.db.read() if conn is None else nullcontext(conn)) as read_conn:
+            effective_snapshot = (
+                snapshot_version
+                if snapshot_version is not None
+                else (self.db.video_meta_version if conn is None else None)
+            )
             if search_clean:
                 like = f"%{search_clean}%"
                 target_rows = await self.db.fetch_all(
@@ -1356,23 +1414,9 @@ class Repository:
                 params.extend(search_params)
 
             where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-            if known_total is not None:
-                total = int(known_total)
-            else:
-                total_row = await self.db.fetch_one(
-                    f"SELECT COUNT(*) AS cnt FROM videos v {where_sql}",
-                    params,
-                    conn=read_conn,
-                )
-                total = int(total_row["cnt"]) if total_row else 0
             rows = await self.db.fetch_all(
                 f"""
-                SELECT v.*, (
-                    SELECT t.display_name FROM targets t
-                    WHERE t.site = v.site AND LOWER(TRIM(t.username)) = LOWER(TRIM(v.uploader))
-                      AND t.display_name != ''
-                    ORDER BY t.id LIMIT 1
-                ) AS target_display_name
+                SELECT v.*
                 FROM videos v
                 {where_sql}
                 ORDER BY {order_sql}
@@ -1381,13 +1425,29 @@ class Repository:
                 [*params, page_size, offset],
                 conn=read_conn,
             )
+            if known_total is not None:
+                total = int(known_total)
+            elif len(rows) < page_size and (offset == 0 or len(rows) > 0):
+                total = offset + len(rows)
+            else:
+                total_row = await self.db.fetch_one(
+                    f"SELECT COUNT(*) AS cnt FROM videos v {where_sql}",
+                    params,
+                    conn=read_conn,
+                )
+                total = int(total_row["cnt"]) if total_row else 0
+            display_map = (
+                await self._get_target_display_map(conn=read_conn, snapshot_version=effective_snapshot)
+                if rows
+                else {}
+            )
         for row in rows:
             s_low = normalize_site(row.get("site"))
             row["site"] = s_low
             uname = str(row.get("uploader") or "").strip().lower()
             t_low = str(row.get("target_type") or "").strip().lower()
             stored_dn = str(row.get("uploader_display_name") or "").strip()
-            target_display_name = row.pop("target_display_name")
+            target_display_name = display_map.get((s_low, uname), "") if uname else ""
             if uname == "my_liked" or (not uname and t_low == "liked"):
                 row["uploader_display_name"] = "Liked Videos"
             elif s_low == "xhamster" and (uname == "my_favorites" or (not uname and t_low == "favorites")):

@@ -18,9 +18,22 @@ import {
   CalendarDays,
 } from 'lucide-vue-next'
 import { api } from '../api/client'
-import type { SiteKey, VideoFilterFacets, VideoFilters, VideoRecord, VideoStats, VideoStatus } from '../types/api'
+import type { SiteKey, VideoFilters, VideoRecord, VideoStatus } from '../types/api'
 import { useAppStore } from '../stores/app'
 import { formatBytes, formatDateTime, formatPublishedDate, formatVideoDuration, videoStatusMeta } from '../utils/format'
+import {
+  buildHistoryQueryKey,
+  cancelHistoryPrefetches,
+  getInflightHistoryPrefetch,
+  invalidateHistoryCaches,
+  prefetchHistoryQuery,
+  readHistoryMetaCache,
+  readHistoryQueryCache,
+  writeHistoryMetaCache,
+  writeHistoryQueryCache,
+  type HistoryFacets,
+  type HistoryStats,
+} from '../utils/historyCache'
 import Card from '../components/ui/Card.vue'
 import Button from '../components/ui/Button.vue'
 import Badge from '../components/ui/Badge.vue'
@@ -42,8 +55,6 @@ const VALID_HISTORY_STATUSES = new Set(['uploaded', 'downloaded', 'baseline'])
 const VALID_HISTORY_TIME_RANGES = new Set(['published_7d', 'published_30d', 'activity_7d'])
 const VALID_HISTORY_SORTS = new Set(['activity', 'published'])
 
-type HistoryStats = Omit<VideoStats, 'baseline_missing_metadata'> & Partial<Pick<VideoStats, 'baseline_missing_metadata'>>
-type VideoPage = { items: VideoRecord[]; total: number }
 type Timer = ReturnType<typeof setTimeout>
 
 function firstQueryStr(val: LocationQuery[string] | undefined) {
@@ -95,7 +106,7 @@ const activeDeleteKey = ref('')
 const deletePopoverDefaultOpen = ref(false)
 const items = shallowRef(cached && initialIsDefault ? [...cached.items] : [])
 const total = ref(cached && initialIsDefault ? cached.total : 0)
-const facets = ref<Omit<VideoFilterFacets, 'sites'>>(
+const facets = ref<HistoryFacets>(
   cached
     ? {
         uploaders: [...(cached.facets?.uploaders || [])],
@@ -117,6 +128,12 @@ const filters = reactive<VideoFilters>({
   page_size: store.historyPageSize,
 })
 const statsSite = ref<VideoFilters['site'] | null>(cached || store.overview?.videos ? '' : null)
+if (cached?.stats && cached?.facets) {
+  writeHistoryMetaCache('', cached.stats, cached.facets)
+  if (initialIsDefault) {
+    writeHistoryQueryCache(buildHistoryQueryKey(filters), [...cached.items], cached.total)
+  }
+}
 const loadingHistory = computed(() => loading.value || (
   store.hydratedFromCache && isDefaultFilters() && !store.hasRouteCache('history')
 ))
@@ -272,100 +289,106 @@ let debounceTimer: Timer | null = null
 let loadingTimer: Timer | null = null
 let fetchingTimer: Timer | null = null
 let prefetchTimer: Timer | null = null
+let uploaderPrefetchTimer: Timer | null = null
 let reqSeq = 0
 let activatedOnce = false
 let routeActive = false
+let syncingOwnHistoryCache = false
 let activeAbortController: AbortController | null = null
 
-const QUERY_CACHE_MAX = 48
-const QUERY_CACHE_TTL_MS = 45_000
-const queryCache = new Map<string, VideoPage & { ts: number }>()
-const inflightPrefetches = new Map<string, { promise: Promise<VideoPage | null>; controller: AbortController }>()
-
-function buildQueryCacheKey(page = filters.page) {
-  return [
-    filters.site,
-    filters.search.trim(),
-    filters.uploader,
-    filters.status,
-    filters.quality,
-    filters.time_range,
-    filters.sort_by,
-    page,
-    filters.page_size,
-  ].join('\x1f')
-}
-
-function readQueryCache(key: string) {
-  const entry = queryCache.get(key)
-  if (!entry) return null
-  if (Date.now() - entry.ts > QUERY_CACHE_TTL_MS) {
-    queryCache.delete(key)
-    return null
-  }
-  queryCache.delete(key)
-  queryCache.set(key, entry)
-  return entry
-}
-
-function writeQueryCache(key: string, itemsList: VideoRecord[], totalCount: number) {
-  queryCache.delete(key)
-  queryCache.set(key, { items: itemsList, total: totalCount, ts: Date.now() })
-  if (queryCache.size > QUERY_CACHE_MAX) {
-    const oldestKey = queryCache.keys().next().value
-    if (oldestKey !== undefined) queryCache.delete(oldestKey)
-  }
-}
-
-function cancelAllPrefetches() {
-  clearTimeout(prefetchTimer ?? undefined)
-  prefetchTimer = null
-  for (const entry of inflightPrefetches.values()) {
-    entry.controller.abort()
-  }
-  inflightPrefetches.clear()
-}
-
-function invalidateQueryCache() {
-  queryCache.clear()
-  cancelAllPrefetches()
-}
-
-function prefetchPage(targetPage: number) {
-  if (targetPage < 1 || targetPage > totalPages.value || targetPage === filters.page) return
-  const key = buildQueryCacheKey(targetPage)
-  if (readQueryCache(key) || inflightPrefetches.has(key)) return
-
-  const controller = new AbortController()
-  const query = {
-    site: filters.site,
+function currentQueryCacheKey(overrides: Partial<Pick<VideoFilters, 'site' | 'uploader' | 'page'>> = {}) {
+  return buildHistoryQueryKey({
+    site: overrides.site ?? filters.site,
     search: filters.search,
-    uploader: filters.uploader,
+    uploader: overrides.uploader ?? filters.uploader,
     status: filters.status,
     quality: filters.quality,
     time_range: filters.time_range,
     sort_by: filters.sort_by,
-    page: targetPage,
+    page: overrides.page ?? filters.page,
+    page_size: filters.page_size,
+  })
+}
+
+function cancelUploaderPrefetchTimer() {
+  clearTimeout(uploaderPrefetchTimer ?? undefined)
+  uploaderPrefetchTimer = null
+}
+
+function cancelAllPrefetches(keepKey?: string) {
+  clearTimeout(prefetchTimer ?? undefined)
+  prefetchTimer = null
+  cancelUploaderPrefetchTimer()
+  cancelHistoryPrefetches({ keepKey })
+}
+
+function invalidateQueryCache() {
+  clearTimeout(prefetchTimer ?? undefined)
+  prefetchTimer = null
+  cancelUploaderPrefetchTimer()
+  invalidateHistoryCaches()
+}
+
+function applyMetaCache(site: VideoFilters['site']): boolean {
+  const hit = readHistoryMetaCache(site)
+  if (!hit) return false
+  facets.value = hit.facets
+  stats.value = hit.stats
+  statsSite.value = site
+  if (filters.uploader) {
+    const matchedUploader = (hit.facets.uploaders || []).find(
+      (u) => u.toLowerCase() === filters.uploader.toLowerCase(),
+    )
+    if (matchedUploader && matchedUploader !== filters.uploader) {
+      filters.uploader = matchedUploader
+      syncHistoryQueryToUrl()
+    }
+  }
+  return true
+}
+
+function prefetchPage(targetPage: number) {
+  if (targetPage < 1 || targetPage > totalPages.value || targetPage === filters.page) return
+  prefetchHistoryQuery(
+    {
+      site: filters.site,
+      search: filters.search,
+      uploader: filters.uploader,
+      status: filters.status,
+      quality: filters.quality,
+      time_range: filters.time_range,
+      sort_by: filters.sort_by,
+      page: targetPage,
+      page_size: filters.page_size,
+      include_meta: false,
+    },
+    'page',
+  )
+}
+
+function scheduleUploaderPrefetch(targetUploader: string) {
+  cancelUploaderPrefetchTimer()
+  if (!routeActive || !hasLoadedMeta()) return
+  if (targetUploader.trim().toLowerCase() === filters.uploader.trim().toLowerCase()) return
+  const query = {
+    site: filters.site,
+    search: filters.search,
+    uploader: targetUploader,
+    status: filters.status,
+    quality: filters.quality,
+    time_range: filters.time_range,
+    sort_by: filters.sort_by,
+    page: 1,
     page_size: filters.page_size,
     include_meta: false,
   }
-  const promise = api
-    .listVideos(query, { signal: controller.signal })
-    .then((res) => {
-      if (controller.signal.aborted) return null
-      const nextItems = res.items || []
-      const nextTotal = res.total || 0
-      writeQueryCache(key, nextItems, nextTotal)
-      return { items: nextItems, total: nextTotal }
-    })
-    .catch(() => null)
-    .finally(() => {
-      if (inflightPrefetches.get(key)?.controller === controller) {
-        inflightPrefetches.delete(key)
-      }
-    })
-
-  inflightPrefetches.set(key, { promise, controller })
+  const key = buildHistoryQueryKey(query)
+  if (readHistoryQueryCache(key) || getInflightHistoryPrefetch(key)) return
+  uploaderPrefetchTimer = setTimeout(() => {
+    uploaderPrefetchTimer = null
+    if (!routeActive) return
+    prefetchHistoryQuery(query, 'hover')
+  }, 90)
 }
 
 function scheduleAdjacentPrefetch() {
@@ -427,26 +450,32 @@ function applyVideoList(nextItems: VideoRecord[], nextTotal: number) {
 
 async function loadVideos({ silent = false, includeMeta = true, useCache = false } = {}) {
   if (!routeActive) return
-  const cacheKey = buildQueryCacheKey()
-  if (useCache && !includeMeta) {
-    const hit = readQueryCache(cacheKey)
-    if (hit) {
-      if (activeAbortController) {
-        activeAbortController.abort()
-        activeAbortController = null
+  if (useCache && !hasLoadedMeta()) {
+    applyMetaCache(filters.site)
+  }
+  const effectiveIncludeMeta = includeMeta || !hasLoadedMeta()
+  const cacheKey = currentQueryCacheKey()
+  if (useCache) {
+    if (!effectiveIncludeMeta) {
+      const hit = readHistoryQueryCache(cacheKey)
+      if (hit) {
+        if (activeAbortController) {
+          activeAbortController.abort()
+          activeAbortController = null
+        }
+        ++reqSeq
+        clearTimeout(loadingTimer ?? undefined)
+        clearTimeout(fetchingTimer ?? undefined)
+        applyVideoList(hit.items, hit.total)
+        loading.value = false
+        fetching.value = false
+        scheduleAdjacentPrefetch()
+        return
       }
-      ++reqSeq
-      clearTimeout(loadingTimer ?? undefined)
-      clearTimeout(fetchingTimer ?? undefined)
-      applyVideoList(hit.items, hit.total)
-      loading.value = false
-      fetching.value = false
-      scheduleAdjacentPrefetch()
-      return
     }
 
-    const pending = inflightPrefetches.get(cacheKey)
-    if (pending) {
+    const pending = getInflightHistoryPrefetch(cacheKey)
+    if (pending && (!effectiveIncludeMeta || pending.includesMeta)) {
       if (activeAbortController) {
         activeAbortController.abort()
         activeAbortController = null
@@ -464,6 +493,9 @@ async function loadVideos({ silent = false, includeMeta = true, useCache = false
       clearTimeout(loadingTimer ?? undefined)
       clearTimeout(fetchingTimer ?? undefined)
       if (prefetched) {
+        if (pending.includesMeta) {
+          applyMetaCache(filters.site)
+        }
         applyVideoList(prefetched.items, prefetched.total)
         loading.value = false
         fetching.value = false
@@ -493,14 +525,13 @@ async function loadVideos({ silent = false, includeMeta = true, useCache = false
     }, 100)
   }
   try {
-    const effectiveIncludeMeta = includeMeta || !hasLoadedMeta()
     const query = effectiveIncludeMeta ? filters : { ...filters, include_meta: false }
     const res = await api.listVideos(query, { signal: controller.signal })
     if (seq !== reqSeq) return
     const nextItems = res.items || []
     const nextTotal = res.total || 0
     applyVideoList(nextItems, nextTotal)
-    writeQueryCache(cacheKey, nextItems, nextTotal)
+    writeHistoryQueryCache(cacheKey, nextItems, nextTotal)
     if (res.facets) {
       facets.value = res.facets
       if (filters.uploader) {
@@ -517,8 +548,16 @@ async function loadVideos({ silent = false, includeMeta = true, useCache = false
       stats.value = res.stats
       statsSite.value = filters.site
     }
+    if (res.stats && res.facets) {
+      writeHistoryMetaCache(filters.site, res.stats, res.facets)
+    }
     if (isDefaultFilters() && res.facets && res.stats) {
-      store.setHistoryCache(res)
+      syncingOwnHistoryCache = true
+      try {
+        store.setHistoryCache(res)
+      } finally {
+        syncingOwnHistoryCache = false
+      }
     }
     scheduleAdjacentPrefetch()
   } catch (err: unknown) {
@@ -583,7 +622,8 @@ function triggerSearch() {
 
 function changeFilter() {
   filters.page = 1
-  cancelAllPrefetches()
+  const keepKey = currentQueryCacheKey()
+  cancelAllPrefetches(keepKey)
   clearTimeout(debounceTimer ?? undefined)
   syncHistoryQueryToUrl()
   loadVideos({ includeMeta: false, useCache: true })
@@ -592,10 +632,12 @@ function changeFilter() {
 function changeSiteFilter() {
   filters.uploader = ''
   filters.page = 1
-  cancelAllPrefetches()
+  const keepKey = currentQueryCacheKey()
+  cancelAllPrefetches(keepKey)
   clearTimeout(debounceTimer ?? undefined)
   syncHistoryQueryToUrl()
-  loadVideos({ includeMeta: true, useCache: false })
+  const metaHit = applyMetaCache(filters.site)
+  loadVideos({ includeMeta: !metaHit, useCache: metaHit })
 }
 
 function changePageSize(value: string) {
@@ -756,11 +798,43 @@ async function handleEnrichMetadata() {
   }
 }
 
+const overviewVideosSignature = computed(() => {
+  const v = store.overview?.videos
+  if (!v) return ''
+  return `${v.total}|${v.uploaded}|${v.downloaded}|${v.baseline}|${v.published_7d ?? 0}`
+})
+
+watch(overviewVideosSignature, (next, prev) => {
+  if (prev && next && next !== prev) {
+    invalidateQueryCache()
+  }
+})
+
 watch(
   () => store.historyCache,
   (val) => {
+    if (syncingOwnHistoryCache) return
     invalidateQueryCache()
-    if (!val || !isDefaultFilters() || Number(val.page_size || 30) !== filters.page_size) return
+    if (!val) return
+    if (val.stats && val.facets) {
+      writeHistoryMetaCache('', val.stats, val.facets)
+      writeHistoryQueryCache(
+        buildHistoryQueryKey({
+          site: '',
+          search: '',
+          uploader: '',
+          status: '',
+          quality: '',
+          time_range: '',
+          sort_by: 'activity',
+          page: 1,
+          page_size: Number(val.page_size || store.historyPageSize),
+        }),
+        [...val.items],
+        val.total,
+      )
+    }
+    if (!isDefaultFilters() || Number(val.page_size || 30) !== filters.page_size) return
     applyVideoList([...val.items], val.total)
     facets.value = {
       uploaders: [...(val.facets?.uploaders || [])],
@@ -813,8 +887,10 @@ watch(
     const { changed, siteChanged } = applyRouteQueryFilters()
     if (!changed) return
     clearTimeout(debounceTimer ?? undefined)
-    cancelAllPrefetches()
-    loadVideos({ silent: false, includeMeta: siteChanged, useCache: !siteChanged })
+    const keepKey = currentQueryCacheKey()
+    cancelAllPrefetches(keepKey)
+    const metaHit = !siteChanged ? hasLoadedMeta() : applyMetaCache(filters.site)
+    loadVideos({ silent: false, includeMeta: !metaHit, useCache: true })
   }
 )
 
@@ -823,14 +899,19 @@ onActivated(() => {
   const { changed } = applyRouteQueryFilters()
   if (changed) {
     activatedOnce = true
-    invalidateQueryCache()
-    loadVideos({ silent: false, includeMeta: true })
+    const keepKey = currentQueryCacheKey()
+    cancelAllPrefetches(keepKey)
+    const metaHit = hasLoadedMeta() || applyMetaCache(filters.site)
+    loadVideos({ silent: false, includeMeta: !metaHit, useCache: true })
     return
   }
   if (!activatedOnce) {
     activatedOnce = true
     if (!isDefaultFilters()) {
-      loadVideos({ silent: false, includeMeta: true })
+      const keepKey = currentQueryCacheKey()
+      cancelAllPrefetches(keepKey)
+      const metaHit = hasLoadedMeta() || applyMetaCache(filters.site)
+      loadVideos({ silent: false, includeMeta: !metaHit, useCache: true })
       return
     }
     if (store.hydratedFromCache) {
@@ -846,7 +927,6 @@ onActivated(() => {
     }
     return
   }
-  invalidateQueryCache()
   loadVideos({ silent: true, includeMeta: true })
 })
 
@@ -967,6 +1047,8 @@ onDeactivated(() => {
             :options="uploaderOptions"
             class="w-full sm:w-40"
             @change="changeFilter"
+            @option-hover="scheduleUploaderPrefetch"
+            @open-change="(isOpen) => { if (!isOpen) cancelUploaderPrefetchTimer() }"
           />
           <Select
             v-model="filters.status"

@@ -32,6 +32,15 @@ import {
   readListPreference,
   saveListPreference,
 } from '../src/utils/listPreferences'
+import {
+  buildHistoryQueryKey,
+  cancelHistoryPrefetches,
+  getInflightHistoryPrefetch,
+  invalidateHistoryCaches,
+  prefetchHistoryQuery,
+  readHistoryMetaCache,
+  readHistoryQueryCache,
+} from '../src/utils/historyCache'
 import { makeJob, makeJobItem } from './fixtures'
 
 afterEach(() => {
@@ -802,4 +811,99 @@ test('paginated job helpers build pills from status_counts, compute O(1) live me
   await api.getJob(5, { page: 2, page_size: 50, status: 'failed' })
   assert.equal(fetchMock.mock.calls[0][0], '/api/jobs/5')
   assert.equal(fetchMock.mock.calls[1][0], '/api/jobs/5?page=2&page_size=50&status=failed')
+})
+
+test('historyCache normalizes uploader casing, keeps matching inflight hover prefetch, and populates site meta', async () => {
+  invalidateHistoryCaches()
+  const baseQuery = {
+    site: 'pornhub' as const,
+    search: '',
+    uploader: 'Alice',
+    status: '' as const,
+    quality: '',
+    time_range: '' as const,
+    sort_by: 'activity' as const,
+    page: 1,
+    page_size: 30,
+  }
+  const keyLower = buildHistoryQueryKey({ ...baseQuery, uploader: ' alice ' })
+  const keyMixed = buildHistoryQueryKey(baseQuery)
+  assert.equal(keyLower, keyMixed)
+
+  let resolveHoverA!: (val: VideoListResponse) => void
+  let signalA: AbortSignal | undefined
+  let resolveHoverB!: (val: VideoListResponse) => void
+  let signalB: AbortSignal | undefined
+  const fetcher = vi.fn((query: { uploader: string }, opts?: { signal?: AbortSignal }) => {
+    return new Promise<VideoListResponse>((resolve) => {
+      if (query.uploader === 'Alice') {
+        signalA = opts?.signal
+        resolveHoverA = resolve
+      } else {
+        signalB = opts?.signal
+        resolveHoverB = resolve
+      }
+    })
+  })
+
+  // Starting a second hover prefetch aborts the first hover prefetch (single-slot).
+  prefetchHistoryQuery({ ...baseQuery, uploader: 'Alice', include_meta: false }, 'hover', fetcher)
+  assert.ok(getInflightHistoryPrefetch(keyMixed))
+  assert.equal(signalA?.aborted, false)
+
+  const keyBob = buildHistoryQueryKey({ ...baseQuery, uploader: 'Bob' })
+  prefetchHistoryQuery({ ...baseQuery, uploader: 'Bob', include_meta: true }, 'hover', fetcher)
+  assert.equal(signalA?.aborted, true)
+  assert.equal(signalB?.aborted, false)
+  assert.equal(getInflightHistoryPrefetch(keyBob)?.includesMeta, true)
+
+  // Cancelling other prefetches with keepKey preserves the matching clicked uploader request.
+  cancelHistoryPrefetches({ keepKey: keyBob })
+  assert.equal(signalB?.aborted, false)
+  const pendingBob = getInflightHistoryPrefetch(keyBob)
+  assert.ok(pendingBob)
+
+  resolveHoverB({
+    items: [
+      {
+        viewkey: 'vk_bob_1',
+        title: 'Bob Video',
+        uploader: 'Bob',
+        uploader_display_name: 'Bob Official',
+        target_type: 'model',
+        site: 'pornhub',
+        quality: '1080p',
+        video_page_url: 'https://www.pornhub.com/view_video.php?viewkey=vk_bob_1',
+        status: 'uploaded',
+        local_path: '',
+        remote_path: '',
+        file_size: 1024,
+        published_at: '2026-12-01',
+        duration_seconds: 120,
+        downloaded_at: null,
+        uploaded_at: '2026-12-02T00:00:00Z',
+        created_at: '2026-12-02T00:00:00Z',
+        upload_requested: 1,
+      },
+    ],
+    total: 1,
+    page: 1,
+    page_size: 30,
+    stats: { total: 50, uploaded: 40, downloaded: 5, baseline: 5, published_7d: 3, baseline_missing_metadata: 2 },
+    facets: { sites: ['pornhub'], uploaders: ['Bob'], uploader_labels: { Bob: 'Bob Official' }, qualities: ['1080p'] },
+  })
+  const settled = await pendingBob.promise
+  assert.equal(settled?.total, 1)
+  assert.equal(readHistoryQueryCache(keyBob)?.items[0].viewkey, 'vk_bob_1')
+  assert.equal(readHistoryMetaCache('pornhub')?.stats.total, 50)
+  assert.equal(readHistoryMetaCache('pornhub')?.facets.uploader_labels?.Bob, 'Bob Official')
+
+  // Reject stale Alice resolution after abort without writing to cache.
+  resolveHoverA({ items: [], total: 0, page: 1, page_size: 30, facets: null, stats: null })
+  await Promise.resolve()
+  assert.equal(readHistoryQueryCache(keyMixed), null)
+
+  invalidateHistoryCaches()
+  assert.equal(readHistoryQueryCache(keyBob), null)
+  assert.equal(readHistoryMetaCache('pornhub'), null)
 })

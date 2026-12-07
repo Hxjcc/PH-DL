@@ -2,6 +2,7 @@
 import { ref, watch } from 'vue'
 import { PopoverRoot, PopoverTrigger, PopoverPortal, PopoverContent } from 'reka-ui'
 import Button from './Button.vue'
+import { useCloseOnExternalScroll } from '../../composables/useCloseOnExternalScroll'
 
 const props = withDefaults(defineProps<{
   title: string
@@ -18,6 +19,7 @@ const props = withDefaults(defineProps<{
 
 const emit = defineEmits<{ confirm: []; 'open-change': [open: boolean] }>()
 const open = ref(props.defaultOpen)
+useCloseOnExternalScroll(open, 16)
 
 watch(open, (val) => {
   emit('open-change', val)
@@ -39,7 +41,8 @@ function handleConfirm() {
         side="top"
         align="end"
         :side-offset="6"
-        :collision-padding="12"
+        :hide-when-detached="true"
+        :collision-padding="{ top: 64, right: 12, bottom: 12, left: 12 }"
         class="z-50 w-[min(18rem,calc(100vw-1.5rem))] rounded-xl border border-border bg-popover p-3.5 sm:p-4 text-popover-foreground shadow-md outline-none animate-popover-in"
       >
         <div class="text-xs font-medium text-foreground leading-relaxed">{{ title }}</div>

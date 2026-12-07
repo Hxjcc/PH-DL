@@ -113,7 +113,10 @@ async def list_videos(
                 site=site, conn=conn, snapshot_version=snapshot_version,
             )
             items, total = await repo.query_videos(
-                **filters, known_total=stats["total"] if unfiltered else None, conn=conn,
+                **filters,
+                known_total=stats["total"] if unfiltered else None,
+                conn=conn,
+                snapshot_version=snapshot_version,
             )
             if stats_cached and repo.db.video_meta_version != snapshot_version:
                 stats = await repo.get_video_stats(site=site, conn=conn)

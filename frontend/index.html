@@ -21,6 +21,18 @@
           if (isDark) document.documentElement.classList.add('dark')
           var themeMeta = document.querySelector('meta[name="theme-color"]')
           if (themeMeta) themeMeta.content = isDark ? '#09090b' : '#f8f8fa'
+
+          var path = window.location.pathname || '/'
+          var isLogin = path === '/login' || path.indexOf('/login/') === 0
+          var hasSessionCache = false
+          try {
+            hasSessionCache = Boolean(
+              window.sessionStorage && window.sessionStorage.getItem('phdl-session-cache:v1')
+            )
+          } catch (e) {}
+          if (!isLogin && !hasSessionCache) {
+            document.documentElement.classList.add('boot-splash-active')
+          }
         } catch (e) {}
       })()
     </script>
@@ -28,14 +40,131 @@
       html {
         background-color: #f8f8fa;
         color: #09090b;
+        font-family: 'Segoe UI Variable', 'Segoe UI', -apple-system, BlinkMacSystemFont, 'PingFang SC',
+          'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', ui-sans-serif, system-ui, sans-serif;
       }
       html.dark {
         background-color: #09090b;
         color: #fafafa;
       }
+      body {
+        margin: 0;
+      }
+      #boot-splash {
+        display: none;
+      }
+      html.boot-splash-active #boot-splash {
+        position: fixed;
+        inset: 0;
+        z-index: 200;
+        display: grid;
+        place-items: center;
+        background-color: #f8f8fa;
+        color: #09090b;
+      }
+      html.dark.boot-splash-active #boot-splash {
+        background-color: #09090b;
+        color: #fafafa;
+      }
+      .boot-splash-inner {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 1rem;
+        text-align: center;
+      }
+      .boot-splash-mark {
+        width: 3.5rem;
+        height: 3.5rem;
+        display: block;
+      }
+      .boot-splash-title {
+        font-size: 1.125rem;
+        line-height: 1.75rem;
+        font-weight: 600;
+        letter-spacing: -0.025em;
+      }
+      .boot-splash-detail {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 0.5rem;
+        font-size: 0.875rem;
+        line-height: 1;
+        color: #71717a;
+      }
+      html.dark .boot-splash-detail {
+        color: #94949e;
+      }
+      .boot-splash-spinner {
+        width: 1rem;
+        height: 1rem;
+        flex-shrink: 0;
+        display: block;
+        shape-rendering: geometricPrecision;
+        transform-origin: center;
+        animation: boot-spin 900ms linear infinite;
+      }
+      #boot-splash.boot-splash-reveal {
+        pointer-events: none;
+        animation: boot-splash-out 360ms cubic-bezier(0.65, 0, 0.35, 1) both;
+      }
+      @keyframes boot-spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+      @keyframes boot-splash-out {
+        from {
+          clip-path: inset(0);
+        }
+        to {
+          clip-path: inset(0 0 100%);
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .boot-splash-spinner,
+        #boot-splash.boot-splash-reveal {
+          animation: none;
+        }
+      }
     </style>
   </head>
   <body class="bg-background text-foreground antialiased selection:bg-brand/20 selection:text-foreground">
+    <div id="boot-splash" role="status" aria-live="polite">
+      <div class="boot-splash-inner">
+        <svg class="boot-splash-mark" viewBox="0 0 32 32" fill="none" aria-hidden="true" focusable="false">
+          <defs>
+            <linearGradient id="phdl-boot-bg" x1="16" y1="0" x2="16" y2="32" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#27272a" />
+              <stop offset="100%" stop-color="#09090b" />
+            </linearGradient>
+          </defs>
+          <rect width="32" height="32" rx="8" fill="url(#phdl-boot-bg)" />
+          <rect x="0.5" y="0.5" width="31" height="31" rx="7.5" stroke="#fff" stroke-opacity="0.14" />
+          <path
+            d="M12.3 8.15c0-1.08 1.18-1.74 2.1-1.18l7.95 4.78c.9.54.9 1.84 0 2.38l-7.95 4.78c-.92.56-2.1-.1-2.1-1.18V8.15Z"
+            fill="#fff"
+          />
+          <path
+            d="M8.5 20.6v1.3a2.4 2.4 0 0 0 2.4 2.4h10.2a2.4 2.4 0 0 0 2.4-2.4v-1.3"
+            stroke="#fff"
+            stroke-opacity="0.62"
+            stroke-width="2.4"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+        </svg>
+        <div class="boot-splash-title">PH-DL</div>
+        <div class="boot-splash-detail">
+          <svg class="boot-splash-spinner" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.8" opacity="0.16" />
+            <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-dasharray="38 19" />
+          </svg>
+          <span>正在进入工作台</span>
+        </div>
+      </div>
+    </div>
     <div id="app"></div>
     <script type="module" src="/src/main.ts"></script>
   </body>

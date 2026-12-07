@@ -25,23 +25,34 @@ async def repo(tmp_path):
 @pytest.mark.parametrize("include_meta", [False, True])
 async def test_history_count_rows_and_metadata_use_one_snapshot(repo, monkeypatch, include_meta):
     await repo.upsert_video("old", uploader="first", quality="720p")
-    original = repo.db.fetch_one
+    original_fetch_one = repo.db.fetch_one
+    original_fetch_all = repo.db.fetch_all
     inserted = False
 
-    async def inject_write(sql, params=(), **kwargs):
+    async def inject_write_one(sql, params=(), **kwargs):
         nonlocal inserted
-        row = await original(sql, params, **kwargs)
+        row = await original_fetch_one(sql, params, **kwargs)
         if "COUNT(*)" in sql and "FROM videos" in sql and not inserted:
             inserted = True
             await repo.upsert_video("new", uploader="second", quality="1080p")
         return row
 
-    monkeypatch.setattr(repo.db, "fetch_one", inject_write)
+    async def inject_write_all(sql, params=(), **kwargs):
+        nonlocal inserted
+        rows = await original_fetch_all(sql, params, **kwargs)
+        if not include_meta and "FROM videos" in sql and not inserted:
+            inserted = True
+            await repo.upsert_video("new", uploader="second", quality="1080p")
+        return rows
+
+    monkeypatch.setattr(repo.db, "fetch_one", inject_write_one)
+    monkeypatch.setattr(repo.db, "fetch_all", inject_write_all)
     response = await asyncio.wait_for(list_videos(
         site="", search="", uploader="", status="", quality="", time_range="",
-        sort_by="activity", page=1, page_size=30, include_meta=include_meta,
+        sort_by="activity", page=1, page_size=1 if not include_meta else 30, include_meta=include_meta,
         container=SimpleNamespace(repo=repo),
     ), 3)
+    assert inserted is True
     assert response["total"] == 1 and [item["viewkey"] for item in response["items"]] == ["old"]
     if include_meta:
         assert response["stats"]["total"] == 1
@@ -337,3 +348,108 @@ async def test_schema_v16_index_and_paginated_job_detail(repo):
 
     failed_clamped = await get_job_detail(job["id"], container, page=99, page_size=10, status="failed")
     assert failed_clamped["page"] == 2 and len(failed_clamped["items"]) == 5
+
+
+async def test_schema_v17_uploader_indexes_and_fast_queries(repo):
+    # Verify Schema v17 composite uploader indexes are selected by SQLite without temp B-tree or site scans.
+    plan_site_pub = await repo.db.fetch_all(
+        """
+        EXPLAIN QUERY PLAN
+        SELECT v.* FROM videos v
+        WHERE v.site = ? AND LOWER(v.uploader) = LOWER(?)
+        ORDER BY v.published_at DESC, COALESCE(v.downloaded_at, v.uploaded_at, v.created_at) DESC, v.viewkey DESC
+        LIMIT 30 OFFSET 0
+        """,
+        ("pornhub", "alice"),
+    )
+    assert any("idx_videos_site_uploader_published" in str(r["detail"]) for r in plan_site_pub)
+    assert not any("TEMP B-TREE" in str(r["detail"]).upper() for r in plan_site_pub)
+
+    plan_site_act = await repo.db.fetch_all(
+        """
+        EXPLAIN QUERY PLAN
+        SELECT v.* FROM videos v
+        WHERE v.site = ? AND LOWER(v.uploader) = LOWER(?)
+        ORDER BY COALESCE(v.downloaded_at, v.uploaded_at, v.created_at) DESC, v.viewkey DESC
+        LIMIT 30 OFFSET 0
+        """,
+        ("pornhub", "alice"),
+    )
+    assert any("idx_videos_site_uploader_activity" in str(r["detail"]) for r in plan_site_act)
+
+    plan_up_pub = await repo.db.fetch_all(
+        """
+        EXPLAIN QUERY PLAN
+        SELECT v.* FROM videos v
+        WHERE LOWER(v.uploader) = LOWER(?)
+        ORDER BY v.published_at DESC, COALESCE(v.downloaded_at, v.uploaded_at, v.created_at) DESC, v.viewkey DESC
+        LIMIT 30 OFFSET 0
+        """,
+        ("alice",),
+    )
+    assert any("idx_videos_uploader_published" in str(r["detail"]) for r in plan_up_pub)
+    assert not any("TEMP B-TREE" in str(r["detail"]).upper() for r in plan_up_pub)
+
+    # Verify target display name resolution, pseudo-uploaders with site filters, and pagination short-circuits.
+    target = await repo.upsert_target(
+        "alice", target_type="model", display_name="Alice Official", site="pornhub",
+    )
+    await repo.upsert_video(
+        "ph_a1", uploader="Alice", status="uploaded", published_at="2026-12-01", site="pornhub",
+    )
+    await repo.upsert_video(
+        "ph_a2", uploader="alice", status="baseline", published_at="2026-12-05", site="pornhub",
+    )
+    await repo.upsert_video(
+        "ph_liked_1", uploader="My_Liked", target_type="liked", status="uploaded", site="pornhub",
+    )
+    await repo.upsert_video(
+        "ph_liked_2", uploader="bob", target_type="liked", status="baseline", site="pornhub",
+    )
+    await repo.upsert_video(
+        "xh_fav_1", uploader="carol", target_type="favorites", status="uploaded", site="xhamster",
+    )
+    await repo.upsert_video(
+        "xh_fav_2", uploader="My_Favorites", target_type="favorites", status="baseline", site="xhamster",
+    )
+
+    alice_pub, alice_total = await repo.query_videos(
+        site="pornhub", uploader="alice", sort_by="published", page=1, page_size=10,
+    )
+    assert alice_total == 2
+    assert [v["viewkey"] for v in alice_pub] == ["ph_a2", "ph_a1"]
+    assert all(v["uploader_display_name"] == "Alice Official" for v in alice_pub)
+
+    # Out-of-range page still runs COUNT(*) and reports accurate total (never offset + 0).
+    empty_p3, empty_total = await repo.query_videos(
+        site="pornhub", uploader="alice", page=3, page_size=10,
+    )
+    assert empty_p3 == [] and empty_total == 2
+
+    # Partial last page > 1 derives exact total = offset + len(rows).
+    alice_p2, alice_p2_total = await repo.query_videos(
+        site="pornhub", uploader="alice", sort_by="published", page=2, page_size=1,
+    )
+    assert len(alice_p2) == 1 and alice_p2_total == 2
+
+    # Pseudo-uploaders with and without site filter.
+    liked_ph, liked_ph_total = await repo.query_videos(site="pornhub", uploader="My_Liked")
+    assert liked_ph_total == 2 and {v["viewkey"] for v in liked_ph} == {"ph_liked_1", "ph_liked_2"}
+    liked_xh, liked_xh_total = await repo.query_videos(site="xhamster", uploader="My_Liked")
+    assert liked_xh_total == 0 and liked_xh == []
+
+    fav_xh, fav_xh_total = await repo.query_videos(site="xhamster", uploader="My_Favorites")
+    assert fav_xh_total == 2 and {v["viewkey"] for v in fav_xh} == {"xh_fav_1", "xh_fav_2"}
+    fav_ph, fav_ph_total = await repo.query_videos(site="pornhub", uploader="My_Favorites")
+    assert fav_ph_total == 0 and fav_ph == []
+
+    # mark_target_checked must NOT invalidate video_meta_version / cached video stats & facets.
+    meta_ver_before = repo.db.video_meta_version
+    await repo.mark_target_checked(target["id"], new_count=0)
+    assert repo.db.video_meta_version == meta_ver_before
+
+    # Updating display_name MUST invalidate video_meta_version and update query_videos display names.
+    await repo.update_target_profile(target["id"], display_name="Alice Renamed")
+    assert repo.db.video_meta_version > meta_ver_before
+    alice_renamed, _ = await repo.query_videos(site="pornhub", uploader="alice")
+    assert all(v["uploader_display_name"] == "Alice Renamed" for v in alice_renamed)

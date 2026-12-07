@@ -1,6 +1,6 @@
 """Unified SQLite database schema and versioned migrations."""
 
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
 
 TARGET_IDENTITY_TYPE = """
     CASE
@@ -330,6 +330,20 @@ MIGRATIONS: list[tuple[int, list[str]]] = [
         [
             "CREATE INDEX IF NOT EXISTS idx_job_items_job_status_id "
             "ON job_items(job_id, status, id);",
+        ],
+    ),
+    (
+        17,
+        [
+            "CREATE INDEX IF NOT EXISTS idx_videos_uploader_published "
+            "ON videos(LOWER(uploader), published_at DESC, "
+            "COALESCE(downloaded_at, uploaded_at, created_at) DESC, viewkey DESC);",
+            "CREATE INDEX IF NOT EXISTS idx_videos_site_uploader_activity "
+            "ON videos(site, LOWER(uploader), "
+            "COALESCE(downloaded_at, uploaded_at, created_at) DESC, viewkey DESC);",
+            "CREATE INDEX IF NOT EXISTS idx_videos_site_uploader_published "
+            "ON videos(site, LOWER(uploader), published_at DESC, "
+            "COALESCE(downloaded_at, uploaded_at, created_at) DESC, viewkey DESC);",
         ],
     ),
 ]

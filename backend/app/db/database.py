@@ -168,16 +168,19 @@ class Database:
         async with conn.execute(sql, tuple(params)) as cursor:
             return [dict(row) async for row in cursor]
 
-    async def execute(self, sql: str, params: Iterable[Any] = ()) -> int:
+    async def execute(
+        self, sql: str, params: Iterable[Any] = (), *, touches_video_meta: Optional[bool] = None,
+    ) -> int:
         async def write() -> int:
             async with self.conn.execute(sql, tuple(params)) as cursor:
                 return int(cursor.lastrowid or 0)
 
+        should_bump = _sql_touches_video_meta(sql) if touches_video_meta is None else touches_video_meta
         async with self._write_lock:
             try:
                 return await _settle_sql(write())
             finally:
-                if _sql_touches_video_meta(sql):
+                if should_bump:
                     self.bump_video_meta_version()
 
     async def execute_returning(self, sql: str, params: Iterable[Any] = ()) -> Optional[dict[str, Any]]:

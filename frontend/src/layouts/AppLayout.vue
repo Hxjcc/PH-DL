@@ -197,7 +197,7 @@ onMounted(() => {
             :to="item.path"
             :title="collapsed ? item.label : undefined"
             :class="[
-              'group relative flex items-center h-9 px-2.5 gap-2.5 rounded-md text-[13px] whitespace-nowrap overflow-hidden transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-[0.98] no-underline',
+              'group relative flex items-center h-9 px-2.5 gap-2.5 rounded-md text-[13px] whitespace-nowrap overflow-hidden transition-colors duration-100 no-underline',
               route.name === item.name
                 ? [
                     'bg-secondary text-foreground font-medium',
@@ -209,7 +209,7 @@ onMounted(() => {
             <span
               v-if="route.name === item.name"
               :class="[
-                'absolute left-0 top-2.5 bottom-2.5 w-[3px] rounded-r-full bg-brand transition-all duration-150',
+                'absolute left-0 top-2.5 bottom-2.5 w-[3px] rounded-r-full bg-brand transition-[opacity,transform] duration-150',
                 collapsed ? 'opacity-0 scale-y-0' : 'opacity-100 scale-y-100',
               ]"
             />

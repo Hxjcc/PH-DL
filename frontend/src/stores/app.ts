@@ -28,6 +28,7 @@ import type {
 } from '../types/api'
 import { appendLiveLog, mergeLogsSnapshot } from '../utils/logBuffer'
 import { JOB_LIMITS, HISTORY_PAGE_SIZES, readListPreference, saveListPreference } from '../utils/listPreferences'
+import { invalidateHistoryCaches } from '../utils/historyCache'
 import {
   broadcastSessionLogout, readLogoutTimestamp, readSessionCache, serializeSessionCache, SESSION_CACHE_KEY, type HistoryCache,
 } from './sessionCache'
@@ -984,6 +985,7 @@ export const useAppStore = defineStore('app', {
       this.rcloneRemotesCache = null
       this.historyCache = null
       this.historyLoadedAt = 0
+      invalidateHistoryCaches()
       this.jobItems = {}
       this.jobItemMeta = {}
       this.liveProgress = {}
@@ -1957,6 +1959,7 @@ export const useAppStore = defineStore('app', {
                 this.refreshTargets().catch(() => {})
               }
               this.historyLoadedAt = 0
+              invalidateHistoryCaches()
               if (this.historyCache !== null) {
                 this.refreshHistory().catch(() => {})
               }
@@ -2014,6 +2017,7 @@ export const useAppStore = defineStore('app', {
             this._scheduleOverviewRefresh()
           } else if (msg.type === 'targets_changed') {
             this.targetsLoadedAt = 0
+            invalidateHistoryCaches()
             this.refreshTargets().catch(() => {})
             this._scheduleOverviewRefresh()
           } else if (msg.type === 'subscriptions_changed') {
