@@ -216,7 +216,7 @@ def _public_job_items_with_live(items: List[dict], live: Dict[int, dict]) -> Lis
             phase = prog.get("phase", "downloading")
             it["progress_phase"] = phase
             it["speed_bps"] = prog["speed_bps"]
-            if phase in {"uploading", "verifying"}:
+            if phase in {"uploading", "verifying", "queued"}:
                 it["upload_bytes"] = prog["bytes_downloaded"]
                 if prog["bytes_total"] > 0:
                     it["bytes_total"] = prog["bytes_total"]

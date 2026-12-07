@@ -463,20 +463,28 @@ function flushPendingItemUpdates(store: JobDetailCache) {
       }
     }
 
+    let removedFromSlice = false
+
     for (const [itemId, item] of updatesById) {
+      if (item.status !== 'downloading' && item.status !== 'uploading') {
+        pendingLiveProgress?.delete(itemId)
+        delete store.liveProgress[itemId]
+      }
       const idx = idxMap.get(itemId)
       if (idx !== undefined && idx < nextList.length) {
         const current = nextList[idx]
         if (!isOlderItemUpdate(item, current)) {
           const prevStatus = current.status
-          nextList[idx] = { ...current, ...item }
+          const merged = { ...current, ...item }
+          nextList[idx] = merged
           listChanged = true
-          adjustStatusCount(prevStatus, nextList[idx].status)
+          adjustStatusCount(prevStatus, merged.status)
           if (affectedStatuses) {
             if (prevStatus) affectedStatuses.add(prevStatus)
-            if (nextList[idx].status) affectedStatuses.add(nextList[idx].status)
+            if (merged.status) affectedStatuses.add(merged.status)
           }
-          if (isPaginated && meta && meta.status !== 'all' && nextList[idx].status !== meta.status) {
+          if (isPaginated && meta && meta.status !== 'all' && merged.status !== meta.status) {
+            removedFromSlice = true
             needsFastReload = true
           }
         }
@@ -496,6 +504,13 @@ function flushPendingItemUpdates(store: JobDetailCache) {
           needsSoftReload = true
         }
       }
+    }
+
+    if (removedFromSlice && meta) {
+      const kept = nextList.filter((row) => row.status === meta.status)
+      nextList.length = 0
+      nextList.push(...kept)
+      indexJobItems(jid, nextList)
     }
 
     if (listChanged) {
@@ -535,13 +550,16 @@ function flushPendingItemUpdates(store: JobDetailCache) {
 
 function queueItemUpdate(store: JobDetailCache, item: JobItemRecord) {
   if (!item || item.id == null || item.job_id == null) return
-  if (item.status !== 'downloading' && item.status !== 'uploading') {
+  const isTerminal = item.status !== 'downloading' && item.status !== 'uploading'
+  if (isTerminal) {
     pendingLiveProgress?.delete(item.id)
-    delete store.liveProgress[item.id]
   }
   const jid = Number(item.job_id)
   detailUpdates.get(jid)?.set(item.id, item)
-  if (!Array.isArray(store.jobItems[jid])) return
+  if (!Array.isArray(store.jobItems[jid])) {
+    if (isTerminal) delete store.liveProgress[item.id]
+    return
+  }
   if (!pendingItemUpdates) pendingItemUpdates = new Map()
   let jobMap = pendingItemUpdates.get(jid)
   if (!jobMap) {
@@ -1664,12 +1682,21 @@ export const useAppStore = defineStore('app', {
           let needsFollowupReload = false
 
           for (const item of updates.values()) {
+            if (item.status !== 'downloading' && item.status !== 'uploading') {
+              pendingLiveProgress?.delete(item.id)
+              delete this.liveProgress[item.id]
+            }
             const existingRow = rows.get(item.id)
             if (existingRow) {
               if (!isOlderItemUpdate(item, existingRow)) {
                 const prevStatus = existingRow.status
                 const merged = { ...existingRow, ...item }
-                rows.set(item.id, merged)
+                if (isPaginated && resStatus !== 'all' && merged.status !== resStatus) {
+                  rows.delete(item.id)
+                  needsFollowupReload = true
+                } else {
+                  rows.set(item.id, merged)
+                }
                 if (prevStatus !== merged.status) {
                   if (prevStatus) {
                     const dec = Math.max(0, Number(statusCounts[prevStatus] || 0) - 1)
@@ -1678,9 +1705,6 @@ export const useAppStore = defineStore('app', {
                   }
                   if (merged.status) {
                     statusCounts[merged.status] = Number(statusCounts[merged.status] || 0) + 1
-                  }
-                  if (isPaginated && resStatus !== 'all' && merged.status !== resStatus) {
-                    needsFollowupReload = true
                   }
                 }
               }
@@ -1732,11 +1756,13 @@ export const useAppStore = defineStore('app', {
           touchJobItems(jid, status)
           const canHydrateLive = isActiveJobStatus(status) && !this.isJobCancelling(jid)
           if (canHydrateLive) {
+            const hydratedFromLive = new Set<number>()
             if (res.live_progress && typeof res.live_progress === 'object') {
               for (const prog of Object.values(res.live_progress)) {
                 if (!prog || Number(prog.job_id) !== jid) continue
                 const itemId = Number(prog.item_id)
                 if (!itemId || (progressUpdates.get(itemId) ?? 0) > version) continue
+                hydratedFromLive.add(itemId)
                 this.liveProgress[itemId] = {
                   job_id: jid,
                   item_id: itemId,
@@ -1749,9 +1775,14 @@ export const useAppStore = defineStore('app', {
               }
             }
             for (const it of items) {
+              if (hydratedFromLive.has(it.id)) continue
               if (!it.speed_bps && it.status !== 'downloading' && it.status !== 'uploading') continue
               if ((progressUpdates.get(it.id) ?? 0) > version) continue
-              const isUploading = it.status === 'uploading' || it.progress_phase === 'uploading' || it.progress_phase === 'verifying'
+              const isUploading =
+                it.status === 'uploading' ||
+                it.progress_phase === 'uploading' ||
+                it.progress_phase === 'verifying' ||
+                it.progress_phase === 'queued'
               this.liveProgress[it.id] = {
                 job_id: jid,
                 item_id: it.id,

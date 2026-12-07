@@ -1200,3 +1200,55 @@ def test_event_bus_caps_concurrent_upload_speeds_to_linux_nic_tx_ceiling(tmp_pat
     bus.emit_item_progress(1, 103, 100 * mib, 256 * mib, 15 * mib, phase="uploading")
     snap2 = bus.live_progress_snapshot()
     assert sum(snap2[iid]["speed_bps"] for iid in (101, 102, 103)) == pytest.approx(45 * mib, rel=0.01)
+
+
+def test_rclone_copy_timeout_defaults_allow_user_overrides():
+    defaults = uploader.build_rclone_copy_opts(RuntimeSettings())
+    assert "--contimeout=20s" in defaults
+    assert "--timeout=45s" in defaults
+
+    custom = uploader.build_rclone_copy_opts(RuntimeSettings(rclone_extra_flags="--timeout=90s --contimeout 10s"))
+    assert "--timeout=90s" in custom
+    assert "--contimeout" in custom and "10s" in custom
+    assert "--timeout=45s" not in custom
+    assert "--contimeout=20s" not in custom
+
+
+async def test_upload_budget_on_wait_fires_only_when_queued():
+    budget = uploader.UploadBudget(1, max_bytes=64)
+    first_waits = 0
+    second_waits = 0
+    released = asyncio.Event()
+    second_acquired = asyncio.Event()
+
+    async def hold_first():
+        nonlocal first_waits
+        async with budget.reserve(1, 64, None, on_wait=lambda: _inc_first()) as granted:
+            assert granted == 1
+            await released.wait()
+
+    def _inc_first():
+        nonlocal first_waits
+        first_waits += 1
+
+    def _inc_second():
+        nonlocal second_waits
+        second_waits += 1
+
+    async def wait_second():
+        async with budget.reserve(1, 64, None, on_wait=_inc_second) as granted:
+            assert granted == 1
+            second_acquired.set()
+
+    t1 = asyncio.create_task(hold_first())
+    await asyncio.sleep(0)
+    t2 = asyncio.create_task(wait_second())
+    await asyncio.sleep(0)
+    assert first_waits == 0
+    assert second_waits == 1
+    assert not second_acquired.is_set()
+
+    released.set()
+    await asyncio.gather(t1, t2)
+    assert second_acquired.is_set()
+    assert second_waits == 1

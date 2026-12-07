@@ -64,11 +64,17 @@ class UploadBudget:
 
     @contextlib.asynccontextmanager
     async def reserve(
-        self, requested: int, bytes_per_file: int, stop: Optional[asyncio.Event],
+        self,
+        requested: int,
+        bytes_per_file: int,
+        stop: Optional[asyncio.Event],
+        *,
+        on_wait: Optional[Callable[[], None]] = None,
     ) -> AsyncIterator[int]:
         waiter = object()
         self._waiting.append(waiter)
         granted = 0
+        notified_wait = False
         # An unusually large transfer consumes the entire budget and runs alone.
         weight = min(max(1, bytes_per_file), self._max_bytes)
         try:
@@ -83,6 +89,9 @@ class UploadBudget:
                         self._used_bytes += granted * weight
                         self._wake_waiters()
                         break
+                if not notified_wait and on_wait is not None:
+                    notified_wait = True
+                    on_wait()
                 if stop is None:
                     await self._changed.wait()
                 else:
@@ -496,6 +505,10 @@ def build_rclone_copy_opts(
         opts.append("--buffer-size=8Mi")
     if "--use-mmap" not in flag_names:
         opts.append("--use-mmap")
+    if "--contimeout" not in flag_names:
+        opts.append("--contimeout=20s")
+    if "--timeout" not in flag_names:
+        opts.append("--timeout=45s")
     opts.extend(extra_flags)
     opts.extend([f"--log-level={effective_log_level}", "--use-json-log"])
     opts.extend(["--stats=300ms", "--stats-log-level=NOTICE"] if stream_stats else ["--stats=0"])
@@ -1140,6 +1153,17 @@ async def upload_file_batch(
         errors: deque[str] = deque(maxlen=32)
         transferred: Set[str] = set()
         handler = _make_stderr_handler(subset, errors, transferred)
+        waited_for_budget = False
+
+        def _notify_budget_wait() -> None:
+            nonlocal waited_for_budget
+            waited_for_budget = True
+            if on_progress is None:
+                return
+            for vk_q, entry_q in subset.items():
+                with contextlib.suppress(Exception):
+                    on_progress(vk_q, 0, entry_q[3][2], 0.0, "queued")
+
         try:
             if budget is None:
                 reservation = contextlib.nullcontext(len(subset))
@@ -1147,8 +1171,12 @@ async def upload_file_batch(
                 requested, weight = _copy_budget_request(
                     cmd, remote_type, remote_options, len(subset), max(entry[3][2] for entry in subset.values()),
                 )
-                reservation = budget.reserve(requested, weight, cancel_event)
+                reservation = budget.reserve(requested, weight, cancel_event, on_wait=_notify_budget_wait)
             async with reservation as granted:
+                if waited_for_budget and on_progress is not None:
+                    for vk_q, entry_q in subset.items():
+                        with contextlib.suppress(Exception):
+                            on_progress(vk_q, 0, entry_q[3][2], 0.0, "uploading")
                 if budget is not None:
                     cmd = [*cmd, f"--transfers={granted}"]
                 rc, _, stderr = await _run_cmd(

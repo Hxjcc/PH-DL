@@ -540,7 +540,7 @@ export function computeJobLiveMetrics(
       if (!prog || Number(prog.job_id) !== jobIdNum) continue
       const phase = String(prog.phase || 'downloading').toLowerCase()
       const spd = Number(prog.speed_bps || 0)
-      if (phase === 'uploading' || phase === 'verifying') {
+      if (phase === 'uploading' || phase === 'verifying' || phase === 'queued') {
         liveUpCount += 1
         if (spd > 0) {
           uploadSpeedBps += spd

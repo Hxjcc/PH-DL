@@ -1231,9 +1231,14 @@ class TaskManager:
                 if dated_name and dated_name != entry.local_path.name:
                     remote_names_map[entry.viewkey] = dated_name
 
+            active_upload_started: Optional[float] = None
+
             def _on_upload_progress(vk: str, sent: int, total: int, speed: float, phase: str) -> None:
+                nonlocal active_upload_started
                 if ctx.cancel_event.is_set():
                     return
+                if phase != "queued" and active_upload_started is None:
+                    active_upload_started = time.monotonic()
                 entry = vk_to_entry.get(vk)
                 if entry is not None:
                     self.events.emit_item_progress(
@@ -1315,6 +1320,7 @@ class TaskManager:
                         )
 
                     upload_started = time.monotonic()
+                    active_upload_started = None
                     up_res = await _invoke_upload_file_batch(
                         download_dir=download_dir,
                         uploader_folder=uploader_folder,
@@ -1328,12 +1334,11 @@ class TaskManager:
                     )
                     if ctx.cancel_event.is_set():
                         break
-                    elapsed = max(0.0, time.monotonic() - upload_started)
+                    elapsed = max(0.0, time.monotonic() - (active_upload_started or upload_started))
                     uploaded_set = set(up_res.uploaded_viewkeys)
                     next_remaining: List[UploadQueuedItem] = []
 
                     for entry in remaining_entries:
-                        self.events.clear_item_progress(entry.item_id)
                         snapshot = up_res.verified_sources.get(entry.viewkey)
                         local_rel = entry.local_path.relative_to(download_dir).as_posix()
                         custom_remote_name = batch_remote_names.get(entry.viewkey)
@@ -1364,7 +1369,9 @@ class TaskManager:
                         ):
                             local_path = str(entry.local_path)
                             removed_local = False
-                            if not ctx.cancel_event.is_set() and delete_verified_source(entry.local_path, snapshot):
+                            if not ctx.cancel_event.is_set() and await asyncio.to_thread(
+                                delete_verified_source, entry.local_path, snapshot
+                            ):
                                 await self.repo.clear_uploaded_local_path(entry.viewkey, local_path)
                                 removed_local = True
                             elif not ctx.cancel_event.is_set():
@@ -1378,6 +1385,7 @@ class TaskManager:
                                 if removed_local else await self.repo.get_job_item(entry.item_id)
                             )
                             _emit_item_updated(it)
+                            self.events.clear_item_progress(entry.item_id)
                             uploaded_by_uploader[uploader_folder] += 1
                             cleanup_note = "，已删除本地文件" if removed_local else "，保留本地副本"
                             speed_note = ""
@@ -1555,7 +1563,11 @@ class TaskManager:
                     if refreshed and not ctx.cancel_event.is_set():
                         self.events.broadcast("job_updated", refreshed)
 
-            timeout = aiohttp.ClientTimeout(total=None, connect=20.0, sock_connect=20.0, sock_read=45.0)
+            read_timeout = max(10.0, min(float(settings.request_timeout or 30.0), 30.0))
+            connect_timeout = min(read_timeout, 20.0)
+            timeout = aiohttp.ClientTimeout(
+                total=None, connect=connect_timeout, sock_connect=connect_timeout, sock_read=read_timeout,
+            )
             if not pass_parse_specs:
                 await self._release_idle_http_sessions(ctx)
             connector, _ = create_aiohttp_connector(

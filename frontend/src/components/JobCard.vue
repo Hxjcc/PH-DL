@@ -1285,7 +1285,16 @@ async function downloadExportTxt() {
                       >
                         ↓ {{ transferProgressMap[item.id]?.speedText }}
                       </span>
-                      <span class="font-mono font-semibold text-foreground sm:w-11 text-right">
+                      <span
+                        v-else-if="!transferProgressMap[item.id]?.totalText"
+                        class="text-muted-foreground text-[11px]"
+                      >
+                        连接中...
+                      </span>
+                      <span
+                        v-if="transferProgressMap[item.id]?.totalText"
+                        class="font-mono font-semibold text-foreground sm:w-11 text-right"
+                      >
                         {{ transferProgressMap[item.id]?.pct || 0 }}%
                       </span>
                     </template>
@@ -1307,10 +1316,22 @@ async function downloadExportTxt() {
                       校验中
                     </span>
                     <span
+                      v-else-if="transferProgressMap[item.id]?.phase === 'queued'"
+                      class="rounded-full bg-secondary px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
+                    >
+                      等待槽位
+                    </span>
+                    <span
                       v-else-if="transferProgressMap[item.id]?.speedText"
                       class="rounded-full bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-700 dark:text-amber-300"
                     >
                       ↑ {{ transferProgressMap[item.id]?.speedText }}
+                    </span>
+                    <span
+                      v-else-if="!transferProgressMap[item.id]?.hasProgress"
+                      class="text-muted-foreground text-[11px]"
+                    >
+                      连接中...
                     </span>
                     <span
                       v-if="transferProgressMap[item.id]?.hasProgress"
@@ -1366,11 +1387,15 @@ async function downloadExportTxt() {
                   class="h-full w-full bg-violet-500/75 animate-pulse"
                 />
                 <div
+                  v-else-if="item.status === 'uploading' && transferProgressMap[item.id]?.phase === 'queued'"
+                  class="h-full w-full bg-muted-foreground/20"
+                />
+                <div
                   v-else-if="item.status === 'uploading' && !transferProgressMap[item.id]?.hasProgress"
                   class="h-full w-full bg-primary/80 animate-pulse"
                 />
                 <div
-                  v-else-if="item.status === 'downloading' && !transferProgressMap[item.id]?.hasProgress && !transferProgressMap[item.id]?.totalText"
+                  v-else-if="item.status === 'downloading' && !transferProgressMap[item.id]?.totalText && !transferProgressMap[item.id]?.speedText"
                   class="h-full w-full bg-primary/40 animate-pulse"
                 />
                 <div

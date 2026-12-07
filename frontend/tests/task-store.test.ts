@@ -7,7 +7,7 @@ import { useAppStore } from '../src/stores/app'
 import { SESSION_CACHE_KEY, SESSION_CACHE_MAX_CHARS, SESSION_LOGOUT_KEY } from '../src/stores/sessionCache'
 import { buildExportFilename } from '../src/utils/exportFilename'
 import { isDefaultHistoryQuery, parseHistoryRouteQuery } from '../src/utils/historyRoute'
-import { resolveJobVisual } from '../src/utils/jobMeta'
+import { computeJobLiveMetrics, resolveJobVisual } from '../src/utils/jobMeta'
 import type { JobDetailResponse, JobStatus, OverviewResponse, RuntimeSettings, TargetRecord, VideoListResponse, WsMessage } from '../src/types/api'
 import { makeJob, makeJobItem } from './fixtures'
 
@@ -1124,6 +1124,74 @@ test('job_scheduler coalesces brief slot handoff dips without delaying initial c
     assert.equal(store.schedulerStatus[41], undefined)
     await vi.advanceTimersByTimeAsync(250)
     assert.equal(store.schedulerStatus[41], undefined)
+  } finally {
+    store.stopRealtime()
+    store._resetSessionState()
+  }
+})
+
+test('paginated uploading tab removes verified items atomically without clearing liveProgress early, and counts queued uploads', async () => {
+  vi.useFakeTimers()
+  mockSessionStorage('/jobs')
+  const store = seedRouteStore()
+  const send = startTestEventStream(store)
+  const running = { ...job(42, 'running', 1), total_items: 1200 }
+  store.jobs = [running]
+
+  const getJob = vi.spyOn(api, 'getJob')
+    .mockResolvedValueOnce({
+      job: running,
+      items: [
+        makeJobItem(10, 42, { status: 'uploading', bytes_total: 857_000_000, revision: 2 }),
+        makeJobItem(11, 42, { status: 'uploading', bytes_total: 665_000_000, revision: 2 }),
+      ],
+      total: 2,
+      total_all: 1200,
+      page: 1,
+      page_size: 50,
+      status: 'uploading',
+      status_counts: { uploading: 2, done: 296, pending: 902 },
+      paginated: true,
+      live_progress: {
+        '10': { job_id: 42, item_id: 10, bytes_downloaded: 857_000_000, bytes_total: 857_000_000, speed_bps: 0, phase: 'verifying' },
+        '11': { job_id: 42, item_id: 11, bytes_downloaded: 0, bytes_total: 665_000_000, speed_bps: 0, phase: 'queued' },
+      },
+    })
+    .mockResolvedValueOnce({
+      job: running,
+      items: [makeJobItem(11, 42, { status: 'uploading', bytes_total: 665_000_000, revision: 2 })],
+      total: 1,
+      total_all: 1200,
+      page: 1,
+      page_size: 50,
+      status: 'uploading',
+      status_counts: { uploading: 1, done: 297, pending: 902 },
+      paginated: true,
+      live_progress: {
+        '11': { job_id: 42, item_id: 11, bytes_downloaded: 0, bytes_total: 665_000_000, speed_bps: 0, phase: 'queued' },
+      },
+    })
+
+  try {
+    await store.loadJobDetail(42, { page: 1, page_size: 50, status: 'uploading' })
+    const metrics = computeJobLiveMetrics(running, store.liveProgress, store.jobItemMeta[42]?.status_counts)
+    assert.equal(metrics.downloadingCount, 0)
+    assert.equal(metrics.uploadingCount, 2)
+
+    // Receiving status='done' must NOT drop verifying liveProgress before item status flushes (prevents gray-bar flash).
+    send({ type: 'item_updated', ts: '', data: makeJobItem(10, 42, { status: 'done', revision: 3 }) })
+    assert.equal(store.liveProgress[10]?.phase, 'verifying')
+    assert.deepEqual(store.jobItems[42]?.map((it) => it.id), [10, 11])
+
+    // Once flushed, liveProgress clears and item 10 leaves the paginated 'uploading' list immediately.
+    await vi.advanceTimersByTimeAsync(130)
+    assert.equal(store.liveProgress[10], undefined)
+    assert.deepEqual(store.jobItems[42]?.map((it) => it.id), [11])
+    assert.equal(store.jobItemMeta[42]?.status_counts?.uploading, 1)
+    assert.equal(store.jobItemMeta[42]?.status_counts?.done, 297)
+
+    await vi.advanceTimersByTimeAsync(300)
+    assert.equal(getJob.mock.calls.length, 2)
   } finally {
     store.stopRealtime()
     store._resetSessionState()
