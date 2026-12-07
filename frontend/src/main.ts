@@ -23,6 +23,35 @@ setUnauthorizedHandler(() => {
 })
 
 const hasBootSplash = document.documentElement.classList.contains('boot-splash-active')
+// Start loading the async font stylesheet immediately so warm F5 reloads decode cached
+// webfonts before the first visible paint (preventing post-paint FOUT layout jumps)
+// without blocking the 0ms inline #boot-splash on cold opens.
+const fontsPromise = import('./fonts').catch(() => {})
+
+async function waitForRenderedFonts(maxWaitMs: number): Promise<void> {
+  const deadline = Date.now() + maxWaitMs
+  const raceWithDeadline = (promise: Promise<unknown>): Promise<void> => {
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) return Promise.resolve()
+    return new Promise((resolve) => {
+      let done = false
+      const finish = () => {
+        if (done) return
+        done = true
+        clearTimeout(timer)
+        resolve()
+      }
+      const timer = setTimeout(finish, remaining)
+      promise.then(finish, finish)
+    })
+  }
+  await raceWithDeadline(fontsPromise)
+  if (typeof document !== 'undefined' && document.fonts?.ready) {
+    // Force style/layout once mounted so Chromium schedules loads for rendered unicode-range subsets.
+    void document.body?.offsetHeight
+    await raceWithDeadline(document.fonts.ready)
+  }
+}
 
 function waitForAppStylesheet(): Promise<void> {
   const link = document.getElementById('app-stylesheet') as HTMLLinkElement | null
@@ -75,7 +104,6 @@ function dismissBootSplash(animate: boolean) {
 
 function scheduleDeferredWarmup() {
   const run = () => {
-    void import('./fonts').catch(() => {})
     if (store.authenticated) {
       prefetchWorkspaceViews()
     }
@@ -105,6 +133,7 @@ Promise.all([router.isReady(), waitForAppStylesheet()])
       }
       app.mount('#app')
       await nextTick()
+      await waitForRenderedFonts(240)
       if (typeof requestAnimationFrame === 'function') {
         requestAnimationFrame(() => dismissBootSplash(true))
       } else {
@@ -121,7 +150,15 @@ Promise.all([router.isReady(), waitForAppStylesheet()])
           markAuthenticatedEntry()
         }
       }
-      app.mount('#app')
+      const rootEl = document.getElementById('app')
+      if (rootEl) rootEl.style.visibility = 'hidden'
+      try {
+        app.mount('#app')
+        await nextTick()
+        await waitForRenderedFonts(220)
+      } finally {
+        if (rootEl) rootEl.style.visibility = ''
+      }
     }
     scheduleDeferredWarmup()
   })
