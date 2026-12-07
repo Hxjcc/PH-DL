@@ -151,13 +151,15 @@ Promise.all([router.isReady(), waitForAppStylesheet()])
         }
       }
       const rootEl = document.getElementById('app')
-      if (rootEl) rootEl.style.visibility = 'hidden'
+      // Use non-inherited opacity on #app (never visibility:hidden, which inherits into
+      // transition-all descendants like buttons/inputs/sidebar and causes a split-frame flash).
+      if (rootEl) rootEl.style.opacity = '0'
       try {
         app.mount('#app')
         await nextTick()
-        await waitForRenderedFonts(220)
+        await waitForRenderedFonts(120)
       } finally {
-        if (rootEl) rootEl.style.visibility = ''
+        if (rootEl) rootEl.style.opacity = ''
       }
     }
     scheduleDeferredWarmup()
