@@ -2,30 +2,206 @@ import { defineConfig, type Plugin } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import tailwindcss from '@tailwindcss/vite'
 
-function nonBlockingEntryCss(): Plugin {
+const ROUTE_CHUNK_PATHS: Record<string, string> = {
+  DownloadView: '/',
+  JobsView: '/jobs',
+  TargetsView: '/targets',
+  HistoryView: '/history',
+  LogsView: '/logs',
+  SettingsView: '/settings',
+  LoginView: '/login',
+}
+
+function smartBootAssets(): Plugin {
   return {
-    name: 'phdl-non-blocking-entry-css',
+    name: 'phdl-smart-boot-assets',
     apply: 'build',
     enforce: 'post',
-    transformIndexHtml(html) {
-      return html.replace(
-        /<link rel="stylesheet"([^>]*?)href="(\/assets\/[^"]+\.css)"([^>]*?)>/g,
-        (_match, before: string, href: string, after: string) => {
-          const attrs = `${before}${after}`.trim()
-          const extra = attrs ? ` ${attrs}` : ''
-          return [
-            `<link rel="preload" as="style"${extra} href="${href}">`,
-            `<link id="app-stylesheet" rel="stylesheet" media="print"${extra} href="${href}" onload="this.onload=null;this.media='all';this.dataset.loaded='1'">`,
-            `<noscript><link rel="stylesheet"${extra} href="${href}"></noscript>`,
-          ].join('\n    ')
-        }
+    transformIndexHtml(html, ctx) {
+      const entryJsMatch = html.match(/<script type="module"[^>]*src="(\/assets\/[^"]+\.js)"[^>]*><\/script>/)
+      const entryCssList = Array.from(
+        html.matchAll(/<link rel="stylesheet"[^>]*href="(\/assets\/[^"]+\.css)"[^>]*>/g),
+        (m) => m[1],
       )
+      const entryJs = entryJsMatch?.[1]
+      if (!entryJs || entryCssList.length === 0) return html
+
+      const alreadyPreloaded = new Set<string>([
+        entryJs,
+        ...Array.from(html.matchAll(/<link rel="modulepreload"[^>]*href="(\/assets\/[^"]+\.js)"[^>]*>/g), (m) => m[1]),
+      ])
+      const entryCssSet = new Set(entryCssList)
+
+      let fontsCss = ''
+      const warmFonts: string[] = []
+      const routeAssets: Record<string, { js: string[]; css: string[] }> = {}
+      const bundle = ctx.bundle
+      if (bundle) {
+        const collectRouteDeps = (fileName: string) => {
+          const js: string[] = []
+          const css = new Set<string>()
+          const seen = new Set<string>()
+          const visit = (name: string, isRoot: boolean) => {
+            if (seen.has(name)) return
+            seen.add(name)
+            const chunk = bundle[name]
+            if (!chunk || chunk.type !== 'chunk') return
+            const href = `/${chunk.fileName}`
+            if (isRoot || !alreadyPreloaded.has(href)) js.push(href)
+            const meta = (chunk as { viteMetadata?: { importedCss?: Set<string> } }).viteMetadata
+            if (meta?.importedCss) {
+              for (const f of meta.importedCss) {
+                const cssHref = `/${f}`
+                if (!entryCssSet.has(cssHref)) css.add(cssHref)
+              }
+            }
+            for (const dep of chunk.imports) visit(dep, false)
+          }
+          visit(fileName, true)
+          return { js, css: [...css] }
+        }
+
+        for (const item of Object.values(bundle)) {
+          if (item.type === 'asset') {
+            if (/^assets\/fonts-[^/]+\.css$/.test(item.fileName)) {
+              fontsCss = `/${item.fileName}`
+            } else if (/^assets\/(?:inter-latin-wght-normal|noto-sans-sc-11[89]-wght-normal)-[^/]+\.woff2$/.test(item.fileName)) {
+              warmFonts.push(`/${item.fileName}`)
+            }
+          } else if (item.type === 'chunk' && item.name in ROUTE_CHUNK_PATHS) {
+            routeAssets[ROUTE_CHUNK_PATHS[item.name]] = collectRouteDeps(item.fileName)
+          }
+        }
+      }
+
+      // Cold open (boot-splash-active): keep entry CSS & JS non-blocking so #boot-splash paints at 0ms.
+      // Warm F5 (!boot-splash-active): preload cached route chunks + core fonts in parallel and mark CSS,
+      // fonts, route CSS, #app expectation, and a static inline module importing entry + matched route with
+      // blocking="render" so Chromium Paint Holding swaps old->new in one atomic frame.
+      const preloads = entryCssList.map((href) => `<link rel="preload" as="style" crossorigin href="${href}">`)
+      const noscripts = entryCssList.map((href) => `<link rel="stylesheet" crossorigin href="${href}">`).join('')
+      const loaderScript = [
+        ...preloads,
+        `<script>`,
+        `      ;(function () {`,
+        `        var cold = document.documentElement.classList.contains('boot-splash-active')`,
+        `        var d = document`,
+        `        var h = d.head`,
+        `        var entryJs = ${JSON.stringify(entryJs)}`,
+        `        var entryCss = ${JSON.stringify(entryCssList)}`,
+        `        var warmFonts = ${JSON.stringify(warmFonts)}`,
+        `        var routes = ${JSON.stringify(routeAssets)}`,
+        `        var path = (location.pathname || '/').replace(/\\/+$/, '') || '/'`,
+        `        var routePath = routes[path] ? path : '/'`,
+        `        var matched = routes[routePath]`,
+        `        function addModulePreload(href) {`,
+        `          var mp = d.createElement('link')`,
+        `          mp.rel = 'modulepreload'`,
+        `          mp.crossOrigin = ''`,
+        `          mp.href = href`,
+        `          h.appendChild(mp)`,
+        `        }`,
+        `        if (cold) {`,
+        `          if (matched && matched.js[0]) addModulePreload(matched.js[0])`,
+        `        } else {`,
+        `          addModulePreload(entryJs)`,
+        `          if (matched) {`,
+        `            for (var p = 0; p < matched.js.length; p++) addModulePreload(matched.js[p])`,
+        `          }`,
+        `          for (var k = 0; k < warmFonts.length; k++) {`,
+        `            var fp = d.createElement('link')`,
+        `            fp.rel = 'preload'`,
+        `            fp.as = 'font'`,
+        `            fp.type = 'font/woff2'`,
+        `            fp.crossOrigin = ''`,
+        `            fp.href = warmFonts[k]`,
+        `            h.appendChild(fp)`,
+        `          }`,
+        `        }`,
+        `        for (var i = 0; i < entryCss.length; i++) {`,
+        `          (function (href) {`,
+        `            var css = d.createElement('link')`,
+        `            css.dataset.appStylesheet = '1'`,
+        `            css.rel = 'stylesheet'`,
+        `            css.crossOrigin = ''`,
+        `            css.href = href`,
+        `            if (cold) {`,
+        `              css.media = 'print'`,
+        `              css.onload = function () { css.onload = null; css.media = 'all'; css.dataset.loaded = '1' }`,
+        `            } else {`,
+        `              css.setAttribute('blocking', 'render')`,
+        `              css.onload = function () { css.onload = null; css.dataset.loaded = '1' }`,
+        `            }`,
+        `            h.appendChild(css)`,
+        `          })(entryCss[i])`,
+        `        }`,
+        `        if (!cold) {`,
+        `          var exp = d.createElement('link')`,
+        `          exp.rel = 'expect'`,
+        `          exp.href = '#app'`,
+        `          exp.setAttribute('blocking', 'render')`,
+        `          h.appendChild(exp)`,
+        fontsCss
+          ? [
+              `          var f = d.createElement('link')`,
+              `          f.id = 'app-fonts-stylesheet'`,
+              `          f.rel = 'stylesheet'`,
+              `          f.crossOrigin = ''`,
+              `          f.href = ${JSON.stringify(fontsCss)}`,
+              `          f.setAttribute('blocking', 'render')`,
+              `          h.appendChild(f)`,
+            ].join('\n')
+          : '',
+        `          if (matched && matched.css.length > 0) {`,
+        `            for (var j = 0; j < matched.css.length; j++) {`,
+        `              var rc = d.createElement('link')`,
+        `              rc.rel = 'stylesheet'`,
+        `              rc.crossOrigin = ''`,
+        `              rc.href = matched.css[j]`,
+        `              rc.setAttribute('blocking', 'render')`,
+        `              h.appendChild(rc)`,
+        `            }`,
+        `          }`,
+        `          if (matched && matched.js[0]) {`,
+        `            window.__PHDL_MANUAL_BOOT__ = 1`,
+        `            var m = d.createElement('script')`,
+        `            m.type = 'module'`,
+        `            m.setAttribute('blocking', 'render')`,
+        `            m.textContent =`,
+        `              'import ' + JSON.stringify(entryJs) +`,
+        `              ';import c from ' + JSON.stringify(matched.js[0]) +`,
+        `              ';window.__PHDL_BOOT__&&window.__PHDL_BOOT__({path:' + JSON.stringify(routePath) + ',component:c})'`,
+        `            h.appendChild(m)`,
+        `            return`,
+        `          }`,
+        `        }`,
+        `        var s = d.createElement('script')`,
+        `        s.type = 'module'`,
+        `        s.crossOrigin = ''`,
+        `        s.src = entryJs`,
+        `        if (!cold) s.setAttribute('blocking', 'render')`,
+        `        h.appendChild(s)`,
+        `      })()`,
+        `    </script>`,
+        `    <noscript>${noscripts}</noscript>`,
+      ]
+        .filter(Boolean)
+        .join('\n    ')
+
+      let injected = false
+      return html
+        .replace(/<script type="module"[^>]*src="\/assets\/[^"]+\.js"[^>]*><\/script>\s*/g, '')
+        .replace(/<link rel="stylesheet"[^>]*href="\/assets\/[^"]+\.css"[^>]*>\s*/g, () => {
+          if (injected) return ''
+          injected = true
+          return `${loaderScript}\n  `
+        })
     },
   }
 }
 
 export default defineConfig({
-  plugins: [vue(), tailwindcss(), nonBlockingEntryCss()],
+  plugins: [vue(), tailwindcss(), smartBootAssets()],
   build: {
     rollupOptions: {
       output: {

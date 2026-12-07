@@ -1,7 +1,19 @@
-import { createRouter, createWebHistory, type RouteLocationNormalized, type RouteLocationRaw, type RouteRecordRaw } from 'vue-router'
+import {
+  createRouter,
+  createWebHistory,
+  type RouteComponent,
+  type RouteLocationNormalized,
+  type RouteLocationRaw,
+  type RouteRecordRaw,
+} from 'vue-router'
 import { useAppStore } from '../stores/app'
 import { SESSION_LOGOUT_KEY } from '../stores/sessionCache'
 import { isDefaultHistoryQuery, parseHistoryRouteQuery } from '../utils/historyRoute'
+
+export interface PreloadedRoute {
+  path: string
+  component: RouteComponent
+}
 
 const loadLoginView = () => import('../views/LoginView.vue')
 const loadDownloadView = () => import('../views/DownloadView.vue')
@@ -36,24 +48,6 @@ declare module 'vue-router' {
   }
 }
 
-const routes: RouteRecordRaw[] = [
-  { path: '/login', name: 'login', component: loadLoginView, meta: { public: true } },
-  { path: '/', name: 'download', component: loadDownloadView },
-  { path: '/jobs', name: 'jobs', component: loadJobsView },
-  { path: '/targets', name: 'targets', component: loadTargetsView },
-  { path: '/history', name: 'history', component: loadHistoryView },
-  { path: '/logs', name: 'logs', component: loadLogsView },
-  { path: '/settings', name: 'settings', component: loadSettingsView },
-  { path: '/:pathMatch(.*)*', redirect: '/' },
-]
-
-const router = createRouter({
-  history: createWebHistory(),
-  routes,
-})
-
-let watchingLogout = false
-
 function preloadMatchedComponents(to: RouteLocationNormalized) {
   for (const record of to.matched) {
     const comp = record.components?.default
@@ -87,35 +81,58 @@ async function resolveAsyncGuard(
   return true
 }
 
-router.beforeEach((to) => {
-  preloadMatchedComponents(to)
-  const store = useAppStore()
-  if (!watchingLogout && typeof window !== 'undefined') {
-    watchingLogout = true
-    window.addEventListener('storage', (event) => {
-      if (event.key !== SESSION_LOGOUT_KEY || !store.handleCrossTabLogout(Number(event.newValue))) return
-      if (router.currentRoute.value.name !== 'login') void router.replace({ name: 'login' })
-    })
-  }
-  // A same-tab reload can paint cached data or the route's loading state while auth is checked.
-  if (store.hydratedFromCache && !store.authChecked && !to.meta.public) {
-    void store.revalidateSession(to.name, hasHistoryFilters(to)).then((ok) => {
-      const current = router.currentRoute.value
-      if (!ok && current.name !== 'login') {
-        return router.replace({ name: 'login', query: { next: current.name ? current.fullPath : to.fullPath } })
-      }
-      if (ok && current.name && current.name !== to.name && !current.meta.public) {
-        return store.ensureRouteData(current.name, hasHistoryFilters(current))
-      }
-    }).catch(() => {
-      // Route components can retry their data requests after an interrupted navigation.
-    })
-    return true
-  }
-  if (store.authChecked && !to.meta.public && store.authenticated && store.hasRouteCache(to.name)) {
-    return true
-  }
-  return resolveAsyncGuard(store, to)
-})
+export function createAppRouter(preloaded?: PreloadedRoute) {
+  const resolveComponent = (path: string, loader: () => Promise<{ default: RouteComponent }>) =>
+    preloaded?.path === path ? preloaded.component : loader
 
-export default router
+  const routes: RouteRecordRaw[] = [
+    { path: '/login', name: 'login', component: resolveComponent('/login', loadLoginView), meta: { public: true } },
+    { path: '/', name: 'download', component: resolveComponent('/', loadDownloadView) },
+    { path: '/jobs', name: 'jobs', component: resolveComponent('/jobs', loadJobsView) },
+    { path: '/targets', name: 'targets', component: resolveComponent('/targets', loadTargetsView) },
+    { path: '/history', name: 'history', component: resolveComponent('/history', loadHistoryView) },
+    { path: '/logs', name: 'logs', component: resolveComponent('/logs', loadLogsView) },
+    { path: '/settings', name: 'settings', component: resolveComponent('/settings', loadSettingsView) },
+    { path: '/:pathMatch(.*)*', redirect: '/' },
+  ]
+
+  const router = createRouter({
+    history: createWebHistory(),
+    routes,
+  })
+
+  let watchingLogout = false
+
+  router.beforeEach((to) => {
+    preloadMatchedComponents(to)
+    const store = useAppStore()
+    if (!watchingLogout && typeof window !== 'undefined') {
+      watchingLogout = true
+      window.addEventListener('storage', (event) => {
+        if (event.key !== SESSION_LOGOUT_KEY || !store.handleCrossTabLogout(Number(event.newValue))) return
+        if (router.currentRoute.value.name !== 'login') void router.replace({ name: 'login' })
+      })
+    }
+    // A same-tab reload can paint cached data or the route's loading state while auth is checked.
+    if (store.hydratedFromCache && !store.authChecked && !to.meta.public) {
+      void store.revalidateSession(to.name, hasHistoryFilters(to)).then((ok) => {
+        const current = router.currentRoute.value
+        if (!ok && current.name !== 'login') {
+          return router.replace({ name: 'login', query: { next: current.name ? current.fullPath : to.fullPath } })
+        }
+        if (ok && current.name && current.name !== to.name && !current.meta.public) {
+          return store.ensureRouteData(current.name, hasHistoryFilters(current))
+        }
+      }).catch(() => {
+        // Route components can retry their data requests after an interrupted navigation.
+      })
+      return true
+    }
+    if (store.authChecked && !to.meta.public && store.authenticated && store.hasRouteCache(to.name)) {
+      return true
+    }
+    return resolveAsyncGuard(store, to)
+  })
+
+  return router
+}

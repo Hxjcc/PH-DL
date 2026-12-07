@@ -1,32 +1,25 @@
 import { createApp, nextTick } from 'vue'
 import { createPinia } from 'pinia'
 import App from './App.vue'
-import router, { prefetchWorkspaceViews } from './router'
+import { createAppRouter, prefetchWorkspaceViews, type PreloadedRoute } from './router'
 import { useAppStore } from './stores/app'
 import { setUnauthorizedHandler } from './api/client'
 import { useAuthTransition } from './composables/useAuthTransition'
 import { isNewBrowserEntry, markBrowserEntry } from './utils/browserEntry'
 import './style.css'
 
-const app = createApp(App)
-const pinia = createPinia()
-app.use(pinia)
-app.use(router)
-
-const store = useAppStore(pinia)
-const { runAuthTransition } = useAuthTransition()
-setUnauthorizedHandler(() => {
-  store.handleUnauthorized()
-  if (router.currentRoute.value.name !== 'login') {
-    router.push({ name: 'login' })
+declare global {
+  interface Window {
+    __PHDL_MANUAL_BOOT__?: number
+    __PHDL_BOOT__?: (preloadedRoute?: PreloadedRoute) => void
   }
-})
+}
 
-const hasBootSplash = document.documentElement.classList.contains('boot-splash-active')
-// Start loading the async font stylesheet immediately so warm F5 reloads decode cached
-// webfonts before the first visible paint (preventing post-paint FOUT layout jumps)
-// without blocking the 0ms inline #boot-splash on cold opens.
-const fontsPromise = import('./fonts').catch(() => {})
+// On warm F5, smartBootAssets() already injected #app-fonts-stylesheet with blocking="render";
+// on cold open (or dev server), kick off the async fonts chunk immediately in parallel.
+const fontsPromise = document.getElementById('app-fonts-stylesheet')
+  ? Promise.resolve()
+  : import('./fonts').catch(() => {})
 
 async function waitForRenderedFonts(maxWaitMs: number): Promise<void> {
   const deadline = Date.now() + maxWaitMs
@@ -53,11 +46,9 @@ async function waitForRenderedFonts(maxWaitMs: number): Promise<void> {
   }
 }
 
-function waitForAppStylesheet(): Promise<void> {
-  const link = document.getElementById('app-stylesheet') as HTMLLinkElement | null
-  if (!link) return Promise.resolve()
-  if (link.dataset.loaded === '1' || (link.media === 'all' && Boolean(link.sheet))) {
-    link.media = 'all'
+function waitForSingleStylesheet(link: HTMLLinkElement): Promise<void> {
+  if (link.dataset.loaded === '1' || ((link.media === '' || link.media === 'all') && Boolean(link.sheet))) {
+    if (link.media === 'print') link.media = 'all'
     return Promise.resolve()
   }
   return new Promise((resolve) => {
@@ -66,7 +57,7 @@ function waitForAppStylesheet(): Promise<void> {
       if (done) return
       done = true
       clearTimeout(timer)
-      link.media = 'all'
+      if (link.media === 'print') link.media = 'all'
       link.removeEventListener('load', finish)
       link.removeEventListener('error', finish)
       resolve()
@@ -74,6 +65,19 @@ function waitForAppStylesheet(): Promise<void> {
     const timer = setTimeout(finish, 4000)
     link.addEventListener('load', finish, { once: true })
     link.addEventListener('error', finish, { once: true })
+  })
+}
+
+function waitForAppStylesheet(): Promise<void> {
+  const links = Array.from(document.querySelectorAll<HTMLLinkElement>('link[data-app-stylesheet]'))
+  if (links.length === 0) return Promise.resolve()
+  return Promise.all(links.map(waitForSingleStylesheet)).then(() => {})
+}
+
+function waitForMountTarget(): Promise<void> {
+  if (document.getElementById('app')) return Promise.resolve()
+  return new Promise((resolve) => {
+    document.addEventListener('DOMContentLoaded', () => resolve(), { once: true })
   })
 }
 
@@ -102,70 +106,109 @@ function dismissBootSplash(animate: boolean) {
   el.addEventListener('animationend', cleanup, { once: true })
 }
 
-function scheduleDeferredWarmup() {
-  const run = () => {
-    if (store.authenticated) {
-      prefetchWorkspaceViews()
+let booted = false
+
+export function boot(preloadedRoute?: PreloadedRoute): void {
+  if (booted) return
+  booted = true
+
+  const app = createApp(App)
+  const pinia = createPinia()
+  const router = createAppRouter(preloadedRoute)
+  app.use(pinia)
+  app.use(router)
+
+  const store = useAppStore(pinia)
+  const { runAuthTransition } = useAuthTransition()
+  setUnauthorizedHandler(() => {
+    store.handleUnauthorized()
+    if (router.currentRoute.value.name !== 'login') {
+      router.push({ name: 'login' })
+    }
+  })
+
+  const hasBootSplash = document.documentElement.classList.contains('boot-splash-active')
+
+  function scheduleDeferredWarmup() {
+    const run = () => {
+      if (store.authenticated) {
+        prefetchWorkspaceViews()
+      }
+    }
+    if (typeof window.requestIdleCallback === 'function') {
+      window.requestIdleCallback(run, { timeout: 1200 })
+    } else {
+      setTimeout(run, 150)
     }
   }
-  if (typeof window.requestIdleCallback === 'function') {
-    window.requestIdleCallback(run, { timeout: 1200 })
-  } else {
-    setTimeout(run, 150)
+
+  function markAuthenticatedEntry() {
+    if (!store.authenticated || router.currentRoute.value.meta.public) return
+    const first = isNewBrowserEntry()
+    markBrowserEntry()
+    if (first) void runAuthTransition('entry')
   }
-}
 
-function markAuthenticatedEntry() {
-  if (!store.authenticated || router.currentRoute.value.meta.public) return
-  const first = isNewBrowserEntry()
-  markBrowserEntry()
-  if (first) void runAuthTransition('entry')
-}
-
-Promise.all([router.isReady(), waitForAppStylesheet()])
-  .then(async () => {
-    const route = router.currentRoute.value
-    if (hasBootSplash) {
-      // The pre-paint #boot-splash already covered cold JS/CSS/auth bootstrap from 0ms,
-      // so mount behind it and reveal once without flashing a second entry loader.
-      if (store.authenticated && !route.meta.public) {
-        markBrowserEntry()
-      }
-      app.mount('#app')
-      await nextTick()
-      await waitForRenderedFonts(240)
-      if (typeof requestAnimationFrame === 'function') {
-        requestAnimationFrame(() => dismissBootSplash(true))
-      } else {
-        dismissBootSplash(true)
-      }
-    } else {
-      dismissBootSplash(false)
-      if (store.authenticated && !route.meta.public) {
-        if (isNewBrowserEntry() && !store.authChecked) {
-          void store.revalidateSession(route.name).then((ok) => {
-            if (ok) markAuthenticatedEntry()
-          })
-        } else {
-          markAuthenticatedEntry()
-        }
-      }
-      const rootEl = document.getElementById('app')
-      // Use non-inherited opacity on #app (never visibility:hidden, which inherits into
-      // transition-all descendants like buttons/inputs/sidebar and causes a split-frame flash).
-      if (rootEl) rootEl.style.opacity = '0'
+  if (hasBootSplash) {
+    void (async () => {
       try {
+        await Promise.all([router.isReady(), waitForAppStylesheet(), waitForMountTarget()])
+        const route = router.currentRoute.value
+        // The pre-paint #boot-splash already covered cold JS/CSS/auth bootstrap from 0ms,
+        // so mount behind it and reveal once without flashing a second entry loader.
+        if (store.authenticated && !route.meta.public) {
+          markBrowserEntry()
+        }
         app.mount('#app')
         await nextTick()
-        await waitForRenderedFonts(120)
-      } finally {
-        if (rootEl) rootEl.style.opacity = ''
+        await waitForRenderedFonts(240)
+        if (typeof requestAnimationFrame === 'function') {
+          requestAnimationFrame(() => dismissBootSplash(true))
+        } else {
+          dismissBootSplash(true)
+        }
+        scheduleDeferredWarmup()
+      } catch {
+        dismissBootSplash(false)
+        app.mount('#app')
+        scheduleDeferredWarmup()
+      }
+    })()
+    return
+  }
+
+  // Warm F5 path: entry CSS, fonts.css, route CSS, and the matched route component are already
+  // loaded under blocking="render". Mount in the immediate microtask once router.isReady() resolves
+  // so Chromium Paint Holding swaps old->new in one atomic frame without any blank flash.
+  const finishWarmMount = () => {
+    dismissBootSplash(false)
+    const route = router.currentRoute.value
+    if (store.authenticated && !route.meta.public) {
+      if (isNewBrowserEntry() && !store.authChecked) {
+        void store.revalidateSession(route.name).then((ok) => {
+          if (ok) markAuthenticatedEntry()
+        })
+      } else {
+        markAuthenticatedEntry()
       }
     }
+    app.mount('#app')
     scheduleDeferredWarmup()
-  })
-  .catch(() => {
+  }
+
+  const ready = document.getElementById('app')
+    ? router.isReady()
+    : Promise.all([router.isReady(), waitForMountTarget()])
+
+  void ready.then(finishWarmMount, () => {
     dismissBootSplash(false)
     app.mount('#app')
     scheduleDeferredWarmup()
   })
+}
+
+window.__PHDL_BOOT__ = boot
+
+if (!window.__PHDL_MANUAL_BOOT__) {
+  boot()
+}
