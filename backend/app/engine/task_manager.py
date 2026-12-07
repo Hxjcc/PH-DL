@@ -82,7 +82,10 @@ from ..services.uploader import (
     build_remote_dir,
     classify_rclone_limit_kind,
     delete_verified_source,
+    detect_available_memory_bytes,
     file_snapshot,
+    parse_upload_buffer_budget_override,
+    resolve_upload_buffer_budget,
     upload_file_batch,
 )
 from .events import EventBus
@@ -1156,11 +1159,35 @@ class TaskManager:
             chunk_size=max(1, int(settings.rclone_transfers)),
             allow_small_micro_batch=True,
         )
+        raw_budget_override = str(
+            getattr(self.env, "upload_buffer_budget_mb", "")
+            or os.environ.get("PHDL_UPLOAD_BUFFER_BUDGET_MB", "")
+        ).strip()
+        detected_memory_bytes = detect_available_memory_bytes()
+        upload_budget_bytes = resolve_upload_buffer_budget(
+            override=raw_budget_override or None,
+            memory_bytes=detected_memory_bytes,
+        )
         upload_session_cache = UploadSessionCache(
-            budget=UploadBudget(max(upload_worker_count, settings.rclone_transfers)),
+            budget=UploadBudget(
+                max(upload_worker_count, settings.rclone_transfers),
+                max_bytes=upload_budget_bytes,
+            ),
         )
         configured_remote_chain: List[str] = []
         if auto_upload:
+            budget_mib = upload_budget_bytes // (1024 * 1024)
+            if parse_upload_buffer_budget_override(raw_budget_override) is not None:
+                budget_source = "环境变量覆盖"
+            elif detected_memory_bytes:
+                budget_source = f"按 {detected_memory_bytes / (1024 ** 3):.1f} GiB 内存自动适配"
+            else:
+                budget_source = "默认保守值"
+            self.events.emit_log(
+                "INFO",
+                f"[上传策略] 缓冲预算 {budget_mib} MiB（{budget_source}），上传并发 {upload_worker_count}",
+                job_id=job_id,
+            )
             configured_remote_chain, skipped_remotes = self._prepare_rclone_chain_for_job(settings)
             if skipped_remotes:
                 remaining_remotes = [r for r in configured_remote_chain if r not in skipped_remotes]

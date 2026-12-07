@@ -1252,3 +1252,372 @@ async def test_upload_budget_on_wait_fires_only_when_queued():
     await asyncio.gather(t1, t2)
     assert second_acquired.is_set()
     assert second_waits == 1
+
+
+def test_resolve_upload_buffer_budget_scales_with_memory_and_env_override(monkeypatch):
+    mib = 1024 * 1024
+    gib = 1024 * mib
+    monkeypatch.delenv("PHDL_UPLOAD_BUFFER_BUDGET_MB", raising=False)
+
+    assert uploader.resolve_upload_buffer_budget(memory_bytes=0) == 256 * mib
+    assert uploader.resolve_upload_buffer_budget(memory_bytes=int(1.0 * gib)) == 256 * mib
+    assert uploader.resolve_upload_buffer_budget(memory_bytes=int(1.5 * gib)) == 256 * mib
+    # Nominal 2G / 4G / 6G / 8G KVM hosts report slightly less MemTotal due to kernel reservation
+    assert uploader.resolve_upload_buffer_budget(memory_bytes=int(1.85 * gib)) == 384 * mib
+    assert uploader.resolve_upload_buffer_budget(memory_bytes=int(3.8 * gib)) == 512 * mib
+    assert uploader.resolve_upload_buffer_budget(memory_bytes=int(5.7 * gib)) == 768 * mib
+    assert uploader.resolve_upload_buffer_budget(memory_bytes=int(7.7 * gib)) == 1024 * mib
+    assert uploader.resolve_upload_buffer_budget(memory_bytes=32 * gib) == 1024 * mib
+
+    # Explicit override and env override (plain MiB, size suffix, clamp, and auto/invalid fallback)
+    monkeypatch.setenv("PHDL_UPLOAD_BUFFER_BUDGET_MB", "768")
+    assert uploader.resolve_upload_buffer_budget(memory_bytes=1 * gib) == 768 * mib
+    assert uploader.resolve_upload_buffer_budget(override="1Gi", memory_bytes=1 * gib) == 1024 * mib
+    assert uploader.resolve_upload_buffer_budget(override="16", memory_bytes=4 * gib) == 64 * mib
+    assert uploader.resolve_upload_buffer_budget(override="99999", memory_bytes=4 * gib) == 4096 * mib
+
+    monkeypatch.setenv("PHDL_UPLOAD_BUFFER_BUDGET_MB", "auto")
+    assert uploader.resolve_upload_buffer_budget(memory_bytes=int(3.8 * gib)) == 512 * mib
+    monkeypatch.setenv("PHDL_UPLOAD_BUFFER_BUDGET_MB", "invalid")
+    assert uploader.resolve_upload_buffer_budget(memory_bytes=int(3.8 * gib)) == 512 * mib
+
+
+def test_memory_detection_parses_meminfo_and_cgroup_limits(tmp_path, monkeypatch):
+    mib = 1024 * 1024
+    gib = 1024 * mib
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemTotal:        3993600 kB\nMemFree:          512000 kB\n", encoding="utf-8")
+    assert uploader._read_host_memory_bytes(meminfo) == 3993600 * 1024
+
+    # cgroup v2 nested hierarchy honors tighter ancestor/container limit and ignores "max"
+    cg_root = tmp_path / "cg2"
+    nested = cg_root / "system.slice" / "docker-test.scope"
+    nested.mkdir(parents=True)
+    (cg_root / "memory.max").write_text("max\n", encoding="utf-8")
+    (cg_root / "system.slice" / "memory.max").write_text(f"{2 * gib}\n", encoding="utf-8")
+    (nested / "memory.max").write_text(f"{1 * gib}\n", encoding="utf-8")
+    proc_cg = tmp_path / "proc_cgroup_v2"
+    proc_cg.write_text("0::/system.slice/docker-test.scope\n", encoding="utf-8")
+    assert uploader._read_cgroup_memory_limit_bytes(proc_cg, cg_root) == 1 * gib
+
+    # cgroup v1 ignores unlimited sentinel and honors finite limit
+    cg1_root = tmp_path / "cg1"
+    (cg1_root / "memory").mkdir(parents=True)
+    (cg1_root / "memory" / "memory.limit_in_bytes").write_text("9223372036854771712\n", encoding="utf-8")
+    proc_cg1 = tmp_path / "proc_cgroup_v1"
+    proc_cg1.write_text("4:memory:/\n", encoding="utf-8")
+    assert uploader._read_cgroup_memory_limit_bytes(proc_cg1, cg1_root) is None
+    (cg1_root / "memory" / "memory.limit_in_bytes").write_text(f"{2 * gib}\n", encoding="utf-8")
+    assert uploader._read_cgroup_memory_limit_bytes(proc_cg1, cg1_root) == 2 * gib
+
+    # detect_available_memory_bytes takes the smaller of host RAM and cgroup limit
+    monkeypatch.setattr(uploader, "_read_host_memory_bytes", lambda: 32 * gib)
+    monkeypatch.setattr(uploader, "_read_cgroup_memory_limit_bytes", lambda: 1 * gib)
+    assert uploader.detect_available_memory_bytes() == 1 * gib
+    monkeypatch.delenv("PHDL_UPLOAD_BUFFER_BUDGET_MB", raising=False)
+    assert uploader.resolve_upload_buffer_budget() == 256 * mib
+
+
+async def test_adaptive_4g_budget_runs_six_drive_64m_uploads_and_still_serializes_unknown_backend():
+    mib = 1024 * 1024
+    gib = 1024 * mib
+    budget_bytes = uploader.resolve_upload_buffer_budget(override="auto", memory_bytes=int(3.8 * gib))
+    assert budget_bytes == 512 * mib
+
+    budget = uploader.UploadBudget(6, max_bytes=budget_bytes)
+    wait_calls = 0
+
+    def _on_wait():
+        nonlocal wait_calls
+        wait_calls += 1
+
+    # 6 concurrent Google Drive 64Mi transfers consume 384 MiB <= 512 MiB without queuing
+    held = [budget.reserve(1, 64 * mib, None, on_wait=_on_wait) for _ in range(6)]
+    entered = []
+    try:
+        for ctx in held:
+            granted = await ctx.__aenter__()
+            assert granted == 1
+            entered.append(ctx)
+        assert wait_calls == 0
+    finally:
+        for ctx in reversed(entered):
+            await ctx.__aexit__(None, None, None)
+
+    # Wrapped/unknown backends still request the full scaled budget so they stay serialized
+    cmd = ["rclone", "copy", "source", "cryptremote:dest", "--transfers=4", "--buffer-size=8Mi"]
+    requested, weight = uploader._copy_budget_request(cmd, "crypt", {}, 4, 100 * mib, budget_bytes=budget.max_bytes)
+    assert requested == 4
+    assert weight == 512 * mib
+
+
+async def test_verify_remote_file_prefers_md5_over_sha256_and_reuses_prehash(tmp_path, monkeypatch):
+    media = tmp_path / "clip.mp4"
+    media.write_bytes(VALID_MP4)
+    snap = uploader.file_snapshot(media)
+    assert snap is not None
+
+    meta = {
+        "Size": len(VALID_MP4),
+        "IsDir": False,
+        "Hashes": {
+            "sha256": hashlib.sha256(VALID_MP4).hexdigest(),
+            "sha1": hashlib.sha1(VALID_MP4).hexdigest(),
+            "md5": hashlib.md5(VALID_MP4).hexdigest(),
+        },
+    }
+
+    async def fake_lsjson(cmd, **_kwargs):
+        assert cmd[1] == "lsjson"
+        return 0, json.dumps(meta), ""
+
+    called_algos: List[str] = []
+    real_hash_file = uploader._hash_file
+
+    def tracked_hash_file(path, algorithm, stop):
+        called_algos.append(algorithm)
+        return real_hash_file(path, algorithm, stop)
+
+    monkeypatch.setattr(uploader, "_run_cmd", fake_lsjson)
+    monkeypatch.setattr(uploader, "_hash_file", tracked_hash_file)
+
+    settings = RuntimeSettings(min_file_size_bytes=64)
+    res = await uploader._verify_remote_file_detailed(
+        "rclone", "gd:Pornhub/alice", tmp_path, media, "clip.mp4", snap, settings,
+    )
+    assert res.ok and not res.size_only
+    assert called_algos == ["md5"]
+
+    # When a matching MD5 prehash task is provided, _hash_file must not be called again.
+    called_algos.clear()
+    prehash_task = asyncio.create_task(asyncio.sleep(0, result=hashlib.md5(VALID_MP4).hexdigest()))
+    res2 = await uploader._verify_remote_file_detailed(
+        "rclone", "gd:Pornhub/alice", tmp_path, media, "clip.mp4", snap, settings,
+        prehash=("md5", prehash_task),
+    )
+    assert res2.ok and not res2.size_only
+    assert called_algos == []
+
+
+async def test_drive_inline_checksum_skips_lsjson_for_confirmed_copy_and_falls_back_on_skip(tmp_path, monkeypatch):
+    monkeypatch.delenv("RCLONE_IGNORE_CHECKSUM", raising=False)
+    monkeypatch.delenv("RCLONE_IGNORE_SIZE", raising=False)
+
+    f_new = tmp_path / "new.mp4"
+    f_skip = tmp_path / "existing.mp4"
+    f_new.write_bytes(VALID_MP4)
+    f_skip.write_bytes(VALID_MP4)
+
+    lsjson_targets: List[str] = []
+    hash_calls: List[str] = []
+    real_hash_file = uploader._hash_file
+
+    def tracked_hash(path, algorithm, stop):
+        hash_calls.append(f"{path.name}:{algorithm}")
+        return real_hash_file(path, algorithm, stop)
+
+    async def fake_run_cmd(cmd, **kwargs):
+        action = cmd[1]
+        if action == "listremotes":
+            return 0, "gd: drive\n", ""
+        if action == "mkdir":
+            return 0, "", ""
+        if action == "copy":
+            assert "--ignore-checksum" not in cmd
+            # Only new.mp4 was actually uploaded; existing.mp4 was skipped via --size-only.
+            kwargs["on_stderr_line"](json.dumps({
+                "level": "info", "msg": "Copied (new)", "object": "new.mp4", "size": len(VALID_MP4),
+            }))
+            return 0, "", ""
+        if action == "lsjson":
+            target = cmd[5].rsplit("/", 1)[-1]
+            lsjson_targets.append(target)
+            return 0, json.dumps({
+                "Size": len(VALID_MP4),
+                "IsDir": False,
+                "Hashes": {"md5": hashlib.md5(VALID_MP4).hexdigest()},
+            }), ""
+        pytest.fail(f"Unexpected rclone command: {cmd}")
+
+    monkeypatch.setattr(uploader, "_run_cmd", fake_run_cmd)
+    monkeypatch.setattr(uploader, "_hash_file", tracked_hash)
+
+    # Default rclone_checksum_mode="auto" enables inline streaming verification on Google Drive
+    # without needing to toggle the legacy rclone_ignore_checksum flag.
+    settings = RuntimeSettings(
+        rclone_remote="gd",
+        rclone_ignore_size=False,
+        rclone_verify_download=False,
+        min_file_size_bytes=64,
+    )
+    assert settings.rclone_checksum_mode == "auto"
+    res = await uploader.upload_file_batch(
+        tmp_path, "alice", {"vk_new": f_new, "vk_skip": f_skip}, settings,
+    )
+    assert res.uploaded_viewkeys == ["vk_new", "vk_skip"]
+    assert not res.failed_viewkeys
+    # new.mp4 used rclone inline checksum (0 lsjson, 0 local re-hash); skipped existing.mp4 fell back to lsjson+md5.
+    assert lsjson_targets == ["existing.mp4"]
+    assert hash_calls == ["existing.mp4:md5"]
+
+    # Mode matrix and guard rails across backends, flags, and env vars.
+    drive_opts = uploader.build_rclone_copy_opts(settings, remote_type="drive")
+    pikpak_opts = uploader.build_rclone_copy_opts(settings, remote_type="pikpak")
+    union_opts = uploader.build_rclone_copy_opts(settings, remote_type="union")
+    assert "--ignore-checksum" not in drive_opts
+    assert "--ignore-checksum" in pikpak_opts
+    assert "--ignore-checksum" in union_opts
+    assert "--ignore-checksum" in uploader.build_rclone_copy_opts(
+        RuntimeSettings(rclone_checksum_mode="ignore"), remote_type="drive",
+    )
+    assert "--ignore-checksum" not in uploader.build_rclone_copy_opts(
+        RuntimeSettings(rclone_checksum_mode="always"), remote_type="pikpak",
+    )
+
+    assert uploader._can_trust_rclone_inline_verify("drive", settings, drive_opts) is True
+    assert uploader._can_trust_rclone_inline_verify("onedrive", settings, drive_opts) is True
+    assert uploader._can_trust_rclone_inline_verify("dropbox", settings, drive_opts) is True
+    assert uploader._can_trust_rclone_inline_verify("pikpak", settings, drive_opts) is False
+    assert uploader._can_trust_rclone_inline_verify("s3", settings, drive_opts) is False
+    assert uploader._can_trust_rclone_inline_verify("union", settings, drive_opts) is False
+    assert uploader._can_trust_rclone_inline_verify("crypt", settings, drive_opts) is False
+    assert uploader._can_trust_rclone_inline_verify(
+        "pikpak", RuntimeSettings(rclone_checksum_mode="always"), drive_opts,
+    ) is False
+    assert uploader._can_trust_rclone_inline_verify(
+        "drive", RuntimeSettings(rclone_checksum_mode="ignore"), drive_opts,
+    ) is False
+    assert uploader._can_trust_rclone_inline_verify("drive", settings, [*drive_opts, "--ignore-size"]) is False
+    assert uploader._can_trust_rclone_inline_verify(
+        "drive", RuntimeSettings(rclone_checksum_mode="auto", rclone_verify_download=True), drive_opts,
+    ) is False
+    monkeypatch.setenv("RCLONE_IGNORE_CHECKSUM", "true")
+    assert uploader._can_trust_rclone_inline_verify("drive", settings, drive_opts) is False
+
+
+async def test_multi_remote_relay_auto_switches_checksum_strategy_per_remote(tmp_path, monkeypatch):
+    monkeypatch.delenv("RCLONE_IGNORE_CHECKSUM", raising=False)
+    monkeypatch.delenv("RCLONE_IGNORE_SIZE", raising=False)
+
+    files = {}
+    for idx, label in enumerate(("gd1", "gd2", "pikpak", "union")):
+        fp = tmp_path / f"clip_{idx}_{label}.mp4"
+        fp.write_bytes(VALID_MP4)
+        files[label] = fp
+
+    copy_flags: Dict[str, bool] = {}
+    lsjson_remotes: List[str] = []
+
+    async def fake_run_cmd(cmd, **kwargs):
+        action = cmd[1]
+        if action == "listremotes":
+            return 0, "gd1: drive\ngd2: drive\npikpak: pikpak\npool: union\n", ""
+        if action == "mkdir":
+            return 0, "", ""
+        if action == "copy":
+            target_remote = cmd[3].split(":", 1)[0]
+            copy_flags[target_remote] = "--ignore-checksum" in cmd
+            list_file = Path(cmd[cmd.index("--files-from-raw") + 1])
+            for name in list_file.read_text(encoding="utf-8").splitlines():
+                kwargs["on_stderr_line"](json.dumps({
+                    "level": "info", "msg": "Copied (new)", "object": name, "size": len(VALID_MP4),
+                }))
+            return 0, "", ""
+        if action == "lsjson":
+            lsjson_remotes.append(cmd[5].split(":", 1)[0])
+            return 0, json.dumps({"Size": len(VALID_MP4), "IsDir": False}), ""
+        pytest.fail(f"Unexpected rclone command: {cmd}")
+
+    monkeypatch.setattr(uploader, "_run_cmd", fake_run_cmd)
+    cache = uploader.UploadSessionCache()
+    base = RuntimeSettings(rclone_remote="gd1", rclone_backup_remotes="gd2,pikpak,pool", min_file_size_bytes=64)
+
+    for remote_name, key in (("gd1", "gd1"), ("gd2", "gd2"), ("pikpak", "pikpak"), ("pool", "union")):
+        res = await uploader.upload_file_batch(
+            tmp_path,
+            "alice",
+            {f"vk_{key}": files[key]},
+            base.model_copy(update={"rclone_remote": remote_name}),
+            session_cache=cache,
+        )
+        assert res.uploaded_viewkeys == [f"vk_{key}"]
+
+    # gd1 & gd2 (drive) omit --ignore-checksum and skip lsjson; pikpak & pool (union) pass --ignore-checksum and run lsjson.
+    assert copy_flags == {"gd1": False, "gd2": False, "pikpak": True, "pool": True}
+    assert lsjson_remotes == ["pikpak", "pool"]
+
+
+async def test_drive_prehash_overlaps_copy_and_cancels_cleanly_while_waiting_on_sem(tmp_path, monkeypatch):
+    media = tmp_path / "video.mp4"
+    media.write_bytes(VALID_MP4)
+
+    hash_started_during_copy = False
+    hash_count = 0
+    real_hash_file = uploader._hash_file
+
+    def tracked_hash(path, algorithm, stop):
+        nonlocal hash_count
+        hash_count += 1
+        return real_hash_file(path, algorithm, stop)
+
+    async def fake_run_cmd(cmd, **kwargs):
+        nonlocal hash_started_during_copy
+        action = cmd[1]
+        if action == "listremotes":
+            return 0, "gd: drive\n", ""
+        if action == "mkdir":
+            return 0, "", ""
+        if action == "copy":
+            assert "--ignore-checksum" in cmd
+            # Give the background prehash task time to complete while copy is running.
+            for _ in range(20):
+                if hash_count > 0:
+                    hash_started_during_copy = True
+                    break
+                await asyncio.sleep(0.01)
+            kwargs["on_stderr_line"](json.dumps({
+                "level": "info", "msg": "Copied (new)", "object": "video.mp4", "size": len(VALID_MP4),
+            }))
+            return 0, "", ""
+        if action == "lsjson":
+            return 0, json.dumps({
+                "Size": len(VALID_MP4),
+                "IsDir": False,
+                "Hashes": {
+                    "sha256": hashlib.sha256(VALID_MP4).hexdigest(),
+                    "md5": hashlib.md5(VALID_MP4).hexdigest(),
+                },
+            }), ""
+        pytest.fail(f"Unexpected rclone command: {cmd}")
+
+    monkeypatch.setattr(uploader, "_run_cmd", fake_run_cmd)
+    monkeypatch.setattr(uploader, "_hash_file", tracked_hash)
+
+    settings = RuntimeSettings(rclone_remote="gd", rclone_checksum_mode="ignore", min_file_size_bytes=64)
+    cache = uploader.UploadSessionCache()
+    res = await uploader.upload_file_batch(tmp_path, "alice", {"vk1": media}, settings, session_cache=cache)
+    assert res.uploaded_viewkeys == ["vk1"]
+    assert hash_started_during_copy is True
+    assert hash_count == 1
+
+    # Now hold the shared hash_sem from outside and fail rclone copy: cleanup must not block or leak permits.
+    cache.hash_sem = asyncio.Semaphore(1)
+    await cache.hash_sem.acquire()
+
+    async def failing_copy(cmd, **_kwargs):
+        if cmd[1] == "copy":
+            await asyncio.sleep(0.01)
+            return 1, "", "network reset"
+        return 0, "", ""
+
+    monkeypatch.setattr(uploader, "_run_cmd", failing_copy)
+    res_fail = await asyncio.wait_for(
+        uploader.upload_file_batch(tmp_path, "alice", {"vk2": media}, settings, session_cache=cache),
+        timeout=2.0,
+    )
+    assert res_fail.failed_viewkeys == ["vk2"]
+    cache.hash_sem.release()
+    # Semaphore permit count must still be intact (1 available).
+    assert not cache.hash_sem.locked()
+    await asyncio.wait_for(cache.hash_sem.acquire(), timeout=0.5)
+    cache.hash_sem.release()

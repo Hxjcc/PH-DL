@@ -186,7 +186,7 @@ function cachedSettings(settings: RuntimeSettings): RuntimeSettings {
       'min_free_disk_gb', 'uploader_enabled', 'rclone_bin', 'rclone_remote', 'rclone_backup_remotes',
       'rclone_remote_strategy', 'rclone_remote_base_dir', 'rclone_xh_remote_base_dir', 'rclone_transfers',
       'rclone_checkers', 'rclone_pikpak_upload_concurrency', 'rclone_pikpak_chunk_size', 'rclone_drive_chunk_size',
-      'rclone_drive_stop_on_upload_limit', 'rclone_ignore_checksum', 'rclone_ignore_size', 'rclone_verify_download',
+      'rclone_drive_stop_on_upload_limit', 'rclone_checksum_mode', 'rclone_ignore_checksum', 'rclone_ignore_size', 'rclone_verify_download',
       'rclone_tpslimit', 'rclone_tpslimit_burst', 'rclone_log_level', 'rclone_timeout_seconds', 'schedule_enabled',
       'schedule_time', 'update_target_concurrency', 'update_scan_mode', 'notify_if_no_updates', 'serverchan_enabled',
     ]),

@@ -118,6 +118,12 @@ const RCLONE_STRATEGY_OPTIONS = [
   { label: '多盘轮询（均摊每日额度 + 限额切换）', value: 'round_robin' },
 ] as const
 
+const RCLONE_CHECKSUM_MODE_OPTIONS = [
+  { label: '按网盘自动（推荐）', value: 'auto' },
+  { label: '始终跳过 rclone 校验', value: 'ignore' },
+  { label: '始终启用 rclone 校验', value: 'always' },
+] as const
+
 function cloneSettings(src: RuntimeSettings): SettingsInput
 function cloneSettings(src: RuntimeSettings | null): SettingsInput | null
 function cloneSettings(src: RuntimeSettings | null): SettingsInput | null {
@@ -127,6 +133,7 @@ function cloneSettings(src: RuntimeSettings | null): SettingsInput | null {
     ...redactedSettingsFields(src),
     rclone_backup_remotes: src.rclone_backup_remotes ?? '',
     rclone_remote_strategy: src.rclone_remote_strategy || 'failover',
+    rclone_checksum_mode: src.rclone_checksum_mode || 'auto',
     yescaptcha_ph_task_type:
       src.yescaptcha_ph_task_type || 'RecaptchaV2EnterpriseTaskProxyless',
     yescaptcha_xh_task_type: src.yescaptcha_xh_task_type || 'RecaptchaV2TaskProxyless',
@@ -1388,22 +1395,27 @@ async function handleTestNotify() {
             </div>
           </div>
 
-          <div class="flex flex-wrap items-center gap-x-6 gap-y-2 pt-0.5">
-            <label class="inline-flex items-center gap-2 text-xs text-foreground/85 cursor-pointer">
-              <Switch v-model="form.rclone_ignore_checksum" />
-              <span>跳过 rclone 校验和检查</span>
-            </label>
-            <label class="inline-flex items-center gap-2 text-xs text-foreground/85 cursor-pointer">
-              <Switch v-model="form.rclone_ignore_size" />
-              <span>跳过 rclone 大小检查</span>
-            </label>
-            <label
-              class="inline-flex items-center gap-2 text-xs text-foreground/85 cursor-pointer"
-              title="部分网盘（如 PikPak）不返回 MD5；开启后会在上传完成时重新从网盘下载整部视频做逐字节校验，耗时翻倍，通常应保持关闭"
+          <div class="grid grid-cols-1 md:grid-cols-3 gap-3 items-end pt-0.5">
+            <div
+              class="space-y-1"
+              title="按网盘自动：Google Drive / OneDrive / Dropbox 自动走 rclone 流式内置校验（免二次读盘）；PikPak / S3 / WebDAV / 包装盘自动加 --ignore-checksum 并走外部 lsjson 复核；多盘接力按当前目标盘实时切换"
             >
-              <Switch v-model="form.rclone_verify_download" />
-              <span>无校验和时回下比对</span>
-            </label>
+              <label class="text-xs font-medium text-foreground">校验策略（多盘接力自动切换）</label>
+              <Select v-model="form.rclone_checksum_mode" :options="RCLONE_CHECKSUM_MODE_OPTIONS" />
+            </div>
+            <div class="md:col-span-2 flex flex-wrap items-center gap-x-6 gap-y-2 md:h-9">
+              <label class="inline-flex items-center gap-2 text-xs text-foreground/85 cursor-pointer">
+                <Switch v-model="form.rclone_ignore_size" />
+                <span>跳过 rclone 大小检查</span>
+              </label>
+              <label
+                class="inline-flex items-center gap-2 text-xs text-foreground/85 cursor-pointer"
+                title="部分网盘（如 PikPak）不返回 MD5；开启后会在上传完成时重新从网盘下载整部视频做逐字节校验，耗时翻倍，通常应保持关闭"
+              >
+                <Switch v-model="form.rclone_verify_download" />
+                <span>无校验和时回下比对</span>
+              </label>
+            </div>
           </div>
         </div>
 
@@ -1455,7 +1467,7 @@ async function handleTestNotify() {
               </label>
             </div>
             <p class="text-[11px] text-muted-foreground">
-              建议：少 Worker + 大分块（<span class="font-mono text-foreground">Worker = 2~3</span>、分块 <span class="font-mono text-foreground">64Mi / 128Mi</span>，建议自建 OAuth Client ID）。
+              建议：少 Worker + 大分块（<span class="font-mono text-foreground">Worker = 4~6</span>、分块 <span class="font-mono text-foreground">64Mi / 128Mi</span>，建议自建 OAuth Client ID；默认「按网盘自动」已启用流式免重读校验）。
             </p>
           </div>
 

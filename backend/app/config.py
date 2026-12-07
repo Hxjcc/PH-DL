@@ -136,6 +136,7 @@ class EnvSettings(BaseSettings):
     trusted_proxies: str = Field(default="")
     enable_docs: bool = Field(default=False)
     session_ttl_hours: int = Field(default=168)  # 7 days
+    upload_buffer_budget_mb: str = Field(default="")
 
     @property
     def resolved_data_dir(self) -> Path:
@@ -316,6 +317,7 @@ class RuntimeSettings(BaseModel):
     rclone_drive_chunk_size: str = "64Mi"
     rclone_drive_stop_on_upload_limit: bool = True
     rclone_extra_flags: str = ""
+    rclone_checksum_mode: Literal["auto", "always", "ignore"] = "auto"
     rclone_ignore_checksum: bool = True
     rclone_ignore_size: bool = False
     rclone_verify_download: bool = False

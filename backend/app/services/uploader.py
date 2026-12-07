@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ctypes
 import hashlib
 import json
 import os
@@ -25,9 +26,173 @@ FileSnapshot = Tuple[int, int, int, int, int]
 UploadProgressCallback = Callable[[str, int, int, float, str], None]  # (viewkey, bytes_sent, total, speed_bps, phase)
 
 
+_MIB = 1024 * 1024
+_GIB = 1024 * _MIB
 _UPLOAD_SPEED_WINDOW_SECONDS = 8.0
 _UPLOAD_SPEED_MIN_SPAN_SECONDS = 4.0
-_UPLOAD_BUFFER_BUDGET = 256 * 1024 * 1024
+_UPLOAD_BUFFER_BUDGET = 256 * _MIB
+_UPLOAD_BUFFER_BUDGET_MIN = 64 * _MIB
+_UPLOAD_BUFFER_BUDGET_MAX = 4096 * _MIB
+_CGROUP_UNLIMITED_THRESHOLD = 1 << 60
+
+
+def _parse_cgroup_memory_file(path: Path) -> Optional[int]:
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return None
+    if not text or text.lower() == "max":
+        return None
+    try:
+        value = int(text)
+    except ValueError:
+        return None
+    if 0 < value < _CGROUP_UNLIMITED_THRESHOLD:
+        return value
+    return None
+
+
+def _collect_cgroup_ancestor_limits(base: Path, rel_path: str, filename: str) -> List[int]:
+    limits: List[int] = []
+    try:
+        resolved_base = base.resolve()
+        rel_clean = rel_path.lstrip("/")
+        current = (resolved_base / rel_clean).resolve() if rel_clean else resolved_base
+    except OSError:
+        return limits
+    if not current.is_relative_to(resolved_base):
+        return limits
+    for _ in range(32):
+        val = _parse_cgroup_memory_file(current / filename)
+        if val is not None:
+            limits.append(val)
+        if current == resolved_base or current.parent == current:
+            break
+        current = current.parent
+    return limits
+
+
+def _read_cgroup_memory_limit_bytes(
+    proc_cgroup: Path = Path("/proc/self/cgroup"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+) -> Optional[int]:
+    limits: List[int] = []
+    v2_root_limit = _parse_cgroup_memory_file(cgroup_root / "memory.max")
+    if v2_root_limit is not None:
+        limits.append(v2_root_limit)
+    v1_base = cgroup_root / "memory"
+    v1_root_limit = _parse_cgroup_memory_file(v1_base / "memory.limit_in_bytes")
+    if v1_root_limit is not None:
+        limits.append(v1_root_limit)
+    try:
+        cgroup_text = proc_cgroup.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        cgroup_text = ""
+    for line in cgroup_text.splitlines():
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        hierarchy_id, controllers, rel_path = parts
+        if hierarchy_id == "0" and not controllers:
+            limits.extend(_collect_cgroup_ancestor_limits(cgroup_root, rel_path, "memory.max"))
+        elif "memory" in controllers.split(","):
+            limits.extend(_collect_cgroup_ancestor_limits(v1_base, rel_path, "memory.limit_in_bytes"))
+    return min(limits) if limits else None
+
+
+def _read_host_memory_bytes(proc_meminfo: Path = Path("/proc/meminfo")) -> Optional[int]:
+    try:
+        text = proc_meminfo.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        text = ""
+    if text:
+        match = re.search(r"^MemTotal:\s+(\d+)\s*kB\b", text, re.M | re.I)
+        if match:
+            total = int(match.group(1)) * 1024
+            if total > 0:
+                return total
+    if hasattr(os, "sysconf"):
+        with contextlib.suppress(OSError, ValueError):
+            page_size = int(os.sysconf("SC_PAGE_SIZE"))
+            phys_pages = int(os.sysconf("SC_PHYS_PAGES"))
+            if page_size > 0 and phys_pages > 0:
+                return page_size * phys_pages
+    if os.name == "nt":
+        with contextlib.suppress(Exception):
+            class _MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MemoryStatusEx()
+            stat.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)) and stat.ullTotalPhys > 0:
+                return int(stat.ullTotalPhys)
+    return None
+
+
+def detect_available_memory_bytes() -> Optional[int]:
+    """Return effective container or host memory in bytes, honoring cgroup limits."""
+    host_bytes = _read_host_memory_bytes()
+    cgroup_bytes = _read_cgroup_memory_limit_bytes()
+    candidates = [v for v in (host_bytes, cgroup_bytes) if v is not None and v > 0]
+    return min(candidates) if candidates else None
+
+
+def parse_upload_buffer_budget_override(raw: Optional[str]) -> Optional[int]:
+    """Parse ``PHDL_UPLOAD_BUFFER_BUDGET_MB`` (plain MiB number or rclone size like ``512Mi``/``1Gi``)."""
+    text = str(raw or "").strip()
+    if not text or text.lower() in {"auto", "0", "off", "none"}:
+        return None
+    if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", text):
+        if len(text) > 20:
+            return None
+        parsed = int(float(text) * _MIB)
+    else:
+        parsed = _rclone_size_bytes(text, 0)
+    if parsed <= 0:
+        return None
+    return max(_UPLOAD_BUFFER_BUDGET_MIN, min(_UPLOAD_BUFFER_BUDGET_MAX, parsed))
+
+
+def resolve_upload_buffer_budget(
+    override: Optional[str] = None,
+    *,
+    memory_bytes: Optional[int] = None,
+) -> int:
+    """Resolve the shared rclone upload buffer budget in bytes.
+
+    Uses ``override`` / ``PHDL_UPLOAD_BUFFER_BUDGET_MB`` when set; otherwise scales
+    conservatively with available container/host RAM (accounting for kernel-reserved
+    memory so nominal 2G/4G/6G/8G hosts land in the expected tier):
+      - <= 1.5 GiB or unknown -> 256 MiB
+      - ~2 GiB (>= 1.75 GiB)  -> 384 MiB
+      - ~4 GiB (>= 3.25 GiB)  -> 512 MiB
+      - ~6 GiB (>= 5.00 GiB)  -> 768 MiB
+      - >= 8 GiB (>= 7.00 GiB)-> 1024 MiB
+    """
+    raw = str(override).strip() if override is not None and str(override).strip() else os.environ.get("PHDL_UPLOAD_BUFFER_BUDGET_MB", "")
+    forced = parse_upload_buffer_budget_override(raw)
+    if forced is not None:
+        return forced
+    mem = memory_bytes if memory_bytes is not None else detect_available_memory_bytes()
+    if mem is None or mem < int(1.75 * _GIB):
+        return _UPLOAD_BUFFER_BUDGET
+    if mem < int(3.25 * _GIB):
+        return 384 * _MIB
+    if mem < int(5.0 * _GIB):
+        return 512 * _MIB
+    if mem < int(7.0 * _GIB):
+        return 768 * _MIB
+    return 1024 * _MIB
 
 
 def _positive_float(value: Any) -> float:
@@ -45,6 +210,7 @@ class UploadSessionCache:
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     budget: Optional[UploadBudget] = None
     remote_buffer_options: Dict[str, Dict[str, str]] = field(default_factory=dict)
+    hash_sem: Optional[asyncio.Semaphore] = field(default=None, repr=False)
 
 
 class UploadBudget:
@@ -52,11 +218,15 @@ class UploadBudget:
 
     def __init__(self, transfers: int, max_bytes: int = _UPLOAD_BUFFER_BUDGET) -> None:
         self._transfers = transfers
-        self._max_bytes = max_bytes
+        self._max_bytes = max(1, int(max_bytes))
         self._in_use = 0
         self._used_bytes = 0
         self._waiting: deque[object] = deque()
         self._changed = asyncio.Event()
+
+    @property
+    def max_bytes(self) -> int:
+        return self._max_bytes
 
     def _wake_waiters(self) -> None:
         self._changed.set()
@@ -466,14 +636,13 @@ def build_rclone_copy_opts(
         # (common during compensation retries after a cancelled run), while still
         # overwriting partial or different-quality files whose byte size differs.
         opts.append("--size-only")
-    if settings.rclone_ignore_checksum:
-        opts.append("--ignore-checksum")
-
     effective_type = (
         remote_type.strip().lower()
         if isinstance(remote_type, str) and remote_type.strip()
         else ("pikpak" if (settings.rclone_remote or "").strip().rstrip(":").lower() == "pikpak" else "")
     )
+    if _should_ignore_rclone_checksum(settings, effective_type):
+        opts.append("--ignore-checksum")
     if effective_type == "pikpak":
         opts.extend(
             [
@@ -552,7 +721,12 @@ def _rclone_size_bytes(value: str, default: int) -> int:
 
 
 def _copy_budget_request(
-    cmd: List[str], remote_type: Optional[str], remote_options: Dict[str, str], file_count: int, largest_file: int,
+    cmd: List[str],
+    remote_type: Optional[str],
+    remote_options: Dict[str, str],
+    file_count: int,
+    largest_file: int,
+    budget_bytes: int = _UPLOAD_BUFFER_BUDGET,
 ) -> Tuple[int, int]:
     flags = {}
     for index, token in enumerate(cmd[4:], start=4):
@@ -571,7 +745,7 @@ def _copy_budget_request(
     backend = (remote_type or "").lower()
     if backend not in _CHUNK_SIZE_DEFAULTS:
         # A wrapped or unknown backend can hide its multipart options. Serialize its copies.
-        return transfers, buffer_bytes if backend == "webdav" else _UPLOAD_BUFFER_BUDGET
+        return transfers, buffer_bytes if backend == "webdav" else max(budget_bytes, _UPLOAD_BUFFER_BUDGET)
 
     remote = cmd[3].split(":", 1)[0].upper().replace("-", "_").replace(" ", "_")
 
@@ -611,6 +785,85 @@ class _RemoteVerification:
     hash_mismatch: bool = False
 
 
+_RCLONE_INLINE_HASH_BACKENDS = frozenset({"drive", "onedrive", "dropbox"})
+_PREHASH_BACKEND_ALGORITHMS: Dict[str, str] = {
+    "drive": "md5",
+    "onedrive": "sha1",
+}
+_TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on", "t"})
+
+
+def _should_ignore_rclone_checksum(settings: RuntimeSettings, effective_type: str) -> bool:
+    """Decide whether to pass `--ignore-checksum` to `rclone copy`/`copyto`.
+
+    - ``"ignore"``: always pass ``--ignore-checksum`` (external `lsjson` verifies instead).
+    - ``"always"``: never pass ``--ignore-checksum`` (always let rclone check post-copy hash).
+    - ``"auto"`` (default): omit ``--ignore-checksum`` on backends with reliable native
+      upload-response hashes (Google Drive / OneDrive / Dropbox) so rclone verifies
+      streamed hashes inline with zero extra disk read; pass ``--ignore-checksum`` on
+      PikPak / S3 / WebDAV / wrapped / unknown backends where native hashes are missing
+      or inconsistent, and verify via external `lsjson` instead.
+    """
+    mode = str(getattr(settings, "rclone_checksum_mode", "auto") or "auto").strip().lower()
+    if mode == "ignore":
+        return True
+    if mode == "always":
+        return False
+    return (effective_type or "").strip().lower() not in _RCLONE_INLINE_HASH_BACKENDS
+
+
+def _opt_enables_flag(opts: List[str], flag_name: str) -> bool:
+    enabled = False
+    target = flag_name.lower()
+    for token in opts:
+        name, sep, value = token.partition("=")
+        if name.lower() != target:
+            continue
+        enabled = True if not sep else value.strip().lower() in _TRUTHY_ENV_VALUES
+    return enabled
+
+
+def _can_trust_rclone_inline_verify(
+    remote_type: Optional[str],
+    settings: RuntimeSettings,
+    copy_opts: List[str],
+) -> bool:
+    """Return True when rclone itself enforces post-copy checksum & size verification.
+
+    Applies only to backends whose upload protocol returns a strong hash that rclone
+    validates against its streamed local hash during `rclone copy`/`copyto`, and only
+    when checksum/size checks are not disabled by settings, extra flags, or env vars.
+    """
+    backend = (remote_type or "").strip().lower()
+    if backend not in _RCLONE_INLINE_HASH_BACKENDS:
+        return False
+    if _should_ignore_rclone_checksum(settings, backend):
+        return False
+    if getattr(settings, "rclone_ignore_size", False):
+        return False
+    if getattr(settings, "rclone_verify_download", False):
+        return False
+    if _opt_enables_flag(copy_opts, "--ignore-checksum") or _opt_enables_flag(copy_opts, "--ignore-size"):
+        return False
+    if os.environ.get("RCLONE_IGNORE_CHECKSUM", "").strip().lower() in _TRUTHY_ENV_VALUES:
+        return False
+    if os.environ.get("RCLONE_IGNORE_SIZE", "").strip().lower() in _TRUTHY_ENV_VALUES:
+        return False
+    return True
+
+
+class _AnyStopEvent:
+    """Lightweight composite stop checker for `_hash_file`."""
+
+    __slots__ = ("_events",)
+
+    def __init__(self, *events: Optional[asyncio.Event]) -> None:
+        self._events = tuple(ev for ev in events if ev is not None)
+
+    def is_set(self) -> bool:
+        return any(ev.is_set() for ev in self._events)
+
+
 def _hash_file(path: Path, algorithm: str, stop: Optional[asyncio.Event]) -> str:
     digest = hashlib.new(algorithm)
     with path.open("rb") as source:
@@ -634,6 +887,7 @@ async def _verify_remote_file_detailed(
     *,
     remote_relative: Optional[str] = None,
     cancel_event: Optional[asyncio.Event] = None,
+    prehash: Optional[Tuple[str, asyncio.Task[Optional[str]]]] = None,
 ) -> _RemoteVerification:
     """Verify remote file existence, exact size, and hash (optional download check)."""
     remote_rel = (remote_relative or relative).strip()
@@ -670,14 +924,24 @@ async def _verify_remote_file_detailed(
     hashes = meta.get("Hashes")
     if isinstance(hashes, dict):
         hashes = {str(name).lower().replace("-", ""): value for name, value in hashes.items()}
-        supported = {"sha256": 64, "sha1": 40, "md5": 32}
-        for name, width in supported.items():
+        # Prefer MD5 -> SHA1 -> SHA256: integrity checks against upload corruption are
+        # equally strong while MD5 runs 2.5x-4x faster on VPS CPUs without SHA-NI.
+        supported = (("md5", 32), ("sha1", 40), ("sha256", 64))
+        for name, width in supported:
             digest = hashes.get(name)
             if not isinstance(digest, str) or len(digest) != width or not re.fullmatch(r"[0-9a-fA-F]+", digest):
                 continue
 
             try:
-                if await asyncio.to_thread(_hash_file, local_path, name, cancel_event) == digest.lower():
+                local_digest: Optional[str] = None
+                if prehash is not None and prehash[0] == name:
+                    with contextlib.suppress(asyncio.CancelledError):
+                        local_digest = await prehash[1]
+                    if cancel_event is not None and cancel_event.is_set():
+                        return _RemoteVerification(False, "已取消校验")
+                if local_digest is None:
+                    local_digest = await asyncio.to_thread(_hash_file, local_path, name, cancel_event)
+                if local_digest == digest.lower():
                     return _RemoteVerification(True)
                 return _RemoteVerification(False, f"远端 {name.upper()} 校验和不匹配", hash_mismatch=True)
             except StopRequested:
@@ -1147,8 +1411,88 @@ async def upload_file_batch(
 
         return _on_stderr_line
 
+    same_name_entries = {vk: val for vk, val in entries.items() if val[1] == val[2]}
+    renamed_entries = {vk: val for vk, val in entries.items() if val[1] != val[2]}
+    verification_entries: Dict[str, Tuple[Path, str, str, FileSnapshot]] = {}
+    confirmed_transfers: Set[str] = set()
+    inline_verified: Set[str] = set()
+    partial_batch = False
+    copy_opts = build_rclone_copy_opts(settings, remote_type=remote_type, stream_stats=on_progress is not None)
+    inline_trust_eligible = _can_trust_rclone_inline_verify(remote_type, settings, copy_opts)
+    prehash_algo = _PREHASH_BACKEND_ALGORITHMS.get((remote_type or "").strip().lower())
+    hash_concurrency = 2 if (os.cpu_count() or 2) >= 4 else 1
+    if session_cache is not None:
+        if session_cache.hash_sem is None:
+            session_cache.hash_sem = asyncio.Semaphore(hash_concurrency)
+        hash_sem = session_cache.hash_sem
+    else:
+        hash_sem = asyncio.Semaphore(hash_concurrency)
+    prehash_tasks: Dict[str, Tuple[str, asyncio.Task[Optional[str]], asyncio.Event]] = {}
+
+    def _ensure_prehash(vk: str, entry: Tuple[Path, str, str, FileSnapshot]) -> Optional[Tuple[str, asyncio.Task[Optional[str]]]]:
+        if not prehash_algo:
+            return None
+        existing = prehash_tasks.get(vk)
+        if existing is not None:
+            return existing[0], existing[1]
+        local_path, _, _, snap = entry
+        stop_ev = asyncio.Event()
+        combined_stop = _AnyStopEvent(cancel_event, stop_ev)
+
+        async def _compute() -> Optional[str]:
+            acquired = False
+            try:
+                if combined_stop.is_set():
+                    return None
+                acquire_task = asyncio.create_task(hash_sem.acquire())
+                stop_waiters = [asyncio.create_task(stop_ev.wait())]
+                if cancel_event is not None:
+                    stop_waiters.append(asyncio.create_task(cancel_event.wait()))
+                try:
+                    await asyncio.wait({acquire_task, *stop_waiters}, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    for waiter in stop_waiters:
+                        if not waiter.done():
+                            waiter.cancel()
+                    await asyncio.gather(*stop_waiters, return_exceptions=True)
+                if acquire_task.done() and not acquire_task.cancelled() and acquire_task.exception() is None:
+                    acquired = True
+                else:
+                    acquire_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        acquired = bool(await acquire_task)
+                if not acquired or combined_stop.is_set() or file_snapshot(local_path) != snap:
+                    return None
+                digest = await asyncio.to_thread(_hash_file, local_path, prehash_algo, combined_stop)  # type: ignore[arg-type]
+                if combined_stop.is_set() or file_snapshot(local_path) != snap:
+                    return None
+                return digest
+            except (StopRequested, OSError, ValueError, asyncio.CancelledError):
+                return None
+            finally:
+                if acquired:
+                    hash_sem.release()
+
+        task = asyncio.create_task(_compute())
+        prehash_tasks[vk] = (prehash_algo, task, stop_ev)
+        return prehash_algo, task
+
+    async def _stop_prehashes(keys: Optional[List[str]] = None) -> None:
+        target_keys = list(prehash_tasks) if keys is None else [k for k in keys if k in prehash_tasks]
+        tasks_to_wait: List[asyncio.Task[Optional[str]]] = []
+        for k in target_keys:
+            _, task, stop_ev = prehash_tasks.pop(k)
+            stop_ev.set()
+            if not task.done():
+                tasks_to_wait.append(task)
+        if tasks_to_wait:
+            await asyncio.gather(*tasks_to_wait, return_exceptions=True)
+
     async def _run_copy(
-        cmd: List[str], subset: Dict[str, Tuple[Path, str, str, FileSnapshot]],
+        cmd: List[str],
+        subset: Dict[str, Tuple[Path, str, str, FileSnapshot]],
+        *,
+        prehash_during_copy: bool = True,
     ) -> Tuple[int, str, str, Set[str]]:
         errors: deque[str] = deque(maxlen=32)
         transferred: Set[str] = set()
@@ -1169,7 +1513,12 @@ async def upload_file_batch(
                 reservation = contextlib.nullcontext(len(subset))
             else:
                 requested, weight = _copy_budget_request(
-                    cmd, remote_type, remote_options, len(subset), max(entry[3][2] for entry in subset.values()),
+                    cmd,
+                    remote_type,
+                    remote_options,
+                    len(subset),
+                    max(entry[3][2] for entry in subset.values()),
+                    budget_bytes=budget.max_bytes,
                 )
                 reservation = budget.reserve(requested, weight, cancel_event, on_wait=_notify_budget_wait)
             async with reservation as granted:
@@ -1177,6 +1526,9 @@ async def upload_file_batch(
                     for vk_q, entry_q in subset.items():
                         with contextlib.suppress(Exception):
                             on_progress(vk_q, 0, entry_q[3][2], 0.0, "uploading")
+                if prehash_during_copy and prehash_algo and not inline_trust_eligible:
+                    for vk_p, entry_p in subset.items():
+                        _ensure_prehash(vk_p, entry_p)
                 if budget is not None:
                     cmd = [*cmd, f"--transfers={granted}"]
                 rc, _, stderr = await _run_cmd(
@@ -1194,13 +1546,6 @@ async def upload_file_batch(
         )
         return rc, error, fatal, transferred
 
-    same_name_entries = {vk: val for vk, val in entries.items() if val[1] == val[2]}
-    renamed_entries = {vk: val for vk, val in entries.items() if val[1] != val[2]}
-    verification_entries: Dict[str, Tuple[Path, str, str, FileSnapshot]] = {}
-    confirmed_transfers: Set[str] = set()
-    partial_batch = False
-    copy_opts = build_rclone_copy_opts(settings, remote_type=remote_type, stream_stats=on_progress is not None)
-
     async def _copyto(
         vk: str, entry: Tuple[Path, str, str, FileSnapshot], *, force: bool = False,
     ) -> Tuple[int, str, str, Set[str]]:
@@ -1211,91 +1556,143 @@ async def upload_file_batch(
             settings, remote_type=remote_type, stream_stats=on_progress is not None, force=True,
         ) if force else copy_opts
         return await _run_copy(
-            [rclone, "copyto", str(local_path), f"{remote_dir}/{remote_rel}", *opts], {vk: entry},
+            [rclone, "copyto", str(local_path), f"{remote_dir}/{remote_rel}", *opts],
+            {vk: entry},
+            prehash_during_copy=not force,
         )
 
-    if same_name_entries:
-        with _upload_file_list([entry[1] for entry in same_name_entries.values()]) as list_file:
-            cmd = [
-                rclone,
-                "copy",
-                str(root),
-                remote_dir,
-                *copy_opts,
-                "--files-from-raw",
-                str(list_file),
-            ]
-            rc, error, fatal, transferred = await _run_copy(cmd, same_name_entries)
-        if rc != 0:
-            result.error = error
-            result.fatal_limit_error = fatal
-        partial_batch = rc not in {0, 130} and len(same_name_entries) > 1 and not (cancel_event and cancel_event.is_set())
-        if rc == 0 or partial_batch:
-            verification_entries.update(same_name_entries)
-            confirmed_transfers.update(transferred)
-        else:
-            result.failed_viewkeys.extend(same_name_entries)
-
-    if renamed_entries:
-        transfer_sem = asyncio.Semaphore(max(1, int(settings.rclone_transfers)))
-
-        async def _copyto_one(vk: str, entry: Tuple[Path, str, str, FileSnapshot]):
-            async with transfer_sem:
-                return await _copyto(vk, entry)
-
-        copyto_results = await asyncio.gather(
-            *(_copyto_one(vk, entry) for vk, entry in renamed_entries.items())
-        )
-        for (vk, entry), (rc, error, fatal, transferred) in zip(renamed_entries.items(), copyto_results, strict=True):
-            if rc == 0:
-                verification_entries[vk] = entry
+    try:
+        if same_name_entries:
+            with _upload_file_list([entry[1] for entry in same_name_entries.values()]) as list_file:
+                cmd = [
+                    rclone,
+                    "copy",
+                    str(root),
+                    remote_dir,
+                    *copy_opts,
+                    "--files-from-raw",
+                    str(list_file),
+                ]
+                rc, error, fatal, transferred = await _run_copy(cmd, same_name_entries)
+            if rc != 0:
+                result.error = error
+                result.fatal_limit_error = fatal
+            partial_batch = rc not in {0, 130} and len(same_name_entries) > 1 and not (cancel_event and cancel_event.is_set())
+            if rc == 0 or partial_batch:
+                verification_entries.update(same_name_entries)
                 confirmed_transfers.update(transferred)
+                if rc == 0 and inline_trust_eligible:
+                    inline_verified.update(transferred)
             else:
-                result.failed_viewkeys.append(vk)
-                result.error = result.error or error
-                result.fatal_limit_error = result.fatal_limit_error or fatal
+                result.failed_viewkeys.extend(same_name_entries)
+                await _stop_prehashes(list(same_name_entries))
 
-    verify_error = ""
-    for vk, entry in verification_entries.items():
-        path, relative, remote_rel, snapshot = entry
-        if cancel_event and cancel_event.is_set():
-            result.failed_viewkeys.append(vk)
-            continue
-        if on_progress is not None:
-            with contextlib.suppress(Exception):
-                on_progress(vk, snapshot[2], snapshot[2], 0.0, "verifying")
-        if file_snapshot(path) != snapshot:
-            result.failed_viewkeys.append(vk)
-            verify_error = verify_error or "本地文件在上传期间发生变化，已保留本地文件"
-            continue
-        async def _verify() -> _RemoteVerification:
-            return await _verify_remote_file_detailed(
-                rclone, remote_dir, root, path, relative, snapshot, settings,
-                remote_relative=remote_rel, cancel_event=cancel_event,
+        if renamed_entries:
+            transfer_sem = asyncio.Semaphore(max(1, int(settings.rclone_transfers)))
+
+            async def _copyto_one(vk: str, entry: Tuple[Path, str, str, FileSnapshot]):
+                async with transfer_sem:
+                    return await _copyto(vk, entry)
+
+            copyto_results = await asyncio.gather(
+                *(_copyto_one(vk, entry) for vk, entry in renamed_entries.items())
             )
+            failed_renamed: List[str] = []
+            for (vk, entry), (rc, error, fatal, transferred) in zip(renamed_entries.items(), copyto_results, strict=True):
+                if rc == 0:
+                    verification_entries[vk] = entry
+                    confirmed_transfers.update(transferred)
+                    if inline_trust_eligible:
+                        inline_verified.update(transferred)
+                else:
+                    result.failed_viewkeys.append(vk)
+                    failed_renamed.append(vk)
+                    result.error = result.error or error
+                    result.fatal_limit_error = result.fatal_limit_error or fatal
+            if failed_renamed:
+                await _stop_prehashes(failed_renamed)
 
-        verification = await _verify()
-        transferred = vk in confirmed_transfers
-        unconfirmed_skip = verification.size_only and not transferred and not (partial_batch and vk in same_name_entries)
-        if (verification.hash_mismatch or unconfirmed_skip) and file_snapshot(path) == snapshot:
-            rc, error, fatal, recopy_transfers = await _copyto(vk, entry, force=True)
-            result.fatal_limit_error = result.fatal_limit_error or fatal
-            if rc == 0:
-                transferred = vk in recopy_transfers
-                verification = await _verify()
-            else:
-                verification = _RemoteVerification(False, error or verification.reason)
-        verified = verification.ok and (not verification.size_only or transferred)
-        if verified and file_snapshot(path) == snapshot and not (cancel_event and cancel_event.is_set()):
-            result.uploaded_viewkeys.append(vk)
-            result.verified_sources[vk] = snapshot
-            result.remote_paths[vk] = f"{remote_dir}/{remote_rel}"
-        else:
-            result.failed_viewkeys.append(vk)
-            verify_error = verify_error or verification.reason or (
+        verify_sem = asyncio.Semaphore(min(4, max(1, len(verification_entries))))
+
+        async def _verify_entry(
+            vk: str, entry: Tuple[Path, str, str, FileSnapshot],
+        ) -> Tuple[bool, str, str, str]:
+            path, relative, remote_rel, snapshot = entry
+            if cancel_event and cancel_event.is_set():
+                return False, "", "", ""
+            if file_snapshot(path) != snapshot:
+                return False, "", "本地文件在上传期间发生变化，已保留本地文件", ""
+
+            # Fast path: rclone copy exited 0 with --ignore-checksum OFF on a backend that
+            # validates streamed checksums against the remote upload response, and logged
+            # Copied (...) with matching exact byte size.
+            if vk in inline_verified:
+                if file_snapshot(path) == snapshot and not (cancel_event and cancel_event.is_set()):
+                    return True, f"{remote_dir}/{remote_rel}", "", ""
+                return False, "", "本地文件在上传期间发生变化，已保留本地文件", ""
+
+            if on_progress is not None:
+                with contextlib.suppress(Exception):
+                    on_progress(vk, snapshot[2], snapshot[2], 0.0, "verifying")
+
+            # If we did not prehash during upload (e.g. inline-eligible upload skipped an
+            # already-existing remote file), overlap local hashing with `rclone lsjson`.
+            prehash_pair = _ensure_prehash(vk, entry)
+
+            async def _verify() -> _RemoteVerification:
+                return await _verify_remote_file_detailed(
+                    rclone, remote_dir, root, path, relative, snapshot, settings,
+                    remote_relative=remote_rel, cancel_event=cancel_event, prehash=prehash_pair,
+                )
+
+            verification = await _verify()
+            transferred = vk in confirmed_transfers
+            fatal_err = ""
+            unconfirmed_skip = verification.size_only and not transferred and not (partial_batch and vk in same_name_entries)
+            if (verification.hash_mismatch or unconfirmed_skip) and file_snapshot(path) == snapshot:
+                rc, error, fatal, recopy_transfers = await _copyto(vk, entry, force=True)
+                fatal_err = fatal
+                if rc == 0:
+                    transferred = vk in recopy_transfers
+                    verification = await _verify()
+                else:
+                    verification = _RemoteVerification(False, error or verification.reason)
+            verified = verification.ok and (not verification.size_only or transferred)
+            if verified and file_snapshot(path) == snapshot and not (cancel_event and cancel_event.is_set()):
+                return True, f"{remote_dir}/{remote_rel}", "", fatal_err
+            reason = verification.reason or (
                 "远端仅通过大小校验，未确认本次传输" if verification.size_only and not transferred else ""
             )
-    if result.failed_viewkeys and not result.error:
-        result.error = verify_error or "无法确认远端文件与本地内容一致，已保留本地文件"
+            return False, "", reason, fatal_err
+
+        async def _verify_entry_bounded(
+            vk: str, entry: Tuple[Path, str, str, FileSnapshot],
+        ) -> Tuple[bool, str, str, str]:
+            async with verify_sem:
+                return await _verify_entry(vk, entry)
+
+        verify_items = list(verification_entries.items())
+        if len(verify_items) == 1:
+            outcomes = [await _verify_entry(*verify_items[0])]
+        elif len(verify_items) > 1:
+            outcomes = await asyncio.gather(*(_verify_entry_bounded(vk, entry) for vk, entry in verify_items))
+        else:
+            outcomes = []
+
+        verify_error = ""
+        for (vk, entry), (ok, remote_path, reason, fatal_err) in zip(verify_items, outcomes, strict=True):
+            if fatal_err:
+                result.fatal_limit_error = result.fatal_limit_error or fatal_err
+            if ok:
+                result.uploaded_viewkeys.append(vk)
+                result.verified_sources[vk] = entry[3]
+                result.remote_paths[vk] = remote_path
+            else:
+                result.failed_viewkeys.append(vk)
+                verify_error = verify_error or reason
+        if result.failed_viewkeys and not result.error:
+            result.error = verify_error or "无法确认远端文件与本地内容一致，已保留本地文件"
+    finally:
+        await _stop_prehashes()
 
     return result

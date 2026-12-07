@@ -333,6 +333,7 @@ export interface RuntimeSettings {
   rclone_drive_chunk_size: string
   rclone_drive_stop_on_upload_limit: boolean
   rclone_extra_flags: string
+  rclone_checksum_mode: 'auto' | 'always' | 'ignore'
   rclone_ignore_checksum: boolean
   rclone_ignore_size: boolean
   rclone_verify_download: boolean

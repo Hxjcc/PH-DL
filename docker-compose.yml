@@ -17,6 +17,7 @@ services:
       - PHDL_ALLOWED_ORIGINS=${PHDL_ALLOWED_ORIGINS:-}
       - PHDL_TRUSTED_PROXIES=${PHDL_TRUSTED_PROXIES:-}
       - PHDL_ENABLE_DOCS=${PHDL_ENABLE_DOCS:-false}
+      - PHDL_UPLOAD_BUFFER_BUDGET_MB=${PHDL_UPLOAD_BUFFER_BUDGET_MB:-}
     volumes:
       - ./data:/data
       - "${RCLONE_CONFIG_PATH:-./data/rclone}:/root/.config/rclone"
