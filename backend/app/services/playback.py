@@ -9,9 +9,9 @@ import re
 import secrets
 import time
 from collections import OrderedDict
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Callable, Optional
 from urllib.parse import urljoin, urlsplit
 
 import aiohttp
@@ -45,6 +45,9 @@ _HLS_URI_ATTR_RE = re.compile(r'URI="([^"]+)"')
 _MAX_PLAYLIST_BYTES = 4 * 1024 * 1024
 _MAX_HLS_ASSETS = 6_000
 _MAX_PLAYBACK_SESSIONS = 32
+_MAX_PLAYBACK_URL_BYTES = 16 * 1024 * 1024
+_PLAYBACK_ACTIVE_SECONDS = 90
+_PLAYBACK_PRUNE_SECONDS = 60
 _PLAYBACK_IDLE_SECONDS = 30 * 60
 _PLAYBACK_MAX_SECONDS = 4 * 60 * 60
 _MAX_SOCKS_CLIENTS = 2
@@ -108,8 +111,12 @@ class _Playback:
     hls_asset_urls: dict[int, list[str]] = field(default_factory=dict)
     hls_asset_index: dict[int, dict[str, int]] = field(default_factory=dict)
     absolute_expires_at: float = float("inf")
+    source_url_bytes: int = 0
+    ticket: Optional[str] = None
+    last_activity: Optional[float] = None
+    active_requests: int = 0
 
-    def register_hls_asset(self, index: int, url: str) -> int:
+    def register_hls_asset(self, index: int, url: str, reserve: Optional[Callable[[int], None]] = None) -> int:
         idx_map = self.hls_asset_index.setdefault(index, {})
         existing = idx_map.get(url)
         if existing is not None:
@@ -118,6 +125,8 @@ class _Playback:
         size = len(url.encode("utf-8"))
         if len(urls) >= _MAX_HLS_ASSETS or self.hls_asset_bytes + size > _MAX_PLAYLIST_BYTES:
             raise HTTPException(502, "播放列表分片数量超出限制")
+        if reserve is not None:
+            reserve(size)
         seg_id = len(urls)
         urls.append(url)
         idx_map[url] = seg_id
@@ -150,12 +159,23 @@ class _RelayResponse(StreamingResponse):
 class PlaybackService:
     def __init__(self) -> None:
         self._sessions: OrderedDict[str, _Playback] = OrderedDict()
+        self._url_bytes = 0
+        self._prune_task: Optional[asyncio.Task] = None
         self._resolve_slots = asyncio.Semaphore(4)
         self._stream_slots = asyncio.Semaphore(12)
         self._http_client: Optional[aiohttp.ClientSession] = None
         self._socks_http_clients: OrderedDict[str, aiohttp.ClientSession] = OrderedDict()
         self._socks_client_users: dict[str, int] = {}
         self._client_lock = asyncio.Lock()
+
+    def start(self) -> None:
+        if self._prune_task is None:
+            self._prune_task = asyncio.create_task(self._prune_idle_sessions())
+
+    async def _prune_idle_sessions(self) -> None:
+        while True:
+            await asyncio.sleep(_PLAYBACK_PRUNE_SECONDS)
+            self._prune_expired_sessions(time.monotonic())
 
     async def _trim_socks_clients(self) -> None:
         idle = [key for key in self._socks_http_clients if key not in self._socks_client_users]
@@ -213,6 +233,10 @@ class PlaybackService:
         yield client, cleaned_proxy
 
     async def aclose(self) -> None:
+        if self._prune_task is not None:
+            self._prune_task.cancel()
+            await asyncio.gather(self._prune_task, return_exceptions=True)
+            self._prune_task = None
         async with self._client_lock:
             if self._http_client is not None and not self._http_client.closed:
                 await self._http_client.close()
@@ -222,7 +246,8 @@ class PlaybackService:
                     await client.close()
             self._socks_http_clients.clear()
             self._socks_client_users.clear()
-            self._sessions.clear()
+            for ticket in list(self._sessions):
+                self._drop_session(ticket)
 
     async def resolve(self, record: dict, settings: RuntimeSettings) -> dict:
         viewkey = str(record["viewkey"])
@@ -279,17 +304,21 @@ class PlaybackService:
         # Relay URLs are scoped to this authenticated resource; no client-supplied
         # destination or stored upstream cookie is ever sent back to the browser.
         now = time.monotonic()
-        self._prune_expired_sessions(now)
         ticket = secrets.token_urlsafe(18)
         entry = _Playback(
             viewkey=viewkey, sources=tuple(sources.values()),
             referer=detail.referer_url if is_site_url(detail.referer_url, site) else page,
             cookie=cookie, proxy_url=settings.normalized_proxy, expires_at=now + _PLAYBACK_IDLE_SECONDS,
             format=selected_format, site=site, absolute_expires_at=now + _PLAYBACK_MAX_SECONDS,
+            source_url_bytes=sum(
+                len(source.url.encode("utf-8")) + len((source.audio_url or "").encode("utf-8"))
+                for source in sources.values()
+            ),
         )
+        self._make_room(entry.source_url_bytes, now, adding_ticket=True)
+        entry.ticket = ticket
         self._sessions[ticket] = entry
-        while len(self._sessions) > _MAX_PLAYBACK_SESSIONS:
-            self._sessions.popitem(last=False)
+        self._url_bytes += entry.source_url_bytes
         return {
             "format": selected_format,
             "sources": [
@@ -305,19 +334,77 @@ class PlaybackService:
             ],
         }
 
+    def _drop_session(self, ticket: str) -> None:
+        entry = self._sessions.pop(ticket)
+        self._url_bytes -= entry.source_url_bytes + entry.hls_asset_bytes
+        entry.ticket = None
+
     def _prune_expired_sessions(self, now: float) -> None:
-        for key in [key for key, entry in self._sessions.items() if entry.expires_at <= now]:
-            del self._sessions[key]
+        expired = [
+            ticket for ticket, entry in self._sessions.items()
+            if entry.expires_at <= now and not entry.active_requests
+        ]
+        for ticket in expired:
+            self._drop_session(ticket)
+
+    def _make_room(
+        self, size: int, now: float, *, adding_ticket: bool = False, protected: Optional[_Playback] = None,
+    ) -> None:
+        if adding_ticket or self._url_bytes + size > _MAX_PLAYBACK_URL_BYTES:
+            self._prune_expired_sessions(now)
+        ticket_limit = _MAX_PLAYBACK_SESSIONS - int(adding_ticket)
+        while self._url_bytes + size > _MAX_PLAYBACK_URL_BYTES or len(self._sessions) > ticket_limit:
+            oldest_idle = next((
+                ticket for ticket, entry in self._sessions.items()
+                if entry is not protected and not entry.active_requests and (
+                    entry.last_activity is None or now - entry.last_activity >= _PLAYBACK_ACTIVE_SECONDS
+                )
+            ), None)
+            if oldest_idle is None or size > _MAX_PLAYBACK_URL_BYTES:
+                raise HTTPException(503, "播放缓存已满，请稍后重试")
+            self._drop_session(oldest_idle)
+
+    @contextmanager
+    def _playlist_assets(self, entry: _Playback, index: int):
+        original_bytes = entry.hls_asset_bytes
+        original_count = len(entry.hls_asset_urls.get(index, ()))
+
+        def reserve(size: int) -> None:
+            if entry.ticket is not None:
+                self._make_room(size, time.monotonic(), protected=entry)
+                self._url_bytes += size
+
+        try:
+            yield lambda url: entry.register_hls_asset(index, url, reserve)
+        except BaseException:
+            # Leave the IDs from previously served manifests intact if this one fails.
+            urls = entry.hls_asset_urls.get(index, [])
+            while len(urls) > original_count:
+                del entry.hls_asset_index[index][urls.pop()]
+            if entry.ticket is not None:
+                self._url_bytes -= entry.hls_asset_bytes - original_bytes
+            entry.hls_asset_bytes = original_bytes
+            raise
 
     def _session(self, viewkey: str, ticket: str) -> _Playback:
         now = time.monotonic()
         self._prune_expired_sessions(now)
         entry = self._sessions.get(ticket)
-        if not entry or entry.viewkey != viewkey:
+        if not entry or entry.viewkey != viewkey or entry.absolute_expires_at <= now:
             raise HTTPException(410, "播放地址已失效，请重新获取")
-        entry.expires_at = min(now + _PLAYBACK_IDLE_SECONDS, entry.absolute_expires_at)
-        self._sessions.move_to_end(ticket)
+        self._touch_session(entry, now)
         return entry
+
+    def _touch_session(self, entry: _Playback, now: float) -> None:
+        entry.last_activity = now
+        entry.expires_at = min(now + _PLAYBACK_IDLE_SECONDS, entry.absolute_expires_at)
+        if entry.ticket is not None:
+            self._sessions.move_to_end(entry.ticket)
+
+    def _finish_stream(self, entry: _Playback) -> None:
+        entry.active_requests -= 1
+        if entry.ticket is not None:
+            self._touch_session(entry, time.monotonic())
 
     async def stream(self, viewkey: str, ticket: str, index: int, byte_range: Optional[str]) -> Response:
         entry = self._session(viewkey, ticket)
@@ -333,8 +420,9 @@ class PlaybackService:
             raise HTTPException(404, "没有找到该画质")
         source = entry.sources[index]
         if source.audio_url:
-            video = entry.register_hls_asset(index, source.url)
-            audio = entry.register_hls_asset(index, source.audio_url)
+            with self._playlist_assets(entry, index) as register:
+                video = register(source.url)
+                audio = register(source.audio_url)
             return _playlist_response(
                 '#EXTM3U\n'
                 f'#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="Audio",DEFAULT=YES,AUTOSELECT=YES,URI="seg/{audio}"\n'
@@ -380,30 +468,29 @@ class PlaybackService:
         if not text.lstrip().startswith("#EXTM3U"):
             raise HTTPException(502, "视频源没有返回有效的 HLS 播放列表")
 
-        def _rewrite_uri(raw_uri: str) -> str:
+        def _rewrite_uri(raw_uri: str, register: Callable[[str], int]) -> str:
             resolved = urljoin(final_url, raw_uri.strip())
             if not _media_url(resolved):
                 raise HTTPException(502, "源站返回了不受支持的播放分片地址")
-            seg_id = entry.register_hls_asset(index, resolved)
+            seg_id = register(resolved)
             return str(seg_id) if nested else f"seg/{seg_id}"
 
         rewritten_lines: list[str] = []
-        for line in text.splitlines():
-            stripped = line.strip()
-            if not stripped:
-                rewritten_lines.append("")
-                continue
-            if stripped.startswith("#"):
-                if 'URI="' in stripped:
-                    rewritten = _HLS_URI_ATTR_RE.sub(
-                        lambda m: f'URI="{_rewrite_uri(m.group(1))}"',
-                        stripped,
-                    )
-                    rewritten_lines.append(rewritten)
-                else:
+        with self._playlist_assets(entry, index) as register:
+            for line in text.splitlines():
+                stripped = line.strip()
+                if not stripped:
+                    rewritten_lines.append("")
+                    continue
+                if stripped.startswith("#"):
+                    if 'URI="' in stripped:
+                        stripped = _HLS_URI_ATTR_RE.sub(
+                            lambda m: f'URI="{_rewrite_uri(m.group(1), register)}"',
+                            stripped,
+                        )
                     rewritten_lines.append(stripped)
-            else:
-                rewritten_lines.append(_rewrite_uri(stripped))
+                else:
+                    rewritten_lines.append(_rewrite_uri(stripped, register))
 
         return _playlist_response("\n".join(rewritten_lines) + "\n")
 
@@ -441,6 +528,8 @@ class PlaybackService:
         *,
         extra_headers: Optional[dict[str, str]] = None,
     ) -> tuple[aiohttp.ClientResponse, str]:
+        entry.active_requests += 1
+        setup.callback(self._finish_stream, entry)
         try:
             async with asyncio.timeout(6):
                 await setup.enter_async_context(self._stream_slots)

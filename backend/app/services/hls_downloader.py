@@ -984,7 +984,7 @@ async def _download_hls_aiohttp(
                 async with segment_semaphore or contextlib.nullcontext():
                     async with open_media_response(
                         session, seg_url, headers=headers, site=site, proxy=proxy, timeout=seg_timeout,
-                        auto_decompress=False,
+                        auto_decompress=False, read_bufsize=_AIOHTTP_CHUNK_BYTES,
                     ) as resp:
                         if resp.status in (403, 410, 472):
                             return None, resp.status, f"HTTP {resp.status}"

@@ -6,10 +6,11 @@ import asyncio
 import logging
 import secrets
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from datetime import datetime, timezone
 from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 
+from ..parsers.xhamster import detect_site_from_url
 from ..redaction import redact_diagnostic
 from ..services.hls_downloader import is_hls_url
 from ..services.subprocesses import has_active_real_upload_processes
@@ -20,6 +21,7 @@ _NET_TX_WINDOW_SECONDS = 2.0
 _NET_TX_MIN_SPAN_SECONDS = 0.5
 _NET_TX_SAMPLE_INTERVAL_SECONDS = 0.2
 _NET_TX_ACK_RATIO = 0.02
+_JOB_SUMMARY_URL_LIMIT = 64
 
 
 def read_linux_net_bytes(proc_net_dev_path: str = "/proc/net/dev") -> Optional[Tuple[int, int]]:
@@ -160,6 +162,38 @@ class EventBus:
         self._scheduler_status: Dict[int, Dict[str, Any]] = {}
         self._scan_status: Dict[int, Dict[str, Any]] = {}
         self._cancelling_jobs: Set[int] = set()
+        self._job_url_sites: OrderedDict[Tuple[int, int], Tuple[str, ...]] = OrderedDict()
+
+    def job_summary(self, job: Dict[str, Any]) -> Dict[str, Any]:
+        summary = {key: value for key, value in job.items() if key not in {"params_json", "export_text"}}
+        if "export_text" in job:
+            summary["has_export_text"] = bool(job["export_text"])
+        params = job.get("params")
+        if not isinstance(params, dict) or not isinstance(params.get("urls"), list):
+            return summary
+        urls = params["urls"]
+        raw_params = job.get("params_json")
+        key = (job["id"], hash(raw_params)) if isinstance(raw_params, str) and "id" in job else None
+        sites = self._job_url_sites.get(key) if key is not None else None
+        if sites is None:
+            found: Set[str] = set()
+            for url in urls:
+                if isinstance(url, str) and url:
+                    found.add(detect_site_from_url(url))
+                    if len(found) == 2:
+                        break
+            sites = tuple(sorted(found))
+            if key is not None:
+                self._job_url_sites[key] = sites
+                if len(self._job_url_sites) > 200:
+                    self._job_url_sites.popitem(last=False)
+        elif key is not None:
+            self._job_url_sites.move_to_end(key)
+        summary_params = dict(params, url_count=len(urls), url_sites=list(sites))
+        if len(urls) > _JOB_SUMMARY_URL_LIMIT:
+            summary_params.pop("urls")
+        summary["params"] = summary_params
+        return summary
 
     def subscribe(self) -> SubscriberQueue:
         q = SubscriberQueue()
@@ -170,6 +204,8 @@ class EventBus:
         self._subscribers.discard(q)
 
     def broadcast(self, event_type: str, data: Any) -> None:
+        if not self._subscribers:
+            return
         if self._cancelling_jobs and isinstance(data, dict):
             if event_type == "job_updated" and data.get("id") in self._cancelling_jobs:
                 if data.get("status") in {"queued", "scanning", "running"}:
@@ -178,6 +214,8 @@ class EventBus:
                 return
         if event_type == "item_updated":
             data = public_job_item(data)
+        elif event_type == "job_updated" and isinstance(data, dict):
+            data = self.job_summary(data)
         packet = {
             "type": event_type,
             "ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),

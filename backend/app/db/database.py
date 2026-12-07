@@ -171,8 +171,12 @@ class Database:
     async def execute(
         self, sql: str, params: Iterable[Any] = (), *, touches_video_meta: Optional[bool] = None,
     ) -> int:
+        changed = True
+
         async def write() -> int:
+            nonlocal changed
             async with self.conn.execute(sql, tuple(params)) as cursor:
+                changed = cursor.rowcount != 0
                 return int(cursor.lastrowid or 0)
 
         should_bump = _sql_touches_video_meta(sql) if touches_video_meta is None else touches_video_meta
@@ -180,7 +184,7 @@ class Database:
             try:
                 return await _settle_sql(write())
             finally:
-                if should_bump:
+                if should_bump and changed:
                     self.bump_video_meta_version()
 
     async def execute_returning(self, sql: str, params: Iterable[Any] = ()) -> Optional[dict[str, Any]]:

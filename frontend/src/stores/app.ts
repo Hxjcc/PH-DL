@@ -29,6 +29,7 @@ import type {
 import { appendLiveLog, mergeLogsSnapshot } from '../utils/logBuffer'
 import { JOB_LIMITS, HISTORY_PAGE_SIZES, readListPreference, saveListPreference } from '../utils/listPreferences'
 import { invalidateHistoryCaches } from '../utils/historyCache'
+import { manualUrlSites } from '../utils/jobMeta'
 import {
   broadcastSessionLogout, readLogoutTimestamp, readSessionCache, serializeSessionCache, SESSION_CACHE_KEY, type HistoryCache,
 } from './sessionCache'
@@ -81,6 +82,7 @@ interface AppState {
   _wsOpenedOnce: boolean
   _wsGraceTimer: Timer | null
   _overviewTimer: Timer | null
+  _overviewRequestedAt: number
 }
 
 interface RequestResults {
@@ -153,7 +155,7 @@ const jobItemsReloadDeadlines = new Map<number, number>()
 const jobDetailQueries = new Map<number, Required<JobDetailQuery>>()
 const jobDetailInflightQuery = new Map<number, string>()
 const jobItemPageCache = new Map<number, Map<string, CachedJobItemPage>>()
-const jobItemSlicePrefetches = new Map<string, Promise<JobDetailResponse>>()
+const jobItemSlicePrefetches = new Map<string, { request: Promise<JobDetailResponse>; controller: AbortController }>()
 const jobItemSliceGenerations = new Map<number, number>()
 let nextJobItemSliceGeneration = 0
 const jobItemAccessOrder = new Map<number, JobStatus | undefined>()
@@ -192,11 +194,17 @@ function saveJobItemPageSlice(jid: number, sig: string, items: JobItemRecord[], 
   }
 }
 
+function abortJobItemSlicePrefetches(jid?: number) {
+  for (const [key, entry] of jobItemSlicePrefetches) {
+    if (jid !== undefined && !key.startsWith(`${jid}:`)) continue
+    jobItemSlicePrefetches.delete(key)
+    entry.controller.abort()
+  }
+}
+
 function advanceJobItemSliceGeneration(jid: number) {
   if (jobItemSliceGenerations.has(jid)) jobItemSliceGenerations.set(jid, ++nextJobItemSliceGeneration)
-  for (const key of jobItemSlicePrefetches.keys()) {
-    if (key.startsWith(`${jid}:`)) jobItemSlicePrefetches.delete(key)
-  }
+  abortJobItemSlicePrefetches(jid)
 }
 
 function markJobItemPageSlicesStale(jid: number) {
@@ -308,6 +316,18 @@ function compareJobListOrder(a: JobRecord, b: JobRecord) {
     String(b.finished_at || b.created_at || '').localeCompare(String(a.finished_at || a.created_at || '')) || b.id - a.id
 }
 
+function jobListSummary(job: JobRecord): JobRecord {
+  const { params_json, export_text, ...summary } = job
+  const urls = summary.params?.urls
+  if (params_json === undefined && export_text === undefined && (!urls || urls.length <= 64)) return job
+  if (export_text !== undefined) summary.has_export_text = Boolean(export_text)
+  if (urls && urls.length > 64) {
+    const { urls: _, ...params } = summary.params
+    summary.params = { ...params, url_count: urls.length, url_sites: manualUrlSites(urls) }
+  }
+  return summary
+}
+
 function isOlderJobUpdate(job: JobRecord, current: JobRecord | undefined) {
   if (!current) return false
   const revision = job.revision
@@ -396,7 +416,7 @@ function clearPendingItemUpdates() {
   detailProgressVersions.clear()
   jobItemIndexMap.clear()
   jobDetailInflightQuery.clear()
-  jobItemSlicePrefetches.clear()
+  abortJobItemSlicePrefetches()
   jobItemSliceGenerations.clear()
   for (const timer of jobItemsReloadTimers.values()) {
     clearTimeout(timer)
@@ -777,6 +797,7 @@ export const useAppStore = defineStore('app', {
       _wsOpenedOnce: false,
       _wsGraceTimer: null,
       _overviewTimer: null,
+      _overviewRequestedAt: 0,
     }
   },
 
@@ -866,7 +887,7 @@ export const useAppStore = defineStore('app', {
       else toast(String(message))
     },
 
-    async checkAuth(initialRouteName: RouteName = null): Promise<boolean> {
+    async checkAuth(initialRouteName: RouteName = null, filteredHistory = false): Promise<boolean> {
       const epoch = sessionEpoch
       let authenticated = false
       try {
@@ -880,19 +901,19 @@ export const useAppStore = defineStore('app', {
       if (this.authenticated) {
         this.startRealtime()
         if (initialRouteName) {
-          await this.ensureRouteData(initialRouteName)
+          await this.ensureRouteData(initialRouteName, filteredHistory)
         } else {
           await this.ensureOverview()
         }
         this.persistCache()
-        this.prefetchAll()
+        this.prefetchAll(filteredHistory)
       } else {
         this._resetSessionState()
       }
       return this.authenticated
     },
 
-    revalidateSession(routeName: RouteName = null): Promise<boolean> {
+    revalidateSession(routeName: RouteName = null, filteredHistory = false): Promise<boolean> {
       const existing = getInflight('revalidate')
       if (existing) return existing
       return runRequest('revalidate', async ({ isLatest }) => {
@@ -918,7 +939,7 @@ export const useAppStore = defineStore('app', {
           tasks.push(this.refreshJobs(), this.refreshTargets())
         } else if (routeName === 'targets') {
           tasks.push(this.refreshTargets(), this.refreshSettings())
-        } else if (routeName === 'history') {
+        } else if (routeName === 'history' && !filteredHistory) {
           tasks.push(this.refreshHistory())
         } else if (routeName === 'logs') {
           tasks.push(this.refreshLogs())
@@ -937,7 +958,7 @@ export const useAppStore = defineStore('app', {
           ;(query ? this.loadJobDetail(curJob.id, query) : this.loadJobDetail(curJob.id)).catch(() => {})
         }
         this.persistCache()
-        this.prefetchAll()
+        this.prefetchAll(filteredHistory)
         return true
       })
     },
@@ -956,6 +977,7 @@ export const useAppStore = defineStore('app', {
     },
 
     _resetSessionState() {
+      this._overviewRequestedAt = 0
       if (this._overviewTimer) {
         clearTimeout(this._overviewTimer)
         this._overviewTimer = null
@@ -968,7 +990,6 @@ export const useAppStore = defineStore('app', {
       jobDetailQueries.clear()
       jobDetailInflightQuery.clear()
       jobItemPageCache.clear()
-      jobItemSlicePrefetches.clear()
       deletedJobVersions.clear()
       clearSessionCache()
       this.hydratedFromCache = false
@@ -1152,6 +1173,7 @@ export const useAppStore = defineStore('app', {
     async refreshOverview(): Promise<OverviewResponse | null> {
       if (!this.authenticated) return null
       return runRequest('overview', async ({ isLatest }) => {
+        this._overviewRequestedAt = Date.now()
         try {
           const data = await api.overview()
           if (isLatest()) {
@@ -1170,6 +1192,7 @@ export const useAppStore = defineStore('app', {
     ensureOverview() {
       if (!this.authenticated) return Promise.resolve()
       return ensureRequest('overview', () => this.overviewLoaded, async ({ isLatest }) => {
+        this._overviewRequestedAt = Date.now()
         try {
           const data = await api.overview()
           if (isLatest()) {
@@ -1528,7 +1551,7 @@ export const useAppStore = defineStore('app', {
       })
     },
 
-    async ensureRouteData(routeName: RouteName): Promise<void> {
+    async ensureRouteData(routeName: RouteName, filteredHistory = false): Promise<void> {
       if (!this.authenticated) return
       const tasks: Promise<unknown>[] = [this.ensureOverview()]
       if (routeName === 'download') {
@@ -1537,7 +1560,7 @@ export const useAppStore = defineStore('app', {
         tasks.push(this.ensureJobs(), this.ensureTargets())
       } else if (routeName === 'targets') {
         tasks.push(this.ensureTargets(), this.ensureSettings())
-      } else if (routeName === 'history') {
+      } else if (routeName === 'history' && !filteredHistory) {
         tasks.push(this.ensureHistory())
       } else if (routeName === 'logs') {
         tasks.push(this.ensureLogs())
@@ -1545,18 +1568,9 @@ export const useAppStore = defineStore('app', {
         tasks.push(this.ensureSettings(), this.ensureRcloneRemotes())
       }
       await Promise.all(tasks)
-
-      if (
-        (routeName === 'download' || routeName === 'jobs') &&
-        this.overview?.current_job?.id
-      ) {
-        const curJob = this.overview.current_job
-        const query = jobDetailQueries.get(curJob.id) ?? defaultJobDetailQueryFor(curJob)
-        await this.ensureJobDetail(curJob.id, query)
-      }
     },
 
-    prefetchAll() {
+    prefetchAll(filteredHistory = false) {
       if (!this.authenticated) return
       // Non-blocking background warm-up so switching to any sidebar tab is instant with zero loading flash
       Promise.allSettled([
@@ -1566,7 +1580,7 @@ export const useAppStore = defineStore('app', {
         this.ensureTargets(),
         this.ensureSettings(),
         this.ensureRcloneRemotes(),
-        this.ensureHistory(),
+        ...(filteredHistory ? [] : [this.ensureHistory()]),
         this.ensureLogs(),
       ])
     },
@@ -1586,7 +1600,8 @@ export const useAppStore = defineStore('app', {
       this.persistCache()
     },
 
-    async loadJobDetail(jobId: number, query?: JobDetailQuery): Promise<JobDetailResponse> {
+    async loadJobDetail(jobId: number, query?: JobDetailQuery, signal?: AbortSignal): Promise<JobDetailResponse> {
+      signal?.throwIfAborted()
       const jid = Number(jobId)
       const normalizedQuery = normalizeJobDetailQuery(query)
       const querySig = jobDetailQuerySignature(normalizedQuery)
@@ -1599,7 +1614,8 @@ export const useAppStore = defineStore('app', {
       if (normalizedQuery) jobDetailQueries.set(jid, normalizedQuery)
       else jobDetailQueries.delete(jid)
       jobDetailInflightQuery.set(jid, querySig)
-      return runRequest(key, async ({ isLatest }) => {
+      const request = runRequest(key, async ({ isLatest }) => {
+        signal?.throwIfAborted()
         const version = progressVersion
         const progressUpdates = new Map<number, number>()
         const updates = new Map<number, JobItemRecord>()
@@ -1609,9 +1625,13 @@ export const useAppStore = defineStore('app', {
         try {
           const prefetchKey = normalizedQuery ? `${jid}:${querySig}` : ''
           const pendingSlice = prefetchKey ? jobItemSlicePrefetches.get(prefetchKey) : undefined
+          // A visible load owns this request now, so closing unrelated speculative loads leaves it alone.
+          if (pendingSlice) jobItemSlicePrefetches.delete(prefetchKey)
           const generation = jobItemSliceGenerations.get(jid)
-          const fetchDetail = () => normalizedQuery ? api.getJob(jid, normalizedQuery) : api.getJob(jid)
-          res = pendingSlice ? await pendingSlice : await fetchDetail()
+          const fetchDetail = () => signal
+            ? api.getJob(jid, normalizedQuery, signal)
+            : normalizedQuery ? api.getJob(jid, normalizedQuery) : api.getJob(jid)
+          res = pendingSlice ? await pendingSlice.request : await fetchDetail()
           if (pendingSlice && generation !== jobItemSliceGenerations.get(jid) && isLatest()) {
             res = await fetchDetail()
           }
@@ -1750,6 +1770,17 @@ export const useAppStore = defineStore('app', {
         }
         return res
       })
+      if (signal) {
+        const abort = () => {
+          if (getInflight(key) !== request) return
+          inflight.delete(key)
+          jobDetailInflightQuery.delete(jid)
+        }
+        const cleanup = () => signal.removeEventListener('abort', abort)
+        signal.addEventListener('abort', abort, { once: true })
+        void request.then(cleanup, cleanup)
+      }
+      return request
     },
 
     pinJobDetail(jobId: number): () => void {
@@ -1769,7 +1800,7 @@ export const useAppStore = defineStore('app', {
       if (Array.isArray(this.jobItems[jid])) touchJobItems(jid)
     },
 
-    ensureJobDetail(jobId: number, query?: JobDetailQuery): Promise<JobDetailResponse | void> {
+    ensureJobDetail(jobId: number, query?: JobDetailQuery, signal?: AbortSignal): Promise<JobDetailResponse | void> {
       const jid = Number(jobId)
       if (!this.authenticated || !jid) return Promise.resolve()
       const normalizedQuery = normalizeJobDetailQuery(query)
@@ -1780,11 +1811,15 @@ export const useAppStore = defineStore('app', {
       const querySig = jobDetailQuerySignature(normalizedQuery)
       const existing = getInflight(`jobDetail:${jid}`)
       if (existing && jobDetailInflightQuery.get(jid) === querySig) return existing
-      return (normalizedQuery ? this.loadJobDetail(jid, normalizedQuery) : this.loadJobDetail(jid)).catch(() => {})
+      return this.loadJobDetail(jid, normalizedQuery, signal).catch(() => {})
     },
 
-    prefetchJobDetail(jobId: number, query?: JobDetailQuery): Promise<JobDetailResponse | void> {
-      return this.ensureJobDetail(jobId, query)
+    prefetchJobDetail(jobId: number, query?: JobDetailQuery, signal?: AbortSignal): Promise<JobDetailResponse | void> {
+      return this.ensureJobDetail(jobId, query, signal)
+    },
+
+    cancelJobDetailSlicePrefetches(jobId: number) {
+      abortJobItemSlicePrefetches(jobId)
     },
 
     activateJobDetailSlice(jobId: number, query?: JobDetailQuery): { hit: boolean; fresh: boolean; page?: number } {
@@ -1832,16 +1867,17 @@ export const useAppStore = defineStore('app', {
       }
       const prefetchKey = `${jid}:${sig}`
       const existingInflight = jobItemSlicePrefetches.get(prefetchKey)
-      if (existingInflight) return existingInflight.catch(() => {})
+      if (existingInflight) return existingInflight.request.catch(() => {})
       if (getInflight(`jobDetail:${jid}`) && jobDetailInflightQuery.get(jid) === sig) {
         return Promise.resolve()
       }
       const epoch = sessionEpoch
       const generation = jobItemSliceGenerations.get(jid) ?? ++nextJobItemSliceGeneration
       jobItemSliceGenerations.set(jid, generation)
-      const req = api.getJob(jid, normalizedQuery)
+      const controller = new AbortController()
+      const req = api.getJob(jid, normalizedQuery, controller.signal)
         .then((res) => {
-          if (epoch !== sessionEpoch || !this.authenticated || deletedJobVersions.has(jid) ||
+          if (controller.signal.aborted || epoch !== sessionEpoch || !this.authenticated || deletedJobVersions.has(jid) ||
               jobItemSliceGenerations.get(jid) !== generation) return res
           if (Array.isArray(res?.items) && res.paginated) {
             const statusCounts: JobStatusCounts = res.status_counts
@@ -1876,16 +1912,17 @@ export const useAppStore = defineStore('app', {
           return res
         })
         .finally(() => {
-          if (jobItemSlicePrefetches.get(prefetchKey) === req) {
+          if (jobItemSlicePrefetches.get(prefetchKey)?.request === req) {
             jobItemSlicePrefetches.delete(prefetchKey)
           }
         })
-      jobItemSlicePrefetches.set(prefetchKey, req)
+      jobItemSlicePrefetches.set(prefetchKey, { request: req, controller })
       return req.catch(() => {})
     },
 
     _upsertJob(job: JobRecord): false | void {
       if (deletedJobVersions.has(job.id)) return false
+      job = jobListSummary(job)
       const idx = this.jobs.findIndex((j) => j.id === job.id)
       let orderChanged = idx < 0
       const previousJob = idx >= 0 ? this.jobs[idx] : undefined
@@ -1904,11 +1941,16 @@ export const useAppStore = defineStore('app', {
           cur.finished_at === job.finished_at &&
           cur.label === job.label &&
           cur.export_text === job.export_text &&
+          cur.has_export_text === job.has_export_text &&
           cur.params_json === job.params_json &&
           cur.revision === job.revision
         if (unchanged) return
         orderChanged = jobListPriority(cur.status) !== jobListPriority(job.status) || cur.finished_at !== job.finished_at
         this.jobs[idx] = { ...cur, ...job }
+        if (job.has_export_text !== undefined) {
+          delete this.jobs[idx].export_text
+          delete this.jobs[idx].params_json
+        }
       } else {
         this.jobs.unshift(job)
       }
@@ -1987,9 +2029,12 @@ export const useAppStore = defineStore('app', {
             this.logsLoaded = true
             this.persistCache()
           } else if (msg.type === 'job_updated') {
+            const previous = this.jobs.find((job) => job.id === msg.data.id)
             if (this._upsertJob(msg.data) === false) return
             if (isActiveJobStatus(msg.data.status)) {
-              this._scheduleOverviewRefresh()
+              if (previous?.status !== msg.data.status || Date.now() - this._overviewRequestedAt >= 5_000) {
+                this._scheduleOverviewRefresh()
+              }
             } else {
               flushPendingItemUpdates(this)
               markJobItemPageSlicesStale(msg.data.id)

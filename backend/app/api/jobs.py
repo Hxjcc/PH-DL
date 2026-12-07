@@ -45,7 +45,7 @@ async def list_jobs(
     container: AppContainer = Depends(require_auth),
 ):
     jobs = await container.repo.list_jobs(limit=limit)
-    return {"items": jobs}
+    return {"items": [container.events.job_summary(job) for job in jobs]}
 
 
 @router.get("/temp-files")

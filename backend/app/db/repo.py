@@ -1675,7 +1675,7 @@ class Repository:
         return (await self.get_job(job_id)) or {}
 
     async def create_scheduled_job(self, date: str) -> Optional[Dict[str, Any]]:
-        async with self.db.transaction() as conn:
+        async with self.db.transaction(touches_video_meta=False) as conn:
             if await self.get_scheduler_last_run_date(conn=conn) == date:
                 return None
             now = utc_now_iso()
@@ -1731,7 +1731,7 @@ class Repository:
         return await self.get_job(job_id) if changed else None
 
     async def cancel_queued_job(self, job_id: int) -> Optional[Dict[str, Any]]:
-        async with self.db.transaction() as conn:
+        async with self.db.transaction(touches_video_meta=False) as conn:
             job = await self.get_job(job_id, conn=conn)
             if job is None or job["status"] != "queued":
                 return None
@@ -1747,7 +1747,7 @@ class Repository:
         clear_export_text: bool = False,
         item_resets: Optional[Dict[int, Dict[str, Any]]] = None,
     ) -> Optional[Dict[str, Any]]:
-        async with self.db.transaction() as conn:
+        async with self.db.transaction(touches_video_meta=False) as conn:
             async with conn.execute("SELECT params_json FROM jobs WHERE id = ?", (job_id,)) as cursor:
                 row = await cursor.fetchone()
             if row is None:
@@ -1852,7 +1852,7 @@ class Repository:
 
         deletable: List[int] = []
         skipped_active: List[int] = []
-        async with self.db.transaction() as conn:
+        async with self.db.transaction(touches_video_meta=False) as conn:
             for start in range(0, len(unique_ids), 400):
                 chunk = unique_ids[start : start + 400]
                 placeholders = ",".join("?" for _ in chunk)
@@ -1871,7 +1871,7 @@ class Repository:
     async def prune_old_jobs(self, max_finished_jobs: int = 200) -> int:
         if max_finished_jobs <= 0:
             return 0
-        async with self.db.transaction() as conn:
+        async with self.db.transaction(touches_video_meta=False) as conn:
             async with conn.execute(
                 """
                 DELETE FROM jobs WHERE id IN (
@@ -1902,17 +1902,17 @@ class Repository:
                 bytes_downloaded, bytes_total, updated_at, upload_requested, error_message,
                 published_at, duration_seconds
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            RETURNING *
         """
         for start in range(0, len(items), step):
             batch = items[start : start + step]
             async with self.db.transaction(touches_video_meta=False) as conn:
+                arguments = []
                 for spec in batch:
                     up_req = spec.get("upload_requested")
                     page_url = spec.get("page_url", "")
                     raw_site = str(spec.get("site") or "").strip()
                     item_site = normalize_site(raw_site) if raw_site else (_infer_site_from_url(page_url) or "pornhub")
-                    params = (
+                    arguments.append((
                         job_id,
                         item_site,
                         spec.get("viewkey", ""),
@@ -1933,11 +1933,20 @@ class Repository:
                         self.redact_diagnostic(spec.get("error_message", "")),
                         str(spec.get("published_at") or "").strip(),
                         max(0, int(spec.get("duration_seconds") or 0)),
-                    )
-                    async with conn.execute(sql, params) as cur:
-                        row = await cur.fetchone()
-                        if row is not None:
-                            inserted.append(dict(row))
+                    ))
+                # BEGIN IMMEDIATE excludes intervening inserts from other writers.
+                async with conn.execute("SELECT COALESCE(MAX(id), 0) FROM job_items") as cursor:
+                    (last_id,) = await cursor.fetchone()
+                async with conn.executemany(sql, arguments):
+                    pass
+                rows = await self.db.fetch_all(
+                    "SELECT * FROM job_items WHERE job_id = ? AND id > ? ORDER BY id ASC",
+                    (job_id, last_id),
+                    conn=conn,
+                )
+                if len(rows) != len(arguments):
+                    raise RuntimeError("job item batch did not insert every item")
+            inserted.extend(rows)
         return inserted
 
     async def add_job_item(
@@ -2175,7 +2184,7 @@ class Repository:
         if not ids:
             return 0
         step = 400
-        async with self.db.transaction() as conn:
+        async with self.db.transaction(touches_video_meta=False) as conn:
             for start in range(0, len(ids), step):
                 chunk = ids[start : start + step]
                 placeholders = ",".join("?" for _ in chunk)
@@ -2258,11 +2267,12 @@ class Repository:
             WHERE job_id = ? AND status IN ('pending', 'failed', 'cancelled')
             """,
             (utc_now_iso(), job_id),
+            touches_video_meta=False,
         )
 
     async def recover_interrupted_jobs(self) -> int:
         """Mark interrupted work cancelled; unstarted jobs remain durably queued."""
-        async with self.db.transaction() as conn:
+        async with self.db.transaction(touches_video_meta=False) as conn:
             active = await self.db.fetch_all(
                 "SELECT id, kind, status, error_message, params_json FROM jobs WHERE status IN ('scanning', 'running')",
                 conn=conn,

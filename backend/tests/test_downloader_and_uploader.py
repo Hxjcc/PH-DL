@@ -23,6 +23,113 @@ from tests.media_fixtures import mp4_payload
 VALID_MP4 = mp4_payload()
 
 
+def test_rclone_budget_accounts_for_effective_backend_flags_and_remote_options(monkeypatch):
+    mib = 1024 * 1024
+    settings = RuntimeSettings(rclone_remote="fixture", rclone_extra_flags="--s3-chunk-size 32Mi --transfers=6")
+    opts = uploader.build_rclone_copy_opts(settings, remote_type="s3")
+    cmd = ["rclone", "copy", "source", "fixture:dest", *opts]
+    monkeypatch.setenv("RCLONE_CONFIG_FIXTURE_UPLOAD_CONCURRENCY", "7")
+    assert uploader._copy_budget_request(cmd, "s3", {"upload_concurrency": "5"}, 10, 100 * mib) == (6, 224 * mib)
+    assert uploader._copy_budget_request(cmd, "s3", {}, 2, 400_000 * mib) == (2, 280 * mib)
+    assert uploader._copy_budget_request([*cmd, "--s3-upload-concurrency=3"], "s3", {}, 10, 100 * mib) == (6, 96 * mib)
+
+
+async def test_batch_copy_and_renamed_copyto_share_upload_capacity(tmp_path, monkeypatch):
+    settings = RuntimeSettings(
+        rclone_transfers=4, rclone_pikpak_chunk_size="32Mi", rclone_pikpak_upload_concurrency=4, min_file_size_bytes=64,
+    )
+    cache = uploader.UploadSessionCache(budget=uploader.UploadBudget(4))
+    copies = asyncio.Event()
+    renames = asyncio.Event()
+    release_copies = asyncio.Event()
+    release_renames = asyncio.Event()
+    active_files = peak_files = 0
+
+    async def remote_type(*_args, **_kwargs):
+        return "pikpak"
+
+    async def run(cmd, **_kwargs):
+        nonlocal active_files, peak_files
+        if cmd[1] == "mkdir":
+            return 0, "", ""
+        if cmd[1] == "copy":
+            assert cmd[-1] == "--transfers=2"
+            files, started, release = 2, copies, release_copies
+        else:
+            assert cmd[1] == "copyto"
+            files, started, release = 1, renames, release_renames
+        active_files += files
+        peak_files = max(peak_files, active_files)
+        started.set()
+        try:
+            await release.wait()
+        finally:
+            active_files -= files
+        return 0, "", ""
+
+    async def verify(*_args, **_kwargs):
+        return uploader._RemoteVerification(True)
+
+    def batch(prefix):
+        paths = {f"{prefix}{i}": tmp_path / f"{prefix}{i}.mp4" for i in range(3)}
+        for path in paths.values():
+            path.write_bytes(VALID_MP4)
+        return paths
+
+    monkeypatch.setattr(uploader, "detect_remote_type", remote_type)
+    monkeypatch.setattr(uploader, "_run_cmd", run)
+    monkeypatch.setattr(uploader, "_verify_remote_file_detailed", verify)
+    copy_files, rename_files = batch("copy"), batch("rename")
+    copy = asyncio.create_task(uploader.upload_file_batch(tmp_path, "fixture", copy_files, settings, session_cache=cache))
+    rename = None
+    try:
+        await asyncio.wait_for(copies.wait(), 2)
+        rename = asyncio.create_task(uploader.upload_file_batch(
+            tmp_path, "fixture", rename_files, settings, session_cache=cache,
+            remote_names_by_viewkey={key: f"different-{key}.mp4" for key in rename_files},
+        ))
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(renames.wait(), 0.1)
+        release_copies.set()
+        await asyncio.wait_for(renames.wait(), 2)
+        release_renames.set()
+        copied, renamed = await asyncio.wait_for(asyncio.gather(copy, rename), 2)
+        assert copied.uploaded_viewkeys == list(copy_files)
+        assert renamed.uploaded_viewkeys == list(rename_files)
+        assert peak_files == 2
+    finally:
+        tasks = [task for task in (copy, rename) if task is not None]
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def test_upload_budget_cancels_waiters_and_runs_oversized_uploads_alone():
+    budget = uploader.UploadBudget(2, max_bytes=128)
+    stop = asyncio.Event()
+    waiting = asyncio.Event()
+
+    async def wait_for_large_file():
+        waiting.set()
+        async with budget.reserve(2, 512, stop):
+            pytest.fail("oversized transfer must wait for the existing transfer to release its memory")
+
+    async with budget.reserve(1, 32, None) as count:
+        assert count == 1
+        large = asyncio.create_task(wait_for_large_file())
+        await waiting.wait()
+        assert not large.done()
+        stop.set()
+        with pytest.raises(uploader.StopRequested):
+            await asyncio.wait_for(large, 1)
+
+    async with asyncio.timeout(1), budget.reserve(2, 512, None) as count:
+        assert count == 1
+    async with asyncio.timeout(1), budget.reserve(2, 32, None) as count:
+        assert count == 2
+
+
 def test_transient_rclone_user_rate_limit_does_not_trigger_failover():
     rate_limit = "googleapi: Error 403: User rate limit exceeded., userRateLimitExceeded"
     assert uploader.summarize_rclone_error([rate_limit], rc=1, remote_type="drive") == (rate_limit, "")

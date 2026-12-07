@@ -1004,7 +1004,7 @@ async def test_scheduler_catches_up_after_scheduled_time(tmp_path: Path):
         await db.close()
 
 
-async def test_retry_items_broadcasts_all_pending_items_and_prioritizes_partial_tmp(tmp_path: Path, monkeypatch):
+async def test_retry_items_broadcasts_one_batch_change_and_prioritizes_partial_tmp(tmp_path: Path, monkeypatch):
     env = EnvSettings(data_dir=tmp_path / "data")
     env.ensure_dirs()
     db = Database(env.db_path)
@@ -1075,15 +1075,19 @@ async def test_retry_items_broadcasts_all_pending_items_and_prioritizes_partial_
         assert done is not None and done["status"] == "completed"
         assert done["total_items"] == 3 and done["done_items"] == 3
 
-        # 1. All 3 pending items MUST be broadcast as item_updated BEFORE downloading starts!
-        pending_broadcasts = [
-            data for et, data in recorded_events
-            if et == "item_updated" and data.get("job_id") == retry_job["id"] and data.get("status") == "pending"
+        batch_changes = [
+            i for i, (et, data) in enumerate(recorded_events)
+            if et == "job_items_changed" and data.get("job_id") == retry_job["id"]
         ]
-        assert len(pending_broadcasts) == 3
-        # Partial tmp file item vk2 is prioritized first and carries its existing bytes_downloaded!
-        assert pending_broadcasts[0]["viewkey"] == "vk2"
-        assert pending_broadcasts[0]["bytes_downloaded"] == 2048
+        item_updates = [
+            (i, data) for i, (et, data) in enumerate(recorded_events)
+            if et == "item_updated" and data.get("job_id") == retry_job["id"]
+        ]
+        assert len(batch_changes) == 1
+        assert all(i > batch_changes[0] and data["status"] != "pending" for i, data in item_updates)
+        first_download = next(data for _, data in item_updates if data["status"] == "downloading")
+        assert first_download["viewkey"] == "vk2"
+        assert first_download["bytes_downloaded"] == 2048
         assert dl_order == ["vk2", "vk1", "vk3"]
 
         # 2. job_updated with total_items=3 MUST be broadcast as soon as items are created

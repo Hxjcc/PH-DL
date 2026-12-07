@@ -4,6 +4,7 @@ import asyncio
 import json
 import sqlite3
 import threading
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,6 +19,7 @@ from app.engine.disk_scheduler import GIB, MIB, AdaptiveDiskScheduler
 from app.engine.events import EventBus
 from app.engine.task_manager import TaskManager
 from app.main import create_app
+from app.parsers.video import VideoDetail
 from app.services.downloader import DownloadDiskBudget
 from app.services.notifier import send_serverchan
 
@@ -49,6 +51,139 @@ def client(tmp_path):
     with TestClient(create_app(app_env(tmp_path))) as test_client:
         assert test_client.post("/api/auth/login", json={"password": PASSWORD}).status_code == 200
         yield test_client
+
+
+async def test_job_item_batch_keeps_exact_input_order_across_transactions(engine, monkeypatch):
+    _, repo, _ = engine
+    job = await repo.create_job("manual_urls", "batch", {})
+    other_job = await repo.create_job("manual_urls", "other", {})
+    await repo.add_job_items_batch(job["id"], [{"viewkey": "already-present"}])
+    await repo.add_job_items_batch(other_job["id"], [{"viewkey": "other"}])
+    specs = [
+        {"viewkey": f"clip-{i % 100}", "title": f"entry-{i}", "bytes_total": i,
+         "site": "xhamster" if i % 2 else "pornhub", "upload_requested": bool(i % 2)}
+        for i in range(2503)
+    ]
+    batches = 0
+    original_transaction = repo.db.transaction
+
+    @asynccontextmanager
+    async def count_transactions(**kwargs):
+        nonlocal batches
+        assert kwargs == {"touches_video_meta": False}
+        async with original_transaction(**kwargs) as conn:
+            batches += 1
+            yield conn
+
+    monkeypatch.setattr(repo.db, "transaction", count_transactions)
+    rows = await repo.add_job_items_batch(job["id"], specs)
+    assert batches == 13
+    assert [row["id"] for row in rows] == sorted({row["id"] for row in rows})
+    assert all(row["job_id"] == job["id"] for row in rows)
+    assert [{key: row[key] for key in spec} for row, spec in zip(rows, specs, strict=True)] == specs
+
+
+async def test_job_item_batch_can_be_cancelled_after_first_commit(engine, monkeypatch):
+    _, repo, _ = engine
+    job = await repo.create_job("manual_urls", "batch", {})
+    committed = asyncio.Event()
+    original_transaction = repo.db.transaction
+
+    @asynccontextmanager
+    async def pause_after_commit(**kwargs):
+        async with original_transaction(**kwargs) as conn:
+            yield conn
+        committed.set()
+        await asyncio.Future()
+
+    monkeypatch.setattr(repo.db, "transaction", pause_after_commit)
+    insert = asyncio.create_task(repo.add_job_items_batch(job["id"], [{"title": str(i)} for i in range(401)]))
+    await asyncio.wait_for(committed.wait(), 2)
+    insert.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await insert
+    rows = await repo.db.fetch_all("SELECT title FROM job_items WHERE job_id = ? ORDER BY id", (job["id"],))
+    assert [row["title"] for row in rows] == [str(i) for i in range(200)]
+
+
+async def test_manual_urls_publish_one_batch_change_and_backfill_each_site_uploader_once(engine, monkeypatch):
+    manager, repo, events = engine
+    urls = [f"https://www.pornhub.com/view_video.php?viewkey=phclip{i}" for i in range(203)]
+    params = {"urls": urls, "auto_upload": False}
+    job = await repo.create_job("manual_urls", "batch", params)
+    queue = events.subscribe()
+    backfills = []
+
+    async def backfill(site, uploader, display_name):
+        backfills.append((site, uploader, display_name))
+
+    async def pipeline(job_id, item_ids, _settings, _ctx, *, parse_specs, on_detail_parsed, **_kwargs):
+        assert [parse_specs[item_id].page_url for item_id in item_ids] == urls
+        for page in (urls[0], urls[1], "https://xhamster.com/videos/fixture-xh123"):
+            await on_detail_parsed(VideoDetail(
+                "clip", "Fixture", page, page, uploader_username="member", uploader_display_name="Member",
+            ))
+        row = await repo.update_job_item(item_ids[0], status="downloading")
+        events.broadcast("item_updated", row)
+
+    monkeypatch.setattr(repo, "update_videos_uploader_display_name", backfill)
+    monkeypatch.setattr(manager, "_run_download_upload_pipeline", pipeline)
+    await manager._exec_manual_urls(job["id"], params, RuntimeSettings(), SimpleNamespace(cancel_event=asyncio.Event()))
+    packets = [queue.get_nowait() for _ in range(queue.qsize())]
+    item_packets = [(p["type"], p["data"]) for p in packets if p["type"] in {"job_items_changed", "item_updated"}]
+    assert [kind for kind, _ in item_packets] == ["job_items_changed", "item_updated"]
+    assert item_packets[0][1] == {"job_id": job["id"]}
+    assert item_packets[1][1]["status"] == "downloading"
+    assert (await repo.get_job(job["id"]))["total_items"] == 203
+    assert backfills == [("pornhub", "member", "Member"), ("xhamster", "member", "Member")]
+
+
+def test_jobs_overview_and_ws_send_summaries_while_detail_preserves_export(client):
+    container = client.app.state.container
+    urls = [f"https://www.pornhub.com/view_video.php?viewkey=phclip{i}" for i in range(3000)]
+    urls[-1] = "https://xhamster.com/videos/fixture-xh123"
+    export_text = "\n".join(urls)
+
+    async def create_job():
+        job = await container.repo.create_job("manual_urls", "large", {"urls": urls, "export_only": True})
+        await container.repo.update_job(job["id"], status="running", export_text=export_text)
+        container.tasks._current_job_id = job["id"]
+        queue = container.events.subscribe()
+        try:
+            full = await container.repo.get_job(job["id"])
+            container.events.broadcast("job_updated", full)
+            return job["id"], queue.get_nowait()["data"]
+        finally:
+            container.events.unsubscribe(queue)
+
+    job_id, event_job = client.portal.call(create_job)
+    overview = client.get("/api/overview").json()["current_job"]
+    listed = client.get("/api/jobs").json()["items"][0]
+    assert event_job == overview == listed
+    assert listed["params"] == {"url_count": 3000, "url_sites": ["pornhub", "xhamster"], "export_only": True}
+    assert listed["has_export_text"] is True
+    assert "params_json" not in listed and "export_text" not in listed
+    detail = client.get(f"/api/jobs/{job_id}?page=1&page_size=1").json()["job"]
+    assert detail["params"]["urls"] == urls
+    assert detail["export_text"] == export_text
+
+
+async def test_job_housekeeping_and_empty_backfill_keep_video_cache_version(engine):
+    _, repo, _ = engine
+    await repo.upsert_video("fixture", title="Fixture", uploader="member")
+    version = repo.db.video_meta_version
+    await repo.update_videos_uploader_display_name("pornhub", "unknown", "Unknown")
+    assert repo.db.video_meta_version == version
+    await repo.update_videos_uploader_display_name("pornhub", "member", "Member")
+    assert repo.db.video_meta_version == version + 1
+    await repo.update_videos_uploader_display_name("pornhub", "member", "New name")
+    assert repo.db.video_meta_version == version + 1
+    assert (await repo.get_video("fixture"))["uploader_display_name"] == "Member"
+    for i in range(2):
+        job = await repo.create_job("manual_urls", f"job {i}", {})
+        await repo.update_job(job["id"], status="completed")
+    assert await repo.prune_old_jobs(max_finished_jobs=1) == 1
+    assert repo.db.video_meta_version == version + 1
 
 
 def test_rclone_settings_accept_only_valid_tuning_parameters(client):

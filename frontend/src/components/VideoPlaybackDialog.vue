@@ -179,6 +179,7 @@ function connect(index: number, previous: typeof resume) {
               lowLatencyMode: false,
               maxBufferLength: 30,
               maxMaxBufferLength: 60,
+              backBufferLength: 60,
               startPosition: previous.time > 0 ? previous.time : -1,
             })
             hlsClient = hls

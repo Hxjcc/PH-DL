@@ -13,6 +13,7 @@ export interface JobParams {
   target_type?: TargetTypeInput
   urls?: string[]
   url_count?: number
+  url_sites?: SiteKey[]
   skipped_non_video?: number
   group_by_uploader?: boolean
   batch_name?: string
@@ -55,6 +56,7 @@ export interface JobRecord {
   // Session summaries omit these fields.
   params_json?: string
   export_text?: string
+  has_export_text?: boolean
   error_message?: string
 }
 

@@ -5,6 +5,8 @@ import { api } from '../src/api/client'
 import { EventStreamClient } from '../src/api/ws'
 import { useAppStore } from '../src/stores/app'
 import { SESSION_CACHE_KEY, SESSION_CACHE_MAX_CHARS, SESSION_LOGOUT_KEY } from '../src/stores/sessionCache'
+import { buildExportFilename } from '../src/utils/exportFilename'
+import { isDefaultHistoryQuery, parseHistoryRouteQuery } from '../src/utils/historyRoute'
 import { resolveJobVisual } from '../src/utils/jobMeta'
 import type { JobDetailResponse, JobStatus, OverviewResponse, RuntimeSettings, TargetRecord, VideoListResponse, WsMessage } from '../src/types/api'
 import { makeJob, makeJobItem } from './fixtures'
@@ -300,6 +302,59 @@ test('ensureRouteData fetches full jobs after hydration and reuses the live list
   }
 })
 
+test('large task summaries preserve job visuals and TXT availability through a same-tab reload', () => {
+  const storage = mockSessionStorage('/jobs')
+  const store = seedRouteStore()
+  const urls = Array.from({ length: 3000 }, (_, i) => `https://www.pornhub.com/view_video.php?viewkey=phclip${i}`)
+  urls[urls.length - 1] = 'https://xhamster.com/videos/fixture-xh123'
+  const full = { ...makeJob(45, 'completed', { urls, export_only: true, batch_name: 'Batch' }),
+    params_json: JSON.stringify({ urls }), export_text: urls.join('\n'), revision: 1 }
+  try {
+    store._upsertJob(full)
+    const summary = store.jobs[0]
+    assert.equal(summary.params.url_count, 3000)
+    assert.deepEqual(summary.params.url_sites, ['pornhub', 'xhamster'])
+    assert.equal(summary.has_export_text, true)
+    assert.equal(summary.params.urls, undefined)
+    assert.equal(summary.params_json, undefined)
+    assert.equal(summary.export_text, undefined)
+    assert.deepEqual(resolveJobVisual(summary), resolveJobVisual(full))
+    assert.equal(buildExportFilename(summary), buildExportFilename(full))
+    storage.pagehide()
+    const reloaded = useAppStore(createPinia()).jobs[0]
+    assert.deepEqual(resolveJobVisual(reloaded), resolveJobVisual(full))
+    assert.equal(reloaded.has_export_text, true)
+    assert.doesNotMatch(storage.raw || '', /phclip2998/)
+  } finally {
+    store._resetSessionState()
+  }
+})
+
+test('cold boot does not request running-job details or warm default history for a filtered route', async () => {
+  const store = seedRouteStore()
+  const running = { ...job(1, 'running', 1), total_items: 900 }
+  store.overview = { ...overview, current_job: running, running: true }
+  const details = vi.spyOn(api, 'getJob').mockResolvedValue({ job: running, items: [] })
+  vi.spyOn(api, 'listJobs').mockResolvedValue({ items: [running] })
+  vi.spyOn(store, 'startRealtime').mockImplementation(() => {})
+  const videos = vi.spyOn(api, 'listVideos').mockResolvedValue(history)
+  store.historyCache = null
+  store.historyLoadedAt = 0
+  store.authenticated = false
+  vi.spyOn(api, 'me').mockResolvedValue({ authenticated: true })
+  try {
+    const query = parseHistoryRouteQuery({ uploader: 'member', site: 'xhamster' })
+    assert.equal(await store.checkAuth('history', !isDefaultHistoryQuery(query)), true)
+    assert.equal(videos.mock.calls.length, 0)
+    await store.ensureRouteData('jobs')
+    assert.equal(details.mock.calls.length, 0)
+    await store.ensureRouteData('history')
+    assert.equal(videos.mock.calls.length, 1)
+  } finally {
+    store._resetSessionState()
+  }
+})
+
 test.each([
   ['download', ['jobs', 'tempFiles', 'targets']], ['jobs', ['jobs', 'targets']], ['settings', ['settings', 'remotes']],
   ['targets', ['targets', 'settings']], ['history', ['history']], ['logs', ['logs']],
@@ -435,6 +490,74 @@ function startTestEventStream(store: ReturnType<typeof useAppStore>) {
   const socket = (store._wsClient as EventStreamClient).ws!
   return (msg: WsMessage) => socket.onmessage?.(new MessageEvent('message', { data: JSON.stringify(msg) }))
 }
+
+test('running task counters coalesce overview refreshes while status changes are timely', async () => {
+  vi.useFakeTimers()
+  mockSessionStorage('/jobs')
+  const store = seedRouteStore()
+  const running = job(37, 'running', 1)
+  store.jobs = [running]
+  const activeOverview = { ...overview, running: true, current_job: running }
+  const getOverview = vi.spyOn(api, 'overview').mockResolvedValue(activeOverview)
+  vi.spyOn(api, 'listTempFiles').mockResolvedValue({ items: [] })
+  vi.spyOn(api, 'listTargets').mockResolvedValue({ items: [] })
+  const send = startTestEventStream(store)
+  try {
+    await store.refreshOverview()
+    for (let revision = 2; revision < 8; revision++) {
+      send({ type: 'job_updated', ts: '', data: { ...running, revision, done_items: revision } })
+      await vi.advanceTimersByTimeAsync(400)
+    }
+    assert.equal(getOverview.mock.calls.length, 1)
+    assert.equal(store.jobs[0].done_items, 7)
+
+    const cookie = { ...accountCookie, valid: false }
+    getOverview.mockResolvedValueOnce({ ...activeOverview, queued_count: 2, cookie })
+    send({ type: 'overview_changed', ts: '', data: {} })
+    await vi.advanceTimersByTimeAsync(350)
+    assert.equal(getOverview.mock.calls.length, 2)
+    assert.equal(store.overview?.queued_count, 2)
+    assert.equal(store.overview?.cookie.valid, false)
+
+    await vi.advanceTimersByTimeAsync(5_000)
+    send({ type: 'job_updated', ts: '', data: { ...running, revision: 8, done_items: 8 } })
+    await vi.advanceTimersByTimeAsync(350)
+    assert.equal(getOverview.mock.calls.length, 3)
+
+    getOverview.mockResolvedValueOnce(overview)
+    send({ type: 'job_updated', ts: '', data: { ...running, status: 'completed', revision: 9 } })
+    assert.equal(store.overview?.running, false)
+    await vi.advanceTimersByTimeAsync(0)
+    assert.equal(getOverview.mock.calls.length, 4)
+  } finally {
+    store.handleUnauthorized()
+  }
+})
+
+test('a batch invalidation quietly reloads the pinned job slice without individual insert events', async () => {
+  vi.useFakeTimers()
+  mockSessionStorage('/jobs')
+  const store = seedRouteStore()
+  const running = job(38, 'running', 1)
+  const query = { page: 1, page_size: 50, status: 'pending' }
+  const response = { job: running, items: [makeJobItem(1, 38)], paginated: true,
+    page: 1, page_size: 50, status: 'pending', total: 1, total_all: 1, status_counts: { pending: 1 } }
+  const getJob = vi.spyOn(api, 'getJob').mockResolvedValueOnce(response).mockResolvedValue({
+    ...response, items: [makeJobItem(1, 38), makeJobItem(2, 38)], total: 2, total_all: 2, status_counts: { pending: 2 },
+  })
+  const send = startTestEventStream(store)
+  const unpin = store.pinJobDetail(38)
+  try {
+    await store.loadJobDetail(38, query)
+    send({ type: 'job_items_changed', ts: '', data: { job_id: 38 } })
+    await vi.advanceTimersByTimeAsync(300)
+    assert.deepEqual(getJob.mock.calls, [[38, query], [38, query]])
+    assert.deepEqual(store.jobItems[38]?.map(item => item.id), [1, 2])
+  } finally {
+    unpin()
+    store.handleUnauthorized()
+  }
+})
 
 test('jobs_deleted removes a task across tabs and filters it out of an older REST response', async () => {
   mockSessionStorage('/jobs')

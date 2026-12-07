@@ -1,6 +1,7 @@
 import { createRouter, createWebHistory, type RouteLocationNormalized, type RouteLocationRaw, type RouteRecordRaw } from 'vue-router'
 import { useAppStore } from '../stores/app'
 import { SESSION_LOGOUT_KEY } from '../stores/sessionCache'
+import { isDefaultHistoryQuery, parseHistoryRouteQuery } from '../utils/historyRoute'
 
 const loadLoginView = () => import('../views/LoginView.vue')
 const loadDownloadView = () => import('../views/DownloadView.vue')
@@ -62,12 +63,17 @@ function preloadMatchedComponents(to: RouteLocationNormalized) {
   }
 }
 
+function hasHistoryFilters(route: RouteLocationNormalized) {
+  return route.name === 'history' && !isDefaultHistoryQuery(parseHistoryRouteQuery(route.query))
+}
+
 async function resolveAsyncGuard(
   store: ReturnType<typeof useAppStore>,
   to: RouteLocationNormalized,
 ): Promise<true | RouteLocationRaw> {
+  const filteredHistory = hasHistoryFilters(to)
   if (!store.authChecked) {
-    await store.checkAuth(to.meta.public ? null : to.name)
+    await store.checkAuth(to.meta.public ? null : to.name, filteredHistory)
   }
   if (!to.meta.public && !store.authenticated) {
     return { name: 'login', query: { next: to.fullPath } }
@@ -76,7 +82,7 @@ async function resolveAsyncGuard(
     return { name: 'download' }
   }
   if (!to.meta.public && store.authenticated) {
-    await store.ensureRouteData(to.name)
+    await store.ensureRouteData(to.name, filteredHistory)
   }
   return true
 }
@@ -93,13 +99,13 @@ router.beforeEach((to) => {
   }
   // A same-tab reload can paint cached data or the route's loading state while auth is checked.
   if (store.hydratedFromCache && !store.authChecked && !to.meta.public) {
-    void store.revalidateSession(to.name).then((ok) => {
+    void store.revalidateSession(to.name, hasHistoryFilters(to)).then((ok) => {
       const current = router.currentRoute.value
       if (!ok && current.name !== 'login') {
         return router.replace({ name: 'login', query: { next: current.name ? current.fullPath : to.fullPath } })
       }
       if (ok && current.name && current.name !== to.name && !current.meta.public) {
-        return store.ensureRouteData(current.name)
+        return store.ensureRouteData(current.name, hasHistoryFilters(current))
       }
     }).catch(() => {
       // Route components can retry their data requests after an interrupted navigation.

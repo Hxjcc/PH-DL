@@ -2,7 +2,7 @@ import { targetTypeMeta } from './format'
 import { isXhamsterUrlText } from './targetInput'
 import type { JobItemRecord, JobRecord, JobStatusCounts, LiveProgressEntry, ScanProgress, SiteKey, TargetRecord } from '../types/api'
 
-type VisualJob = Partial<Pick<JobRecord, 'id' | 'kind' | 'params' | 'export_text' | 'label' | 'trigger'>>
+type VisualJob = Partial<Pick<JobRecord, 'id' | 'kind' | 'params' | 'export_text' | 'has_export_text' | 'label' | 'trigger'>>
 type VisualTarget = Partial<Pick<TargetRecord, 'id' | 'username' | 'site' | 'target_type' | 'display_name' | 'avatar_url' | 'enabled'>>
 type TargetLookup = {
   byId: Map<number, VisualTarget>
@@ -131,13 +131,18 @@ function normalizeSiteKey(site: string | undefined): SiteKey | '' {
   return ''
 }
 
-export function resolveManualUrlSite(urls: readonly string[], site?: SiteKey): SiteKey | '' {
-  const fallback = normalizeSiteKey(site)
-  const links = urls.filter(Boolean)
-  if (links.length === 0) return fallback
-  if (links.every(isXhamsterUrlText)) return 'xhamster'
-  if (!links.some(isXhamsterUrlText)) return 'pornhub'
-  return fallback
+export function manualUrlSites(urls: readonly string[]): SiteKey[] {
+  const sites = new Set<SiteKey>()
+  for (const url of urls) {
+    if (url) sites.add(isXhamsterUrlText(url) ? 'xhamster' : 'pornhub')
+    if (sites.size === 2) break
+  }
+  return [...sites]
+}
+
+export function resolveManualUrlSite(urls: readonly string[], site?: SiteKey, summarySites?: SiteKey[]): SiteKey | '' {
+  const sites = summarySites?.length ? summarySites : manualUrlSites(urls)
+  return sites.length === 1 ? normalizeSiteKey(sites[0]) : normalizeSiteKey(site)
 }
 
 function buildTargetLookup(targetsList: readonly VisualTarget[] = []): TargetLookup {
@@ -280,7 +285,7 @@ export function resolveItemUploaderLabel(
 export function resolveJobCategory(job: VisualJob | null | undefined) {
   const kind = job?.kind || ''
   const params = job?.params || {}
-  const isExport = Boolean(params.export_only || job?.export_text)
+  const isExport = Boolean(params.export_only || (job?.has_export_text ?? job?.export_text))
   if (isExport) return CATEGORY_MAP.export
   if (kind === 'manual_target') return CATEGORY_MAP.target_download
   if (kind === 'manual_urls') return CATEGORY_MAP.url_download
@@ -374,7 +379,7 @@ export function resolveJobVisual(job: VisualJob | null | undefined, targetsList:
   } else if (kind === 'manual_urls') {
     const urls = Array.isArray(params.urls) ? params.urls.filter(Boolean) : []
     const urlCount = urls.length || Number(params.url_count || 0)
-    site = resolveManualUrlSite(urls, params.site)
+    site = resolveManualUrlSite(urls, params.site, params.url_sites)
     title = params.group_by_uploader === false && params.batch_name
       ? params.batch_name
       : '直链批量队列'

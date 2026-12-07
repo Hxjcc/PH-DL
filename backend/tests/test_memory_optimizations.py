@@ -58,6 +58,15 @@ async def test_small_hls_buffer_applies_backpressure_and_writes_in_order(tmp_pat
         assert not blocks
 
     monkeypatch.setattr(hls_downloader, "_write_stream_blocks", write_blocks)
+    original_open = hls_downloader.open_media_response
+    fragment_read_buffers = []
+
+    def open_response(session, url, **kwargs):
+        if url.endswith(".ts"):
+            fragment_read_buffers.append(kwargs.get("read_bufsize"))
+        return original_open(session, url, **kwargs)
+
+    monkeypatch.setattr(hls_downloader, "open_media_response", open_response)
     hls_dir = tmp_path / "hls"
     async with TestServer(app) as server, aiohttp.ClientSession() as session:
         download = asyncio.create_task(hls_downloader._download_hls_aiohttp(
@@ -78,6 +87,7 @@ async def test_small_hls_buffer_applies_backpressure_and_writes_in_order(tmp_pat
                 download.cancel()
                 await asyncio.gather(download, return_exceptions=True)
     assert (hls_dir / "stream.mp4").read_bytes() == b"".join(segments)
+    assert fragment_read_buffers == [256 * 1024] * len(segments)
 
 
 async def test_task_http_session_opens_lazily_and_releases_only_when_idle(monkeypatch):
@@ -147,6 +157,85 @@ async def test_playback_caps_tickets_and_prunes_expired_tickets_on_lookup(monkey
         service._session("fixture", tickets[0])
     assert expired.value.status_code == 410
     assert playback._MAX_HLS_ASSETS == 6_000
+
+
+async def test_playback_url_budget_evicts_idle_lru_and_rolls_back_an_over_budget_playlist(monkeypatch):
+    now = 1000.0
+    monkeypatch.setattr(playback, "time", SimpleNamespace(monotonic=lambda: now))
+
+    async def detail(_ctx, page_url, _selectors, **_kwargs):
+        return VideoDetail(
+            "fixture", "Fixture", page_url, page_url,
+            hls_sources=(MediaSource("https://ev.phncdn.com/master.m3u8", "720p"),),
+        )
+
+    monkeypatch.setattr(playback, "fetch_single_video_detail", detail)
+    service = playback.PlaybackService()
+    settings = RuntimeSettings()
+    ids = []
+    for _ in range(4):
+        resolved = await service.resolve({"viewkey": "fixture"}, settings)
+        ids.append(resolved["sources"][0]["relay_url"].split("/")[5])
+    expired, oldest, streaming, current = ids
+    segment = "https://ev.phncdn.com/segment.ts"
+    for ticket in ids:
+        with service._playlist_assets(service._sessions[ticket], 0) as register:
+            assert register(segment) == register(segment) == 0
+    service._sessions[expired].expires_at = now - 1
+    service._sessions[streaming].active_requests = 1
+    current_entry = service._session("fixture", current)
+    size_per_ticket = current_entry.source_url_bytes + current_entry.hls_asset_bytes
+    new_segment = segment + "?new"
+    cap = size_per_ticket * 2 + len(new_segment)
+    monkeypatch.setattr(playback, "_MAX_PLAYBACK_URL_BYTES", cap)
+
+    with service._playlist_assets(current_entry, 0) as register:
+        assert register(new_segment) == 1
+    assert list(service._sessions) == [streaming, current]
+    assert service._url_bytes == cap
+    original_urls = list(current_entry.hls_asset_urls[0])
+
+    extra = segment + "?extra"
+    monkeypatch.setattr(playback, "_MAX_PLAYBACK_URL_BYTES", cap + len(extra))
+    with pytest.raises(HTTPException) as error, service._playlist_assets(current_entry, 0) as register:
+        assert register(extra) == 2
+        register(segment + "?over-budget")
+    assert error.value.status_code == 503
+    assert current_entry.hls_asset_urls[0] == original_urls
+    assert service._url_bytes == cap
+    await service.aclose()
+    assert service._url_bytes == 0
+
+
+async def test_playback_prunes_expired_urls_without_a_new_request(monkeypatch):
+    async def detail(_ctx, page_url, _selectors, **_kwargs):
+        return VideoDetail(
+            "fixture", "Fixture", page_url, page_url,
+            mp4_sources=(MediaSource("https://ev.phncdn.com/720.mp4", "720p"),),
+        )
+
+    monkeypatch.setattr(playback, "fetch_single_video_detail", detail)
+    monkeypatch.setattr(playback, "_PLAYBACK_PRUNE_SECONDS", 0.01)
+    service = playback.PlaybackService()
+    await service.resolve({"viewkey": "fixture"}, RuntimeSettings())
+    entry = next(iter(service._sessions.values()))
+    entry.expires_at = 0
+    pruned = asyncio.Event()
+    original_prune = service._prune_expired_sessions
+
+    def observe_prune(now):
+        original_prune(now)
+        pruned.set()
+
+    monkeypatch.setattr(service, "_prune_expired_sessions", observe_prune)
+    service.start()
+    try:
+        await asyncio.wait_for(pruned.wait(), 1)
+        assert not service._sessions
+        assert service._url_bytes == 0
+    finally:
+        await service.aclose()
+    assert service._prune_task is None
 
 
 async def test_playback_evicts_least_recent_socks_client_and_closes_remaining_clients():

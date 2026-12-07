@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { getErrorMessage } from '../utils/errors'
 import { safeExternalVideoUrl } from '../utils/videoLinks'
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onDeactivated, ref, watch } from 'vue'
 import {
   ChevronDown,
   ChevronLeft,
@@ -192,7 +192,8 @@ const canRetry = computed(
   )
 )
 const isMetadataJob = computed(() => props.job.kind === 'enrich_metadata')
-const isExportJob = computed(() => Boolean(props.job.params?.export_only || props.job.export_text))
+const hasExportText = computed(() => props.job.has_export_text ?? Boolean(props.job.export_text))
+const isExportJob = computed(() => Boolean(props.job.params?.export_only || hasExportText.value))
 const hasNoJobItems = computed(
   () =>
     isExportJob.value ||
@@ -406,7 +407,7 @@ function goItemPage(nextPage: number) {
 }
 
 function prefetchFilterPill(val: string) {
-  if (!expanded.value || !isPaginated.value || val === itemStatusFilter.value || !store.authenticated) return
+  if (!props.routeActive || !expanded.value || !isPaginated.value || val === itemStatusFilter.value || !store.authenticated) return
   void store.prefetchJobDetailSlice(props.job.id, {
     page: 1,
     page_size: ITEMS_PER_PAGE,
@@ -415,7 +416,7 @@ function prefetchFilterPill(val: string) {
 }
 
 function prefetchItemPage(targetPage: number) {
-  if (!expanded.value || !isPaginated.value || !store.authenticated) return
+  if (!props.routeActive || !expanded.value || !isPaginated.value || !store.authenticated) return
   const clamped = Math.min(Math.max(1, targetPage), totalItemPages.value)
   if (clamped === itemPage.value) return
   void store.prefetchJobDetailSlice(props.job.id, {
@@ -426,25 +427,22 @@ function prefetchItemPage(targetPage: number) {
 }
 
 function warmHotFilterSlices() {
-  if (!expanded.value || !isPaginated.value || !store.authenticated) return
-  const counts = itemMeta.value?.status_counts
-  if (!counts) return
-  const priorityOrder = ['downloading', 'uploading', 'failed', 'downloaded', 'pending', 'done', 'skipped', 'cancelled']
-  const seen = new Set<string>(['all', itemStatusFilter.value])
-  const ordered = [
-    ...priorityOrder,
-    ...Object.keys(counts).filter((st) => !priorityOrder.includes(st)),
-  ]
-  for (const st of ordered) {
-    if (seen.has(st)) continue
-    seen.add(st)
-    if (Number(counts[st] || 0) > 0) {
-      void store.prefetchJobDetailSlice(props.job.id, {
-        page: 1,
-        page_size: ITEMS_PER_PAGE,
-        status: st,
-      })
-    }
+  if (!props.routeActive || !expanded.value || !isPaginated.value || !store.authenticated || warmedHotFilters || cancelHotFilterIdle) return
+  const warm = () => {
+    cancelHotFilterIdle = undefined
+    if (!props.routeActive || !expanded.value || !store.authenticated) return
+    const counts = itemMeta.value?.status_counts
+    const priority = ['failed', 'uploading', 'downloading', 'downloaded', 'pending', 'done', 'skipped', 'cancelled']
+    const hot = priority.filter((status) => status !== itemStatusFilter.value && Number(counts?.[status] || 0) > 0).slice(0, 2)
+    warmedHotFilters = hot.length > 0
+    for (const status of hot) prefetchFilterPill(status)
+  }
+  if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
+    const id = window.requestIdleCallback(warm)
+    cancelHotFilterIdle = () => window.cancelIdleCallback(id)
+  } else {
+    const timer = setTimeout(warm, 120)
+    cancelHotFilterIdle = () => clearTimeout(timer)
   }
 }
 
@@ -472,6 +470,9 @@ function visibleItemError(item: JobItemRecord) {
 
 let itemsLoadSeq = 0
 let prefetchTimer: ReturnType<typeof setTimeout> | null = null
+let hoverPrefetch: AbortController | undefined
+let cancelHotFilterIdle: (() => void) | undefined
+let warmedHotFilters = false
 let switchLoadingTimer: ReturnType<typeof setTimeout> | null = null
 
 function clearSwitchLoadingTimer() {
@@ -517,19 +518,34 @@ function cancelPrefetchItems() {
 }
 
 function schedulePrefetchItems() {
-  if (expanded.value || hasNoJobItems.value || loadingItems.value || !store.authenticated || hasMatchingItemsCache()) {
+  if (!props.routeActive || expanded.value || hasNoJobItems.value || loadingItems.value || hoverPrefetch || !store.authenticated || hasMatchingItemsCache()) {
     return
   }
   cancelPrefetchItems()
   prefetchTimer = setTimeout(() => {
     prefetchTimer = null
-    if (expanded.value || hasNoJobItems.value || !store.authenticated || hasMatchingItemsCache()) return
-    void store.prefetchJobDetail(props.job.id, currentItemQuery())
+    if (!props.routeActive || expanded.value || hasNoJobItems.value || !store.authenticated || hasMatchingItemsCache()) return
+    const controller = new AbortController()
+    hoverPrefetch = controller
+    void store.prefetchJobDetail(props.job.id, currentItemQuery(), controller.signal).finally(() => {
+      if (hoverPrefetch === controller) hoverPrefetch = undefined
+    })
   }, 80)
 }
 
-onBeforeUnmount(() => {
+function stopSpeculativePrefetches() {
   cancelPrefetchItems()
+  cancelHotFilterIdle?.()
+  cancelHotFilterIdle = undefined
+  warmedHotFilters = false
+  hoverPrefetch?.abort()
+  hoverPrefetch = undefined
+  store.cancelJobDetailSlicePrefetches(props.job.id)
+}
+
+onDeactivated(stopSpeculativePrefetches)
+onBeforeUnmount(() => {
+  stopSpeculativePrefetches()
   clearSwitchLoadingTimer()
 })
 
@@ -582,6 +598,8 @@ async function toggleExpand() {
   if (expanded.value) {
     detailsMounted.value = true
     await ensureItemsLoaded()
+  } else {
+    stopSpeculativePrefetches()
   }
 }
 
@@ -634,11 +652,17 @@ watch(
   () => props.routeActive && expanded.value ? props.job.id : null,
   (id, _, onCleanup) => {
     if (id === null || hasNoJobItems.value) return
+    // Expanding can reuse the request from hovering over the collapsed card.
+    hoverPrefetch = undefined
     onCleanup(store.pinJobDetail(id))
     ensureItemsLoaded()
   },
   { immediate: true, flush: 'sync' }
 )
+
+watch(() => props.routeActive, (active) => {
+  if (!active) stopSpeculativePrefetches()
+}, { flush: 'sync' })
 
 async function handleCancel() {
   if (busyAction.value || isCancelling.value) return
@@ -690,16 +714,30 @@ async function handleDelete() {
   }
 }
 
-function downloadExportTxt() {
-  const text = props.job.export_text || ''
-  if (!text) return
-  const blob = new Blob([text], { type: 'text/plain;charset=utf-8' })
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = exportFilename.value
-  a.click()
-  URL.revokeObjectURL(url)
+async function downloadExportTxt() {
+  if (busyAction.value || !hasExportText.value) return
+  busyAction.value = true
+  try {
+    const job = props.job.export_text ? props.job : (await api.getJob(props.job.id, { page: 1, page_size: 1 })).job
+    const text = job.export_text
+    if (!text) {
+      store.notify('没有可导出的页面链接。', 'info')
+      return
+    }
+    const url = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }))
+    try {
+      const a = document.createElement('a')
+      a.href = url
+      a.download = buildExportFilename(job)
+      a.click()
+    } finally {
+      URL.revokeObjectURL(url)
+    }
+  } catch (err: unknown) {
+    store.notify(getErrorMessage(err, '导出 TXT 失败'), 'error')
+  } finally {
+    busyAction.value = false
+  }
 }
 </script>
 
@@ -918,10 +956,11 @@ function downloadExportTxt() {
 
           <div class="flex items-center gap-1.5">
             <Button
-              v-if="job.export_text"
+              v-if="hasExportText"
               variant="outline"
               size="xs"
               :title="`导出为 ${exportFilename}`"
+              :disabled="busyAction"
               @click="downloadExportTxt"
             >
               <DownloadIcon class="w-3.5 h-3.5" />
@@ -1091,7 +1130,7 @@ function downloadExportTxt() {
 
         <div v-else-if="totalAllItems === 0" class="py-4 text-center text-xs text-muted-foreground">
           <template v-if="isExportJob">
-            {{ job.export_text ? '页面链接导出任务（点击右上角“导出 TXT”下载）' : isActive ? '正在筛选并整理页面链接...' : '没有可导出的符合条件的视频页面链接。' }}
+            {{ hasExportText ? '页面链接导出任务（点击右上角“导出 TXT”下载）' : isActive ? '正在筛选并整理页面链接...' : '没有可导出的符合条件的视频页面链接。' }}
           </template>
           <template v-else-if="job.kind === 'check_updates'">
             {{

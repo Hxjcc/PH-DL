@@ -45,7 +45,7 @@ async def get_overview(container: AppContainer = Depends(require_auth)):
 
     return {
         "running": running,
-        "current_job": current_job if running else None,
+        "current_job": container.events.job_summary(current_job) if running and current_job else None,
         "cancelling_job_id": job_id if running and container.tasks.cancelling_job_id == job_id else None,
         "queued_count": container.tasks.queued_count,
         "account": {

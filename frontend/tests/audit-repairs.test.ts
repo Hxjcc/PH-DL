@@ -5,21 +5,25 @@ import { createPinia } from 'pinia'
 import { createRenderer, defineComponent, h, KeepAlive, nextTick, ref, ssrContextKey, type Component, type ComponentOptions, type Ref } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { api } from '../src/api/client'
+import JobCard from '../src/components/JobCard.vue'
 import VideoPlaybackDialog from '../src/components/VideoPlaybackDialog.vue'
 import { useCloseOnExternalScroll } from '../src/composables/useCloseOnExternalScroll'
 import { useAppStore } from '../src/stores/app'
 import { SESSION_CACHE_KEY } from '../src/stores/sessionCache'
-import type { VideoListResponse, VideoRecord } from '../src/types/api'
+import type { JobRecord, LogEntry, VideoListResponse, VideoRecord } from '../src/types/api'
 import DownloadView from '../src/views/DownloadView.vue'
 import HistoryView from '../src/views/HistoryView.vue'
+import LogsView from '../src/views/LogsView.vue'
 import TargetsView from '../src/views/TargetsView.vue'
+import { makeJob, makeJobItem } from './fixtures'
 
 interface PlayerFixture {
-  options: { url: string }
+  options: { url: string; customType?: Record<string, (video: HTMLVideoElement, url: string) => void> }
   video: { currentTime: number; paused: boolean }
   fire: (name: string) => void
 }
 const players = vi.hoisted(() => [] as PlayerFixture[])
+const hlsConfigs = vi.hoisted(() => [] as Record<string, unknown>[])
 
 vi.mock('artplayer', () => {
   class TestPlayer {
@@ -28,7 +32,7 @@ vi.mock('artplayer', () => {
       currentTime: 0, duration: 120, paused: true, muted: false, volume: 0.8, playbackRate: 1,
       pause() {}, removeAttribute() {}, load() {},
     }
-    constructor(public options: { url: string }) { players.push(this) }
+    constructor(public options: PlayerFixture['options']) { players.push(this) }
     on(name: string, handler: () => void) { this.events.set(name, [...(this.events.get(name) ?? []), handler]) }
     once(name: string, handler: () => void) { this.on(name, handler) }
     fire(name: string) { for (const handler of this.events.get(name) ?? []) handler() }
@@ -38,11 +42,22 @@ vi.mock('artplayer', () => {
   return { default: TestPlayer }
 })
 
+vi.mock('hls.js', () => ({ default: class TestHls {
+  static Events = { ERROR: 'error' }
+  static isSupported() { return true }
+  constructor(config: Record<string, unknown>) { hlsConfigs.push(config) }
+  loadSource() {}
+  attachMedia() {}
+  on() {}
+  destroy() {}
+} }))
+
 afterEach(() => {
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
   vi.useRealTimers()
   players.length = 0
+  hlsConfigs.length = 0
 })
 
 interface TestNode { parent: TestNode | null; children: TestNode[] }
@@ -222,6 +237,198 @@ test('a playback 410 obtains a fresh relay once and restores quality and positio
     await Promise.resolve()
     assert.equal(playback.mock.calls.length, 2)
     assert.equal(probe.mock.calls.length, 1)
+  } finally {
+    app.unmount()
+  }
+})
+
+test('HLS playback limits browser back buffer to one minute', async () => {
+  vi.stubGlobal('document', new EventTarget())
+  vi.spyOn(api, 'videoPlayback').mockResolvedValue({
+    format: 'hls', sources: [{ relay_url: '/api/videos/fixture/playlist.m3u8', quality: '720p' }],
+  })
+  const view = setupOnly(VideoPlaybackDialog, bindings => { (bindings.mountPoint as Ref<object>).value = {} })
+  const app = createTestApp(view, { video: { viewkey: 'fixture', video_page_url: '' } as VideoRecord })
+  app.mount(node())
+  try {
+    await vi.waitFor(() => assert.equal(players.length, 1))
+    const player = players[0]
+    player.options.customType!.m3u8(player.video as HTMLVideoElement, player.options.url)
+    assert.equal(hlsConfigs.length, 1)
+    assert.equal(hlsConfigs[0].backBufferLength, 60)
+    assert.equal(hlsConfigs[0].maxBufferLength, 30)
+    assert.equal(hlsConfigs[0].maxMaxBufferLength, 60)
+  } finally {
+    app.unmount()
+  }
+})
+
+test('a summary exports the original TXT using the full job only on demand', async () => {
+  const pinia = createPinia()
+  const store = useAppStore(pinia)
+  store.authenticated = true
+  const job = { ...makeJob(42, 'completed', { export_only: true, batch_name: 'Batch' }), has_export_text: true }
+  const detail = vi.spyOn(api, 'getJob').mockResolvedValue({
+    items: [], job: { ...job, params: { ...job.params, keywords: 'fixture' }, export_text: 'https://example.test/clip\n' },
+  })
+  const anchor = { href: '', download: '', click: vi.fn() }
+  vi.stubGlobal('document', { createElement: () => anchor })
+  const createUrl = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:fixture')
+  const revokeUrl = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+  let download!: () => Promise<void>
+  const view = setupOnly(JobCard, bindings => { download = bindings.downloadExportTxt as typeof download })
+  const app = createTestApp(view, { job }).use(pinia)
+  app.mount(node())
+  try {
+    assert.equal(detail.mock.calls.length, 0)
+    await download()
+    assert.deepEqual(detail.mock.calls, [[42, { page: 1, page_size: 1 }]])
+    const blob = createUrl.mock.calls[0][0]
+    assert.ok(blob instanceof Blob)
+    assert.equal(await blob.text(), 'https://example.test/clip\n')
+    assert.equal(anchor.download, 'Batch_KWfixture.txt')
+    assert.equal(anchor.click.mock.calls.length, 1)
+    assert.deepEqual(revokeUrl.mock.calls, [['blob:fixture']])
+  } finally {
+    app.unmount()
+    store.handleUnauthorized()
+  }
+})
+
+test('an open JobCard warms two idle filters, keeps hover prefetch, and cancels speculation when closed or hidden', async () => {
+  const pinia = createPinia()
+  const store = useAppStore(pinia)
+  store.authenticated = true
+  const job = { ...makeJob(43, 'running', {}), total_items: 600 }
+  store.jobs = [job]
+  const active = ref(true)
+  let idle: (() => void) | undefined
+  vi.stubGlobal('window', {
+    requestIdleCallback: (cb: () => void) => { idle = cb; return 1 },
+    cancelIdleCallback: () => { idle = undefined },
+  })
+  const signals: AbortSignal[] = []
+  const getJob = vi.spyOn(api, 'getJob').mockImplementation(async (_id, query, signal) => {
+    if (signal) {
+      signals.push(signal)
+      await new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }))
+    }
+    return {
+      job, items: [makeJobItem(1, 43)], paginated: true, page: 1, page_size: 50,
+      status: query?.status || 'all', status_counts: { failed: 5, downloading: 5, uploading: 3, done: 587 },
+      total: 600, total_all: 600,
+    }
+  })
+  let bindings!: Record<string, unknown>
+  const view = setupOnly(JobCard, value => { bindings = value })
+  const app = createTestApp(keptAlive(defineComponent({ render: () => h(view, { job, defaultExpanded: true }) }), active)).use(pinia)
+  app.mount(node())
+  try {
+    await vi.waitFor(() => assert.ok(idle))
+    assert.deepEqual(getJob.mock.calls.map(([, query]) => query?.status), ['all'])
+    idle?.()
+    assert.deepEqual(getJob.mock.calls.map(([, query]) => query?.status), ['all', 'failed', 'uploading'])
+    ;(bindings.prefetchFilterPill as (status: string) => void)('downloading')
+    assert.equal(getJob.mock.calls.at(-1)?.[1]?.status, 'downloading')
+    await (bindings.toggleExpand as () => Promise<void>)()
+    assert.equal(signals.length, 3)
+    assert.ok(signals.every(signal => signal.aborted))
+
+    await (bindings.toggleExpand as () => Promise<void>)()
+    assert.ok(idle)
+    idle?.()
+    const newSignals = signals.slice(3)
+    assert.equal(newSignals.length, 2)
+    active.value = false
+    await nextTick()
+    assert.ok(newSignals.every(signal => signal.aborted))
+  } finally {
+    app.unmount()
+    store.handleUnauthorized()
+  }
+})
+
+test('history initializes its single list branch synchronously and keeps selection when the viewport changes', async () => {
+  const pinia = createPinia()
+  const store = useAppStore(pinia)
+  store.authenticated = true
+  const active = ref(true)
+  const media = Object.assign(new EventTarget(), { matches: true })
+  const listen = vi.spyOn(media, 'addEventListener')
+  const unlisten = vi.spyOn(media, 'removeEventListener')
+  const matchMedia = vi.fn(() => media)
+  vi.stubGlobal('window', { matchMedia })
+  vi.spyOn(api, 'listVideos').mockResolvedValue({
+    items: [], total: 0, page: 1, page_size: 30,
+    stats: { total: 0, uploaded: 0, downloaded: 0, baseline: 0, published_7d: 0, baseline_missing_metadata: 0 },
+    facets: { sites: [], uploaders: [], uploader_labels: {}, qualities: [] },
+  })
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/history', name: 'history', component: HistoryView }] })
+  await router.push('/history')
+  let desktop!: Ref<boolean>
+  let selection!: Ref<Set<string>>
+  const view = setupOnly(HistoryView, bindings => {
+    desktop = bindings.isDesktop as typeof desktop
+    selection = bindings.selectedViewkeys as typeof selection
+    assert.equal(desktop.value, true)
+  })
+  const app = createTestApp(keptAlive(view, active)).use(pinia).use(router)
+  app.mount(node())
+  try {
+    await nextTick()
+    assert.deepEqual(matchMedia.mock.calls, [['(min-width: 768px)']])
+    assert.equal(listen.mock.calls.length, 1)
+    selection.value.add('selected-clip')
+    media.matches = false
+    media.dispatchEvent(new Event('change'))
+    assert.equal(desktop.value, false)
+    assert.deepEqual([...selection.value], ['selected-clip'])
+    const source = readFileSync(new URL('../src/views/HistoryView.vue', import.meta.url), 'utf8')
+    assert.match(source, /<div v-if="!isDesktop">[\s\S]*<div v-else class="overflow-x-auto">/)
+    active.value = false
+    await nextTick()
+    assert.equal(unlisten.mock.calls.length, 1)
+    media.matches = true
+    media.dispatchEvent(new Event('change'))
+    assert.equal(desktop.value, false)
+    active.value = true
+    await nextTick()
+    assert.equal(desktop.value, true)
+  } finally {
+    app.unmount()
+    store.handleUnauthorized()
+  }
+})
+
+test('a hidden KeepAlive logs view keeps its rendered snapshot and catches up and scrolls on activation', async () => {
+  const pinia = createPinia()
+  const store = useAppStore(pinia)
+  const entry = (id: number): LogEntry => ({ id, level: 'INFO', job_id: null, ts: '', message: `log ${id}` })
+  store.logs = [entry(1)]
+  const active = ref(true)
+  const box = { scrollTop: 0, scrollHeight: 100 }
+  let rendered!: Ref<LogEntry[]>
+  const view = setupOnly(LogsView, bindings => {
+    ;(bindings.boxRef as Ref<typeof box>).value = box
+    rendered = bindings.filtered as typeof rendered
+  })
+  const app = createTestApp(keptAlive(view, active)).use(pinia)
+  app.mount(node())
+  try {
+    await nextTick()
+    assert.deepEqual(rendered.value.map(entry => entry.id), [1])
+    active.value = false
+    await nextTick()
+    store.logs = [entry(1), entry(2)]
+    box.scrollTop = 0
+    await nextTick()
+    assert.deepEqual(rendered.value.map(entry => entry.id), [1])
+    assert.equal(box.scrollTop, 0)
+    active.value = true
+    await nextTick()
+    await nextTick()
+    assert.deepEqual(rendered.value.map(entry => entry.id), [1, 2])
+    assert.equal(box.scrollTop, box.scrollHeight)
   } finally {
     app.unmount()
   }

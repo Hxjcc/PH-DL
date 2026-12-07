@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { getErrorMessage } from '../utils/errors'
-import { computed, nextTick, onActivated, onDeactivated, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, ref, shallowRef, watch } from 'vue'
 import { Trash2, Search, Copy, Terminal, Activity } from 'lucide-vue-next'
 import { useAppStore } from '../stores/app'
 import { formatLogTime, formatLogTimestamp } from '../utils/format'
@@ -15,7 +15,11 @@ const levelFilter = ref('ALL')
 const search = ref('')
 const autoScroll = ref(true)
 const boxRef = ref<HTMLElement | null>(null)
+const logs = shallowRef(store.logs)
+const logsLoaded = ref(store.logsLoaded)
+const eventLoop = shallowRef(store.overview?.event_loop)
 let routeActive = false
+let stopLiveUpdates: (() => void) | undefined
 
 const levelPills = [
   { label: '全部', value: 'ALL' },
@@ -26,7 +30,7 @@ const levelPills = [
 
 const filtered = computed(() => {
   const q = search.value.trim().toLowerCase()
-  return store.logs.filter((entry) => {
+  return logs.value.filter((entry) => {
     if (levelFilter.value !== 'ALL' && entry.level !== levelFilter.value) return false
     if (q && !String(entry.message || '').toLowerCase().includes(q)) return false
     return true
@@ -34,7 +38,7 @@ const filtered = computed(() => {
 })
 
 const loopHealth = computed(() => {
-  const lp = store.overview?.event_loop
+  const lp = eventLoop.value
   if (!lp) return null
   const cur = Number(lp.current_ms || 0)
   const avg = Number(lp.avg_ms || 0)
@@ -49,20 +53,37 @@ const loopHealth = computed(() => {
   }
 })
 
-async function scrollToBottom() {
-  if (!routeActive || !autoScroll.value) return
+async function scrollToBottom(force = false) {
+  if (!routeActive || (!force && !autoScroll.value)) return
   await nextTick()
   if (routeActive && boxRef.value) {
     boxRef.value.scrollTop = boxRef.value.scrollHeight
   }
 }
 
-watch(() => filtered.value.at(-1), scrollToBottom)
+watch(() => filtered.value.at(-1), () => { void scrollToBottom() })
 onActivated(() => {
   routeActive = true
-  scrollToBottom()
+  stopLiveUpdates = watch(
+    [() => store.logs, () => store.logsLoaded, () => store.overview?.event_loop],
+    ([entries, loaded, loop]) => {
+      logs.value = entries
+      logsLoaded.value = loaded
+      eventLoop.value = loop
+    },
+    { immediate: true },
+  )
+  void scrollToBottom(true)
 })
-onDeactivated(() => { routeActive = false })
+
+function freezeLogs() {
+  routeActive = false
+  stopLiveUpdates?.()
+  stopLiveUpdates = undefined
+}
+
+onDeactivated(freezeLogs)
+onBeforeUnmount(freezeLogs)
 
 function levelStyle(level: string) {
   if (level === 'ERROR' || level === 'CRITICAL') return 'text-red-500 dark:text-red-400'
@@ -182,7 +203,7 @@ async function handleClear() {
           v-if="filtered.length === 0"
           class="h-full flex items-center justify-center text-muted-foreground font-sans text-xs"
         >
-          {{ store.logsLoaded ? '暂无日志，等待实时推送...' : '日志加载中...' }}
+          {{ logsLoaded ? '暂无日志，等待实时推送...' : '日志加载中...' }}
         </div>
 
         <div

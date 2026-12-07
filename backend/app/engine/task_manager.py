@@ -77,6 +77,7 @@ from ..services.filename import (
 )
 from ..services.notifier import build_auto_update_report, send_serverchan
 from ..services.uploader import (
+    UploadBudget,
     UploadSessionCache,
     build_remote_dir,
     classify_rclone_limit_kind,
@@ -1155,7 +1156,9 @@ class TaskManager:
             chunk_size=max(1, int(settings.rclone_transfers)),
             allow_small_micro_batch=True,
         )
-        upload_session_cache = UploadSessionCache()
+        upload_session_cache = UploadSessionCache(
+            budget=UploadBudget(max(upload_worker_count, settings.rclone_transfers)),
+        )
         configured_remote_chain: List[str] = []
         if auto_upload:
             configured_remote_chain, skipped_remotes = self._prepare_rclone_chain_for_job(settings)
@@ -2316,6 +2319,12 @@ class TaskManager:
     # ------------------------------------------------------------------
     # Job Executors
     # ------------------------------------------------------------------
+    async def _add_job_items_batch(self, job_id: int, specs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        rows = await self.repo.add_job_items_batch(job_id, specs)
+        if rows:
+            self.events.broadcast("job_items_changed", {"job_id": job_id})
+        return rows
+
     async def _create_items_from_details(
         self,
         job_id: int,
@@ -2370,13 +2379,12 @@ class TaskManager:
             if error:
                 self.events.emit_log("WARNING", f"视频解析失败 [{detail.viewkey}]: {error}", job_id=job_id)
 
-        rows = await self.repo.add_job_items_batch(job_id, specs)
+        rows = await self._add_job_items_batch(job_id, specs)
         if seen_item_keys is not None:
             seen_item_keys.update(selected)
         for row in rows:
             if row.get("status") == "pending":
                 item_ids.append(int(row["id"]))
-            self.events.broadcast("item_updated", row)
 
         updated_job = await self.repo.recalculate_job_counts(job_id)
         if updated_job:
@@ -2737,6 +2745,7 @@ class TaskManager:
         profile_avatars: Dict[str, str] = {**persisted_avatars, **resolved_profile_avatars}
         profile_names: Dict[str, str] = {**persisted_names, **resolved_profile_names}
         profile_lock = asyncio.Lock()
+        backfilled_uploaders: Set[Tuple[str, str]] = set()
 
         async def _persist_manual_profile(
             keys: Iterable[str],
@@ -2760,8 +2769,10 @@ class TaskManager:
                         display_name=clean_name,
                         site=site,
                     )
-                    if clean_name:
+                    backfill_key = (site, key.lower() if key.isascii() else key)
+                    if clean_name and backfill_key not in backfilled_uploaders:
                         await self.repo.update_videos_uploader_display_name(site, key, clean_name)
+                        backfilled_uploaders.add(backfill_key)
                 changed = False
                 for key in unique_keys:
                     if clean_url and persisted_avatars.get(key) != clean_url:
@@ -3047,7 +3058,7 @@ class TaskManager:
             }
             for lv, uname, utype in listed_entries
         ]
-        rows = await self.repo.add_job_items_batch(job_id, item_specs)
+        rows = await self._add_job_items_batch(job_id, item_specs)
         for row, (lv, uname, utype) in zip(rows, listed_entries):
             iid = int(row["id"])
             all_item_ids.append(iid)
@@ -3062,7 +3073,6 @@ class TaskManager:
                 uploader_hint=(uname, utype),
                 site=site,
             )
-            self.events.broadcast("item_updated", row)
         del listed_entries, item_specs, rows
         known_vkeys.clear()
         updated_job = await self.repo.recalculate_job_counts(job_id)
@@ -3264,7 +3274,7 @@ class TaskManager:
             }
             for u in new_urls
         ]
-        rows = await self.repo.add_job_items_batch(job_id, item_specs)
+        rows = await self._add_job_items_batch(job_id, item_specs)
         for idx, (row, u) in enumerate(zip(rows, new_urls), start=1):
             iid = int(row["id"])
             item_ids.append(iid)
@@ -3279,7 +3289,6 @@ class TaskManager:
                 group_by_uploader=group_by_uploader,
                 site=url_site,
             )
-            self.events.broadcast("item_updated", row)
         del item_specs, rows, existing_keys
         updated_job = await self.repo.recalculate_job_counts(job_id)
         if updated_job:
@@ -3292,6 +3301,7 @@ class TaskManager:
         url_profile_avatars: Dict[str, str] = dict(params.get("profile_avatars") or {})
         url_profile_names: Dict[str, str] = dict(params.get("profile_names") or {})
         url_profile_lock = asyncio.Lock()
+        backfilled_uploaders: Set[Tuple[str, str]] = set()
 
         async def _handle_url_detail_parsed(detail: VideoDetail) -> None:
             if on_detail_parsed is not None:
@@ -3303,8 +3313,10 @@ class TaskManager:
                 return
             detail_site = detect_site_from_url(detail.page_url)
             async with url_profile_lock:
-                if dname:
+                backfill_key = (detail_site, uname.lower() if uname.isascii() else uname)
+                if dname and backfill_key not in backfilled_uploaders:
                     await self.repo.update_videos_uploader_display_name(detail_site, uname, dname)
+                    backfilled_uploaders.add(backfill_key)
                 changed = False
                 if dname and url_profile_names.get(uname) != dname:
                     url_profile_names[uname] = dname
@@ -3404,10 +3416,9 @@ class TaskManager:
                 if video["viewkey"] not in existing_keys
             ]
             if pending_specs:
-                for row in await self.repo.add_job_items_batch(job_id, pending_specs):
+                for row in await self._add_job_items_batch(job_id, pending_specs):
                     pending_upload_ids.append(int(row["id"]))
                     existing_keys.add(row["viewkey"])
-                    self.events.broadcast("item_updated", row)
             del pending_videos, valid_pending, pending_specs
             if pending_upload_ids:
                 refreshed_pending = await self.repo.recalculate_job_counts(job_id)
@@ -3962,7 +3973,7 @@ class TaskManager:
             if candidate["viewkey"] not in item_ids
         ]
         item_ids.update(
-            (row["viewkey"], int(row["id"])) for row in await self.repo.add_job_items_batch(job_id, item_specs)
+            (row["viewkey"], int(row["id"])) for row in await self._add_job_items_batch(job_id, item_specs)
         )
         del item_specs
 
@@ -4343,8 +4354,7 @@ class TaskManager:
                 "error_message": "已取消" if cancelled else "",
             })
 
-        for row in await self.repo.add_job_items_batch(job_id, item_specs):
-            self.events.broadcast("item_updated", row)
+        await self._add_job_items_batch(job_id, item_specs)
         updated_job = await self.repo.recalculate_job_counts(job_id)
         if updated_job:
             self.events.broadcast("job_updated", updated_job)

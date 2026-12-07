@@ -104,6 +104,7 @@ def create_app(env_settings: Optional[EnvSettings] = None) -> FastAPI:
         tasks.start()
         scheduler.start()
         loop_monitor.start()
+        app.state.container.playback.start()
         events.emit_log("INFO", "PH-DL 后端已启动")
         if recovered:
             events.emit_log("WARNING", f"启动恢复：已将 {recovered} 个上次意外中断的任务标记为 cancelled，可在任务页重试/续传。")

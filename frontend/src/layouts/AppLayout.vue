@@ -87,7 +87,9 @@ const activeJobCount = computed(
 )
 
 const diskInfo = computed(() => {
-  const free = Number(store.overview?.disk?.free_bytes || 0)
+  const currentJobId = store.overview?.current_job?.id
+  const liveFree = currentJobId != null ? store.schedulerStatus[currentJobId]?.free_bytes : undefined
+  const free = Number(liveFree ?? store.overview?.disk?.free_bytes ?? 0)
   const total = Number(store.overview?.disk?.total_bytes || 0)
   const used = total > 0 ? Math.max(0, total - free) : 0
   const pct = total > 0 ? Math.min(100, Math.round((used / total) * 100)) : 0

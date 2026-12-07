@@ -14,9 +14,9 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Set, Tuple
 
-from ..cancel import StopRequested
+from ..cancel import StopRequested, until_stopped
 from ..config import RuntimeSettings
 from .filename import is_valid_video_file
 from .subprocesses import run_bounded_process
@@ -27,6 +27,7 @@ UploadProgressCallback = Callable[[str, int, int, float, str], None]  # (viewkey
 
 _UPLOAD_SPEED_WINDOW_SECONDS = 8.0
 _UPLOAD_SPEED_MIN_SPAN_SECONDS = 4.0
+_UPLOAD_BUFFER_BUDGET = 256 * 1024 * 1024
 
 
 def _positive_float(value: Any) -> float:
@@ -42,6 +43,58 @@ class UploadSessionCache:
     remote_types: Dict[str, Optional[str]] = field(default_factory=dict)
     created_remote_dirs: Set[str] = field(default_factory=set)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
+    budget: Optional[UploadBudget] = None
+    remote_buffer_options: Dict[str, Dict[str, str]] = field(default_factory=dict)
+
+
+class UploadBudget:
+    """FIFO reservations shared by the copy subprocesses of all upload workers."""
+
+    def __init__(self, transfers: int, max_bytes: int = _UPLOAD_BUFFER_BUDGET) -> None:
+        self._transfers = transfers
+        self._max_bytes = max_bytes
+        self._in_use = 0
+        self._used_bytes = 0
+        self._waiting: deque[object] = deque()
+        self._changed = asyncio.Event()
+
+    def _wake_waiters(self) -> None:
+        self._changed.set()
+        self._changed = asyncio.Event()
+
+    @contextlib.asynccontextmanager
+    async def reserve(
+        self, requested: int, bytes_per_file: int, stop: Optional[asyncio.Event],
+    ) -> AsyncIterator[int]:
+        waiter = object()
+        self._waiting.append(waiter)
+        granted = 0
+        # An unusually large transfer consumes the entire budget and runs alone.
+        weight = min(max(1, bytes_per_file), self._max_bytes)
+        try:
+            while not granted:
+                if stop is not None and stop.is_set():
+                    raise StopRequested
+                if self._waiting[0] is waiter:
+                    granted = min(requested, self._transfers - self._in_use, (self._max_bytes - self._used_bytes) // weight)
+                    if granted:
+                        self._waiting.popleft()
+                        self._in_use += granted
+                        self._used_bytes += granted * weight
+                        self._wake_waiters()
+                        break
+                if stop is None:
+                    await self._changed.wait()
+                else:
+                    await until_stopped(self._changed.wait(), stop)
+            yield granted
+        finally:
+            if granted:
+                self._in_use -= granted
+                self._used_bytes -= granted * weight
+            else:
+                self._waiting.remove(waiter)
+            self._wake_waiters()
 
 
 def parse_rclone_json_line(line: str) -> Optional[Dict[str, Any]]:
@@ -449,6 +502,94 @@ def build_rclone_copy_opts(
     return opts
 
 
+# Per-file upload buffering defaults for the rclone version pinned in the image.
+_CHUNK_SIZE_DEFAULTS = {
+    "pikpak": "5Mi", "drive": "8Mi", "s3": "5Mi", "onedrive": "10Mi",
+    "dropbox": "48Mi", "sftp": "32Ki",
+}
+_CHUNK_CONCURRENCY_DEFAULTS = {"pikpak": 4, "s3": 4, "sftp": 64}
+_REMOTE_BUFFER_KEYS = frozenset({"chunk_size", "upload_concurrency", "concurrency", "max_upload_parts"})
+
+
+async def _read_remote_buffer_options(
+    rclone: str, remote: str, stop: Optional[asyncio.Event],
+) -> Dict[str, str]:
+    rc, output, _ = await _run_cmd([rclone, "config", "redacted", remote], timeout=15, cancel_event=stop)
+    if rc:
+        return {}
+    options = {}
+    for line in output.splitlines():
+        key, sep, value = line.partition("=")
+        key = key.strip()
+        if sep and key in _REMOTE_BUFFER_KEYS:
+            options[key] = value.strip()
+    return options
+
+
+def _rclone_size_bytes(value: str, default: int) -> int:
+    if value.lower() == "off":
+        return 0
+    match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)([kmgtpe](?:i?b|i)?|b)?", value, re.I)
+    if match is None:
+        return default
+    number, suffix = match.groups()
+    # A bare rclone size is in KiB.
+    power = "bkmgtpe".index((suffix or "k")[0].lower())
+    return min(2**63 - 1, int(float(number) * (1024**power))) if len(number) <= 20 else default
+
+
+def _copy_budget_request(
+    cmd: List[str], remote_type: Optional[str], remote_options: Dict[str, str], file_count: int, largest_file: int,
+) -> Tuple[int, int]:
+    flags = {}
+    for index, token in enumerate(cmd[4:], start=4):
+        name, sep, value = token.partition("=")
+        if name in _RCLONE_VALUE_PATTERNS:
+            flags[name] = value if sep else cmd[index + 1]
+
+    def positive_int(value: str, default: int) -> int:
+        try:
+            return max(1, int(value))
+        except ValueError:
+            return default
+
+    transfers = min(file_count, positive_int(flags.get("--transfers", "1"), 1))
+    buffer_bytes = _rclone_size_bytes(flags.get("--buffer-size", "8Mi"), 8 * 1024 * 1024)
+    backend = (remote_type or "").lower()
+    if backend not in _CHUNK_SIZE_DEFAULTS:
+        # A wrapped or unknown backend can hide its multipart options. Serialize its copies.
+        return transfers, buffer_bytes if backend == "webdav" else _UPLOAD_BUFFER_BUDGET
+
+    remote = cmd[3].split(":", 1)[0].upper().replace("-", "_").replace(" ", "_")
+
+    def option(name: str, default: str) -> str:
+        env_name = name.upper()
+        return (
+            flags.get(f"--{backend}-{name.replace('_', '-')}")
+            or os.environ.get(f"RCLONE_CONFIG_{remote}_{env_name}")
+            or os.environ.get(f"RCLONE_{backend.upper()}_{env_name}")
+            or os.environ.get(f"RCLONE_{env_name}")
+            or remote_options.get(name)
+            or default
+        )
+
+    default_size = _CHUNK_SIZE_DEFAULTS[backend]
+    chunk_bytes = _rclone_size_bytes(option("chunk_size", default_size), _rclone_size_bytes(default_size, 0))
+    concurrency = _CHUNK_CONCURRENCY_DEFAULTS.get(backend, 1)
+    if backend in _CHUNK_CONCURRENCY_DEFAULTS:
+        name = "concurrency" if backend == "sftp" else "upload_concurrency"
+        concurrency = positive_int(option(name, str(concurrency)), concurrency)
+    if backend in {"s3", "pikpak"}:
+        part_limit = positive_int(option("max_upload_parts", "10000"), 10000) if backend == "s3" else 10000
+        # rclone rounds an automatically increased part size to the next MiB.
+        mib = 1024 * 1024
+        chunk_bytes = max(chunk_bytes, ((largest_file + part_limit * mib - 1) // (part_limit * mib)) * mib)
+    if backend == "s3":
+        streams = flags.get("--multi-thread-streams", os.environ.get("RCLONE_MULTI_THREAD_STREAMS", "1"))
+        concurrency = max(concurrency, positive_int(streams, 1))
+    return transfers, max(buffer_bytes, chunk_bytes * concurrency)
+
+
 @dataclass(frozen=True)
 class _RemoteVerification:
     ok: bool
@@ -784,7 +925,10 @@ async def upload_file_batch(
         return result
 
     rclone = (settings.rclone_bin or "rclone").strip()
-    remote_key = (settings.rclone_remote or "").strip().rstrip(":").lower()
+    remote_name = remote_dir.split(":", 1)[0]
+    remote_key = remote_name.lower()
+    budget = session_cache.budget if session_cache is not None else None
+    remote_options: Dict[str, str] = {}
     if session_cache is not None:
         async with session_cache._lock:
             if remote_key in session_cache.remote_types:
@@ -795,6 +939,12 @@ async def upload_file_batch(
                     session_cache.remote_types[remote_key] = remote_type
                     session_cache.remote_type = remote_type
                     session_cache.remote_type_checked = True
+            if budget is not None and remote_type in _CHUNK_SIZE_DEFAULTS and remote_type != "pikpak":
+                if remote_key not in session_cache.remote_buffer_options:
+                    session_cache.remote_buffer_options[remote_key] = await _read_remote_buffer_options(
+                        rclone, remote_name, cancel_event,
+                    )
+                remote_options = session_cache.remote_buffer_options[remote_key]
     else:
         remote_type = await detect_remote_type(settings, cancel_event=cancel_event)
 
@@ -990,9 +1140,22 @@ async def upload_file_batch(
         errors: deque[str] = deque(maxlen=32)
         transferred: Set[str] = set()
         handler = _make_stderr_handler(subset, errors, transferred)
-        rc, _, stderr = await _run_cmd(
-            cmd, timeout=settings.rclone_timeout_seconds, cancel_event=cancel_event, on_stderr_line=handler,
-        )
+        try:
+            if budget is None:
+                reservation = contextlib.nullcontext(len(subset))
+            else:
+                requested, weight = _copy_budget_request(
+                    cmd, remote_type, remote_options, len(subset), max(entry[3][2] for entry in subset.values()),
+                )
+                reservation = budget.reserve(requested, weight, cancel_event)
+            async with reservation as granted:
+                if budget is not None:
+                    cmd = [*cmd, f"--transfers={granted}"]
+                rc, _, stderr = await _run_cmd(
+                    cmd, timeout=settings.rclone_timeout_seconds, cancel_event=cancel_event, on_stderr_line=handler,
+                )
+        except StopRequested:
+            return 130, "rclone 执行已取消", "", set()
         for line in stderr.splitlines():
             if parse_rclone_json_line(line) is not None:
                 handler(line)

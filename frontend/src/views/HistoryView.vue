@@ -18,7 +18,7 @@ import {
   CalendarDays,
 } from 'lucide-vue-next'
 import { api } from '../api/client'
-import type { SiteKey, VideoFilters, VideoRecord, VideoStatus } from '../types/api'
+import type { VideoFilters, VideoRecord } from '../types/api'
 import { useAppStore } from '../stores/app'
 import { formatBytes, formatDateTime, formatPublishedDate, formatVideoDuration, videoStatusMeta } from '../utils/format'
 import {
@@ -44,52 +44,23 @@ import ConfirmPopover from '../components/ui/ConfirmPopover.vue'
 import VideoPlaybackDialog from '../components/VideoPlaybackDialog.vue'
 import SiteBadge from '../components/SiteBadge.vue'
 import { HISTORY_PAGE_SIZES } from '../utils/listPreferences'
+import { firstQueryStr, isDefaultHistoryQuery, parseHistoryRouteQuery } from '../utils/historyRoute'
 import { safeExternalVideoUrl } from '../utils/videoLinks'
 
 const store = useAppStore()
 const route = useRoute()
 const router = useRouter()
 
-const VALID_HISTORY_SITES = new Set(['pornhub', 'xhamster'])
-const VALID_HISTORY_STATUSES = new Set(['uploaded', 'downloaded', 'baseline'])
-const VALID_HISTORY_TIME_RANGES = new Set(['published_7d', 'published_30d', 'activity_7d'])
-const VALID_HISTORY_SORTS = new Set(['activity', 'published'])
-
 type Timer = ReturnType<typeof setTimeout>
 
-function firstQueryStr(val: LocationQuery[string] | undefined) {
-  const raw = Array.isArray(val) ? val[0] : val
-  return typeof raw === 'string' ? raw.trim() : ''
-}
-
-function parseHistoryRouteQuery(query: LocationQuery = {}): Omit<VideoFilters, 'page_size'> {
-  const rawSite = firstQueryStr(query.site).toLowerCase()
-  const rawStatus = firstQueryStr(query.status).toLowerCase()
-  const rawTime = firstQueryStr(query.time_range)
-  const rawSort = firstQueryStr(query.sort)
-  const rawPage = Number.parseInt(firstQueryStr(query.page), 10)
-  return {
-    site: VALID_HISTORY_SITES.has(rawSite) ? rawSite as SiteKey : '',
-    search: firstQueryStr(query.q),
-    uploader: firstQueryStr(query.uploader),
-    status: VALID_HISTORY_STATUSES.has(rawStatus) ? rawStatus as VideoStatus : '',
-    quality: firstQueryStr(query.quality),
-    time_range: VALID_HISTORY_TIME_RANGES.has(rawTime) ? rawTime as VideoFilters['time_range'] : '',
-    sort_by: VALID_HISTORY_SORTS.has(rawSort) ? rawSort as VideoFilters['sort_by'] : 'activity',
-    page: Number.isFinite(rawPage) && rawPage > 1 ? rawPage : 1,
-  }
-}
-
 const initialRouteFilters = route.name === 'history' ? parseHistoryRouteQuery(route.query) : parseHistoryRouteQuery({})
-const initialIsDefault =
-  !initialRouteFilters.site &&
-  !initialRouteFilters.search &&
-  !initialRouteFilters.uploader &&
-  !initialRouteFilters.status &&
-  !initialRouteFilters.quality &&
-  !initialRouteFilters.time_range &&
-  initialRouteFilters.sort_by === 'activity' &&
-  initialRouteFilters.page === 1
+const initialIsDefault = isDefaultHistoryQuery(initialRouteFilters)
+const desktopMedia = typeof window !== 'undefined' ? window.matchMedia?.('(min-width: 768px)') : undefined
+const isDesktop = ref(desktopMedia?.matches ?? false)
+
+function updateDesktopLayout() {
+  isDesktop.value = desktopMedia?.matches ?? false
+}
 
 const cached = store.hasRouteCache('history') ? store.historyCache : null
 const loading = ref(false)
@@ -424,17 +395,7 @@ function openDeleteRowPopoverNow(viewkey: string) {
 }
 
 function isDefaultFilters() {
-  return (
-    !filters.site &&
-    !filters.search &&
-    !filters.uploader &&
-    !filters.status &&
-    !filters.quality &&
-    !filters.time_range &&
-    filters.sort_by === 'activity' &&
-    filters.page === 1 &&
-    filters.page_size === store.historyPageSize
-  )
+  return isDefaultHistoryQuery(filters) && filters.page_size === store.historyPageSize
 }
 
 function applyVideoList(nextItems: VideoRecord[], nextTotal: number, page?: number) {
@@ -913,6 +874,8 @@ watch(
 )
 
 onActivated(() => {
+  updateDesktopLayout()
+  desktopMedia?.addEventListener('change', updateDesktopLayout)
   routeActive = true
   const { changed } = applyRouteQueryFilters()
   if (changed) {
@@ -949,6 +912,7 @@ onActivated(() => {
 })
 
 function stopHistoryRequests() {
+  desktopMedia?.removeEventListener('change', updateDesktopLayout)
   routeActive = false
   ++reqSeq
   clearTimeout(debounceTimer ?? undefined)
@@ -1139,7 +1103,7 @@ onDeactivated(() => {
 
       <Card class="overflow-hidden">
         <!-- Mobile Card List (< md) -->
-        <div class="md:hidden">
+        <div v-if="!isDesktop">
           <div
             v-if="items.length > 0"
             class="px-3.5 py-2.5 border-b border-border bg-surface-subtle flex items-center justify-between gap-2 text-xs text-muted-foreground"
@@ -1332,7 +1296,7 @@ onDeactivated(() => {
         </div>
 
         <!-- Desktop DataTable (>= md) -->
-        <div class="hidden md:block overflow-x-auto">
+        <div v-else class="overflow-x-auto">
           <table class="w-full min-w-[1060px] text-left text-sm">
             <thead>
               <tr class="border-b border-border bg-surface-subtle text-xs font-medium text-muted-foreground whitespace-nowrap">

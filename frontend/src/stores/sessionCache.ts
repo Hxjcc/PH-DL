@@ -10,7 +10,7 @@ import type {
   VideoListResponse,
   VideoStats,
 } from '../types/api'
-import { resolveManualUrlSite } from '../utils/jobMeta'
+import { manualUrlSites, resolveManualUrlSite } from '../utils/jobMeta'
 import { redactedSettingsFields } from '../utils/settingsRedaction'
 import { parseVideoLinks } from '../utils/videoLinks'
 
@@ -111,12 +111,17 @@ function cachedJobSummary(job: JobRecord): JobRecord {
   const params = job.params || {}
   const urls = Array.isArray(params.urls) ? params.urls : undefined
   const count = urls?.length ?? params.url_count
+  const sites = Array.isArray(params.url_sites)
+    ? params.url_sites.filter((site) => site === 'xhamster' || site === 'pornhub')
+    : urls ? manualUrlSites(urls) : undefined
+  const hasExport = job.has_export_text ?? Boolean(job.export_text)
   return {
     ...pick(job, [
       'id', 'kind', 'trigger', 'status', 'created_at', 'started_at', 'finished_at', 'revision',
       'total_items', 'done_items', 'uploaded_items', 'failed_items', 'skipped_items',
     ]),
     label: String(job.label || '').slice(0, 512),
+    has_export_text: hasExport,
     params: {
       ...pick(params, [
         'target_type', 'target_id', 'quality', 'pages', 'videos', 'redownload', 'auto_upload', 'group_by_uploader',
@@ -126,12 +131,13 @@ function cachedJobSummary(job: JobRecord): JobRecord {
       target_ids: Array.isArray(params.target_ids)
         ? params.target_ids.filter(Number.isSafeInteger)
         : params.target_ids === null ? null : undefined,
-      export_only: job.export_text ? true : params.export_only,
+      export_only: hasExport ? true : params.export_only,
       profile_names: cachedProfileMap(params.profile_names),
       profile_avatars: cachedProfileMap(params.profile_avatars, cachedAvatarUrl),
-      site: job.kind === 'manual_urls' ? resolveManualUrlSite(urls || [], params.site) || undefined : params.site,
+      site: job.kind === 'manual_urls' ? resolveManualUrlSite([], params.site, sites) || undefined : params.site,
       url_count: job.kind === 'manual_urls' && typeof count === 'number' && Number.isSafeInteger(count) && count >= 0
         ? count : undefined,
+      url_sites: job.kind === 'manual_urls' ? sites : undefined,
     },
   }
 }
