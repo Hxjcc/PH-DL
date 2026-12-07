@@ -456,6 +456,10 @@ html.theme-fallback-transition * {
   animation: check-in 0.14s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
+.btn-text-trim {
+  text-box: trim-both cap alphabetic;
+}
+
 .btn-ripple-circle {
   position: absolute;
   border-radius: 9999px;

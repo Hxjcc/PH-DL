@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { Comment, Fragment, Text, cloneVNode, computed, h, useSlots, type VNode } from 'vue'
 import { cva } from 'class-variance-authority'
 import type { ClassValue } from 'clsx'
 import { cn } from '../../lib/utils'
@@ -21,8 +21,8 @@ const buttonVariants = cva(
       },
       size: {
         default: 'h-9 px-4 py-2 rounded-lg',
-        sm: 'h-8 rounded-lg px-3 text-xs',
-        xs: 'h-7 rounded-lg px-2.5 text-xs',
+        sm: 'h-8 rounded-lg px-3 text-xs gap-1.5',
+        xs: 'h-7 rounded-lg px-2.5 text-xs gap-1.5',
         lg: 'h-10 rounded-xl px-6',
         icon: 'h-8 w-8 rounded-lg p-0',
       },
@@ -50,6 +50,7 @@ const props = withDefaults(defineProps<{
   disabled: false,
 })
 
+const slots = useSlots()
 const { ripples, handlePointerDown } = useRipple(() => props.disabled || props.variant === 'link')
 
 const isDarkSurface = computed(() => props.variant === 'default' || props.variant === 'destructive')
@@ -58,6 +59,58 @@ const classes = computed(() =>
   cn(buttonVariants({ variant: props.variant, size: props.size }), props.class)
 )
 
+const SPAN_SKIP_RE = /\b(?:px-|py-|p-|bg-|border\b|rounded-|truncate|overflow-hidden|w-|h-)/
+
+function isPlainTextSpan(node: VNode): boolean {
+  if (node.type !== 'span' || typeof node.children !== 'string' || !node.children.trim()) {
+    return false
+  }
+  const rawClass = node.props?.class
+  const clsText = typeof rawClass === 'string'
+    ? rawClass
+    : Array.isArray(rawClass)
+      ? rawClass.filter((item): item is string => typeof item === 'string').join(' ')
+      : ''
+  return !SPAN_SKIP_RE.test(clsText)
+}
+
+function normalizeButtonNodes(nodes: VNode[]): VNode[] {
+  const out: VNode[] = []
+  let textBuf = ''
+
+  const flushText = () => {
+    const trimmed = textBuf.trim()
+    textBuf = ''
+    if (trimmed) {
+      out.push(h('span', { class: 'btn-text-trim' }, trimmed))
+    }
+  }
+
+  for (const node of nodes) {
+    if (node.type === Comment) continue
+    if (node.type === Text) {
+      const str = typeof node.children === 'string' ? node.children : ''
+      if (str.trim()) {
+        textBuf = textBuf ? `${textBuf} ${str.trim()}` : str.trim()
+      }
+      continue
+    }
+    if (node.type === Fragment && Array.isArray(node.children)) {
+      flushText()
+      out.push(...normalizeButtonNodes(node.children as VNode[]))
+      continue
+    }
+    flushText()
+    out.push(isPlainTextSpan(node) ? cloneVNode(node, { class: 'btn-text-trim' }) : node)
+  }
+  flushText()
+  return out
+}
+
+function ButtonContent() {
+  const raw = slots.default?.()
+  return raw ? normalizeButtonNodes(raw) : null
+}
 </script>
 
 <template>
@@ -80,6 +133,6 @@ const classes = computed(() =>
         backgroundColor: isDarkSurface ? 'rgba(128, 128, 128, 0.28)' : 'rgba(128, 128, 128, 0.14)',
       }"
     />
-    <slot />
+    <ButtonContent />
   </component>
 </template>

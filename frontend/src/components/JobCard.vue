@@ -955,7 +955,7 @@ async function downloadExportTxt() {
             ]"
           >
             <span v-if="statusMeta.dot" :class="['w-1.5 h-1.5 rounded-full shrink-0', statusMeta.dot]" />
-            {{ statusMeta.label }}
+            <span class="btn-text-trim">{{ statusMeta.label }}</span>
           </span>
 
           <div class="flex items-center gap-1.5">

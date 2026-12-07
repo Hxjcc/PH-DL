@@ -26,7 +26,7 @@ test('a cancelling job renders an amber stopping pill, disabled action and quiet
   const html = await renderToString(createSSRApp(JobCard, { job }).use(pinia))
   assert.match(html, /bg-amber-500 status-dot-glow-amber animate-pulse/)
   assert.match(html, />\s*停止中<\/span>/)
-  assert.match(html, /<button[^>]*\bdisabled[^>]*>(?:(?!<\/button>)[\s\S])*停止中\.\.\.(?:<!--[\s\S]*?-->)?<\/button>/)
+  assert.match(html, /<button[^>]*\bdisabled[^>]*>(?:(?!<\/button>)[\s\S])*<span class="btn-text-trim">停止中\.\.\.<\/span>(?:<!--[\s\S]*?-->)?<\/button>/)
   assert.match(html, /正在安全停止任务并保留断点与本地文件/)
   assert.doesNotMatch(html, /实时总下载速率|实时总上传速率/)
   assert.equal(jobStatusMeta('cancelling').label, '停止中')
