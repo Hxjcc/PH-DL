@@ -162,6 +162,8 @@ const jobItemAccessOrder = new Map<number, JobStatus | undefined>()
 const jobItemPins = new Map<number, number>()
 const detailUpdates: ItemUpdates = new Map()
 const detailProgressVersions = new Map<number, Map<number, number>>()
+const terminalProgressGuards = new Map<number, number>()
+const TERMINAL_PROGRESS_GUARD_MS = 3_000
 const deletedJobVersions = new Map<number, number>()
 let progressVersion = 0
 let deletionVersion = 0
@@ -550,15 +552,29 @@ function flushPendingItemUpdates(store: JobDetailCache) {
 
 function queueItemUpdate(store: JobDetailCache, item: JobItemRecord) {
   if (!item || item.id == null || item.job_id == null) return
+  const jid = Number(item.job_id)
   const isTerminal = item.status !== 'downloading' && item.status !== 'uploading'
+  const isFinalStatus =
+    item.status === 'done' ||
+    item.status === 'failed' ||
+    item.status === 'skipped' ||
+    item.status === 'cancelled'
   if (isTerminal) {
     pendingLiveProgress?.delete(item.id)
+    detailProgressVersions.get(jid)?.set(item.id, ++progressVersion)
+    if (isFinalStatus) {
+      terminalProgressGuards.set(item.id, Date.now())
+    }
+  } else {
+    terminalProgressGuards.delete(item.id)
   }
-  const jid = Number(item.job_id)
   detailUpdates.get(jid)?.set(item.id, item)
   if (!Array.isArray(store.jobItems[jid])) {
     if (isTerminal) delete store.liveProgress[item.id]
     return
+  }
+  if (isTerminal && !jobItemIndexMap.get(jid)?.has(item.id)) {
+    delete store.liveProgress[item.id]
   }
   if (!pendingItemUpdates) pendingItemUpdates = new Map()
   let jobMap = pendingItemUpdates.get(jid)
@@ -603,6 +619,7 @@ function clearPendingLiveProgress() {
     liveProgressFlushTimer = null
   }
   pendingLiveProgress = null
+  terminalProgressGuards.clear()
 }
 
 function clearPendingSchedulerStatus(jobId?: number) {
@@ -680,8 +697,24 @@ function flushPendingLiveProgress(store: Pick<AppState, 'liveProgress'>) {
   }
 }
 
+function clearSingleLiveProgress(store: Pick<AppState, 'liveProgress'>, jobId: number, itemId: number) {
+  if (!itemId) return
+  pendingLiveProgress?.delete(itemId)
+  delete store.liveProgress[itemId]
+  if (jobId > 0) {
+    detailProgressVersions.get(jobId)?.set(itemId, ++progressVersion)
+  }
+}
+
 function queueLiveProgress(store: Pick<AppState, 'liveProgress'>, payload: LiveProgressEntry) {
   if (!payload || payload.item_id == null) return
+  const guardedAt = terminalProgressGuards.get(payload.item_id)
+  if (guardedAt !== undefined) {
+    if (Date.now() - guardedAt < TERMINAL_PROGRESS_GUARD_MS) {
+      return
+    }
+    terminalProgressGuards.delete(payload.item_id)
+  }
   detailProgressVersions.get(payload.job_id)?.set(payload.item_id, ++progressVersion)
   if (!pendingLiveProgress) pendingLiveProgress = new Map()
   pendingLiveProgress.set(payload.item_id, payload)
@@ -1757,11 +1790,15 @@ export const useAppStore = defineStore('app', {
           const canHydrateLive = isActiveJobStatus(status) && !this.isJobCancelling(jid)
           if (canHydrateLive) {
             const hydratedFromLive = new Set<number>()
-            if (res.live_progress && typeof res.live_progress === 'object') {
+            const hasServerLive = Boolean(res.live_progress && typeof res.live_progress === 'object')
+            const authoritativeLiveIds = new Set<number>()
+            if (hasServerLive && res.live_progress) {
               for (const prog of Object.values(res.live_progress)) {
                 if (!prog || Number(prog.job_id) !== jid) continue
                 const itemId = Number(prog.item_id)
-                if (!itemId || (progressUpdates.get(itemId) ?? 0) > version) continue
+                if (!itemId) continue
+                authoritativeLiveIds.add(itemId)
+                if ((progressUpdates.get(itemId) ?? 0) > version) continue
                 hydratedFromLive.add(itemId)
                 this.liveProgress[itemId] = {
                   job_id: jid,
@@ -1775,6 +1812,9 @@ export const useAppStore = defineStore('app', {
               }
             }
             for (const it of items) {
+              if (it.status === 'downloading' || it.status === 'uploading') {
+                authoritativeLiveIds.add(it.id)
+              }
               if (hydratedFromLive.has(it.id)) continue
               if (!it.speed_bps && it.status !== 'downloading' && it.status !== 'uploading') continue
               if ((progressUpdates.get(it.id) ?? 0) > version) continue
@@ -1790,6 +1830,16 @@ export const useAppStore = defineStore('app', {
                 bytes_total: Number(it.bytes_total || 0),
                 speed_bps: Number(it.speed_bps || 0),
                 phase: it.progress_phase || (isUploading ? 'uploading' : 'downloading'),
+              }
+            }
+            if (hasServerLive) {
+              for (const [rawId, entry] of Object.entries(this.liveProgress || {})) {
+                if (!entry || Number(entry.job_id) !== jid) continue
+                const idNum = Number(rawId)
+                if (authoritativeLiveIds.has(idNum)) continue
+                if ((progressUpdates.get(idNum) ?? 0) > version) continue
+                delete this.liveProgress[rawId]
+                pendingLiveProgress?.delete(idNum)
               }
             }
           }
@@ -2104,7 +2154,11 @@ export const useAppStore = defineStore('app', {
             })
             this._refreshWorkspaceAfterResync()
           } else if (msg.type === 'item_progress') {
-            if (!this.isJobCancelling(msg.data.job_id)) queueLiveProgress(this, msg.data)
+            if ('cleared' in msg.data && msg.data.cleared) {
+              clearSingleLiveProgress(this, Number(msg.data.job_id || 0), Number(msg.data.item_id || 0))
+            } else if (!this.isJobCancelling(msg.data.job_id)) {
+              queueLiveProgress(this, msg.data as LiveProgressEntry)
+            }
           } else if (msg.type === 'job_scheduler') {
             const jid = Number(msg.data?.job_id)
             if (jid > 0) {

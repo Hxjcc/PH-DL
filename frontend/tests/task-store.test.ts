@@ -1197,3 +1197,88 @@ test('paginated uploading tab removes verified items atomically without clearing
     store._resetSessionState()
   }
 })
+
+test('stale item_progress ticks cannot resurrect finished uploads and loadJobDetail prunes ghost entries', async () => {
+  vi.useFakeTimers()
+  mockSessionStorage('/jobs')
+  const store = seedRouteStore()
+  const running = { ...job(43, 'running', 1), total_items: 500 }
+  store.jobs = [running]
+  const send = startTestEventStream(store)
+
+  vi.spyOn(api, 'getJob')
+    .mockResolvedValueOnce({
+      job: running,
+      items: [
+        makeJobItem(10, 43, { status: 'uploading', bytes_total: 1000, revision: 2 }),
+        makeJobItem(11, 43, { status: 'uploading', bytes_total: 1000, revision: 2 }),
+      ],
+      total: 2,
+      total_all: 500,
+      page: 1,
+      page_size: 50,
+      status: 'uploading',
+      status_counts: { uploading: 2, done: 100, pending: 398 },
+      paginated: true,
+      live_progress: {
+        '10': { job_id: 43, item_id: 10, bytes_downloaded: 500, bytes_total: 1000, speed_bps: 20_000_000, phase: 'uploading' },
+        '11': { job_id: 43, item_id: 11, bytes_downloaded: 500, bytes_total: 1000, speed_bps: 30_000_000, phase: 'uploading' },
+      },
+    })
+    .mockResolvedValueOnce({
+      job: running,
+      items: [makeJobItem(11, 43, { status: 'uploading', bytes_total: 1000, revision: 2 })],
+      total: 1,
+      total_all: 500,
+      page: 1,
+      page_size: 50,
+      status: 'uploading',
+      status_counts: { uploading: 1, done: 101, pending: 398 },
+      paginated: true,
+      live_progress: {
+        '11': { job_id: 43, item_id: 11, bytes_downloaded: 600, bytes_total: 1000, speed_bps: 30_000_000, phase: 'uploading' },
+      },
+    })
+
+  try {
+    await store.loadJobDetail(43, { page: 1, page_size: 50, status: 'uploading' })
+    const before = computeJobLiveMetrics(running, store.liveProgress, store.jobItemMeta[43]?.status_counts)
+    assert.equal(before.uploadingCount, 2)
+    assert.equal(before.uploadSpeedBps, 50_000_000)
+
+    // Item 10 finishes, then a stray late item_progress tick arrives before flush timers fire.
+    send({ type: 'item_updated', ts: '', data: makeJobItem(10, 43, { status: 'done', revision: 3 }) })
+    send({
+      type: 'item_progress',
+      ts: '',
+      data: { job_id: 43, item_id: 10, bytes_downloaded: 1000, bytes_total: 1000, speed_bps: 20_000_000, phase: 'uploading' },
+    })
+    await vi.advanceTimersByTimeAsync(200)
+    assert.equal(store.liveProgress[10], undefined)
+
+    // A ghost entry left in liveProgress must be pruned when authoritative loadJobDetail reconciles.
+    store.liveProgress[999] = {
+      job_id: 43, item_id: 999, bytes_downloaded: 100, bytes_total: 1000, speed_bps: 40_000_000, phase: 'uploading',
+    }
+    await store.loadJobDetail(43, { page: 1, page_size: 50, status: 'uploading' })
+    assert.equal(store.liveProgress[999], undefined)
+    const after = computeJobLiveMetrics(running, store.liveProgress, store.jobItemMeta[43]?.status_counts)
+    assert.equal(after.uploadingCount, 1)
+    assert.equal(after.uploadSpeedBps, 30_000_000)
+
+    // Explicit cleared marker removes progress immediately without blocking subsequent upload handoff.
+    send({ type: 'item_progress', ts: '', data: { job_id: 43, item_id: 11, cleared: true } })
+    assert.equal(store.liveProgress[11], undefined)
+    send({
+      type: 'item_progress',
+      ts: '',
+      data: { job_id: 43, item_id: 11, bytes_downloaded: 100, bytes_total: 1000, speed_bps: 15_000_000, phase: 'uploading' },
+    })
+    await vi.advanceTimersByTimeAsync(150)
+    const afterHandoff = computeJobLiveMetrics(running, store.liveProgress, store.jobItemMeta[43]?.status_counts)
+    assert.equal(afterHandoff.uploadSpeedBps, 15_000_000)
+  } finally {
+    store.stopRealtime()
+    store._resetSessionState()
+  }
+})

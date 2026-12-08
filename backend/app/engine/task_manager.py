@@ -1404,6 +1404,8 @@ class TaskManager:
                     )
                     if ctx.cancel_event.is_set():
                         break
+                    for entry in remaining_entries:
+                        self.events.stop_item_upload_speed(entry.item_id)
                     elapsed = max(0.0, time.monotonic() - (active_upload_started or upload_started))
                     uploaded_set = set(up_res.uploaded_viewkeys)
                     next_remaining: List[UploadQueuedItem] = []
@@ -1454,8 +1456,8 @@ class TaskManager:
                                 await self.repo.update_job_item(entry.item_id, local_path="")
                                 if removed_local else await self.repo.get_job_item(entry.item_id)
                             )
-                            _emit_item_updated(it)
                             self.events.clear_item_progress(entry.item_id)
+                            _emit_item_updated(it)
                             uploaded_by_uploader[uploader_folder] += 1
                             cleanup_note = "，已删除本地文件" if removed_local else "，保留本地副本"
                             speed_note = ""
@@ -1530,6 +1532,7 @@ class TaskManager:
                             status="failed",
                             error_message=f"上传失败: {err_txt}",
                         )
+                        self.events.clear_item_progress(entry.item_id)
                         _emit_item_updated(it)
                         _record_failed_url(uploader_folder, entry.page_url)
                         self.events.emit_log(

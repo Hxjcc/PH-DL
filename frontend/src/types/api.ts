@@ -474,7 +474,7 @@ interface WsEventData {
   item_updated: JobItemRecord
   job_items_changed: { job_id: number }
   jobs_deleted: { job_ids: number[] }
-  item_progress: LiveProgressEntry
+  item_progress: LiveProgressEntry | { job_id: number; item_id: number; cleared: true }
   job_scheduler: SchedulerStatus | { job_id: number; cleared: true }
   job_scan: ScanStatusEntry | { job_id: number; cleared: true }
   overview_changed: Record<string, never>

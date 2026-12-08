@@ -210,7 +210,7 @@ class EventBus:
             if event_type == "job_updated" and data.get("id") in self._cancelling_jobs:
                 if data.get("status") in {"queued", "scanning", "running"}:
                     return
-            if event_type in {"item_updated", "job_items_changed"} and data.get("job_id") in self._cancelling_jobs:
+            if event_type in {"item_updated", "job_items_changed", "item_progress"} and data.get("job_id") in self._cancelling_jobs:
                 return
         if event_type == "item_updated":
             data = public_job_item(data)
@@ -292,7 +292,9 @@ class EventBus:
             uploading_ids = [
                 iid
                 for iid, entry in self._live_progress.items()
-                if entry.get("job_id") == job_id and entry.get("phase") == "uploading"
+                if entry.get("job_id") == job_id
+                and entry.get("phase") == "uploading"
+                and iid in self._raw_upload_speeds
             ]
             raw_total = sum(self._raw_upload_speeds.get(iid, 0.0) for iid in uploading_ids)
             scale = (ceiling / raw_total) if (raw_total > ceiling and raw_total > 0) else 1.0
@@ -314,9 +316,20 @@ class EventBus:
 
         self.broadcast("item_progress", payload)
 
-    def clear_item_progress(self, item_id: int) -> None:
-        self._live_progress.pop(item_id, None)
+    def stop_item_upload_speed(self, item_id: int) -> None:
+        """Remove a finished upload from NIC-ceiling rescaling and zero its cached speed."""
         self._raw_upload_speeds.pop(item_id, None)
+        entry = self._live_progress.get(item_id)
+        if entry is not None and entry.get("phase") == "uploading" and float(entry.get("speed_bps") or 0.0) > 0.0:
+            self._live_progress[item_id] = {**entry, "speed_bps": 0.0}
+
+    def clear_item_progress(self, item_id: int) -> None:
+        entry = self._live_progress.pop(item_id, None)
+        self._raw_upload_speeds.pop(item_id, None)
+        if entry is not None:
+            jid = entry.get("job_id")
+            if jid is not None and jid not in self._cancelling_jobs:
+                self.broadcast("item_progress", {"job_id": int(jid), "item_id": int(item_id), "cleared": True})
 
     def emit_scheduler_status(self, job_id: int, status: Dict[str, Any]) -> None:
         if job_id in self._cancelling_jobs:

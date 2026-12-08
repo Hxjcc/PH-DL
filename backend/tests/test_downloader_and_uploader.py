@@ -1621,3 +1621,43 @@ async def test_drive_prehash_overlaps_copy_and_cancels_cleanly_while_waiting_on_
     assert not cache.hash_sem.locked()
     await asyncio.wait_for(cache.hash_sem.acquire(), timeout=0.5)
     cache.hash_sem.release()
+
+
+def test_event_bus_stop_upload_speed_and_clear_item_progress_prevent_stale_rebroadcast():
+    from app.engine.events import EventBus
+
+    mib = 1024 * 1024
+    bus = EventBus()
+    bus._net_tx_meter.upload_ceiling_bps = lambda: 40.0 * mib  # type: ignore[method-assign]
+    bus._net_ceiling_active = lambda: True  # type: ignore[method-assign]
+
+    q = bus.subscribe()
+    bus.emit_item_progress(7, 101, 64 * mib, 256 * mib, 30 * mib, phase="uploading")
+    bus.emit_item_progress(7, 102, 64 * mib, 256 * mib, 30 * mib, phase="uploading")
+    while not q.empty():
+        q.get_nowait()
+
+    # Stopping item 101's upload speed excludes it from ceiling rescaling and zeroes its cached speed.
+    bus.stop_item_upload_speed(101)
+    assert bus.live_progress_snapshot()[101]["speed_bps"] == 0.0
+
+    bus.emit_item_progress(7, 102, 128 * mib, 256 * mib, 30 * mib, phase="uploading")
+    drained = []
+    while not q.empty():
+        drained.append(q.get_nowait())
+    assert all(ev["data"]["item_id"] != 101 for ev in drained if ev["type"] == "item_progress")
+    assert bus.live_progress_snapshot()[102]["speed_bps"] == pytest.approx(30 * mib, rel=0.01)
+
+    # clear_item_progress removes item 101 and emits a cleared marker for live clients.
+    bus.clear_item_progress(101)
+    assert 101 not in bus.live_progress_snapshot()
+    clear_ev = q.get_nowait()
+    assert clear_ev["type"] == "item_progress"
+    assert clear_ev["data"] == {"job_id": 7, "item_id": 101, "cleared": True}
+
+    # Cancelling jobs must never emit item_progress clears after stop.
+    bus.set_job_cancelling(7)
+    cancel_ev = q.get_nowait()
+    assert cancel_ev["type"] == "job_cancelling"
+    bus.clear_item_progress(102)
+    assert q.empty()
