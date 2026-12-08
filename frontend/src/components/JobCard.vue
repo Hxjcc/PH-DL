@@ -299,8 +299,11 @@ const transferProgressMap = computed<Partial<Record<number, TransferProgress>>>(
   const map: Partial<Record<number, TransferProgress>> = Object.create(null)
   for (const item of renderedItems.value) {
     if (item.status !== 'downloading' && item.status !== 'uploading') continue
-    const live = store.liveProgress[item.id]
     const isUploading = item.status === 'uploading'
+    const rawLive = store.liveProgress[item.id]
+    const rawPhase = String(rawLive?.phase || '').toLowerCase()
+    const liveIsUploadPhase = rawPhase === 'uploading' || rawPhase === 'verifying' || rawPhase === 'queued'
+    const live = rawLive && (isUploading ? liveIsUploadPhase : !liveIsUploadPhase) ? rawLive : undefined
     const phase = String(live?.phase || (isUploading ? 'uploading' : 'downloading')).toLowerCase()
     const done = live
       ? Number(live.bytes_downloaded || 0)

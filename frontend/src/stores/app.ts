@@ -706,15 +706,19 @@ function clearSingleLiveProgress(store: Pick<AppState, 'liveProgress'>, jobId: n
   }
 }
 
+function isTerminalProgressGuarded(itemId: number): boolean {
+  const guardedAt = terminalProgressGuards.get(itemId)
+  if (guardedAt === undefined) return false
+  if (Date.now() - guardedAt < TERMINAL_PROGRESS_GUARD_MS) {
+    return true
+  }
+  terminalProgressGuards.delete(itemId)
+  return false
+}
+
 function queueLiveProgress(store: Pick<AppState, 'liveProgress'>, payload: LiveProgressEntry) {
   if (!payload || payload.item_id == null) return
-  const guardedAt = terminalProgressGuards.get(payload.item_id)
-  if (guardedAt !== undefined) {
-    if (Date.now() - guardedAt < TERMINAL_PROGRESS_GUARD_MS) {
-      return
-    }
-    terminalProgressGuards.delete(payload.item_id)
-  }
+  if (isTerminalProgressGuarded(payload.item_id)) return
   detailProgressVersions.get(payload.job_id)?.set(payload.item_id, ++progressVersion)
   if (!pendingLiveProgress) pendingLiveProgress = new Map()
   pendingLiveProgress.set(payload.item_id, payload)
@@ -1713,6 +1717,7 @@ export const useAppStore = defineStore('app', {
           const resPage = Math.max(1, Number(res.page || normalizedQuery?.page || 1))
           const resPageSize = Math.max(1, Number(res.page_size || normalizedQuery?.page_size || res.items.length || DEFAULT_JOB_ITEMS_PAGE_SIZE))
           let needsFollowupReload = false
+          let countsAdjusted = false
 
           for (const item of updates.values()) {
             if (item.status !== 'downloading' && item.status !== 'uploading') {
@@ -1731,6 +1736,7 @@ export const useAppStore = defineStore('app', {
                   rows.set(item.id, merged)
                 }
                 if (prevStatus !== merged.status) {
+                  countsAdjusted = true
                   if (prevStatus) {
                     const dec = Math.max(0, Number(statusCounts[prevStatus] || 0) - 1)
                     if (dec > 0) statusCounts[prevStatus] = dec
@@ -1744,6 +1750,7 @@ export const useAppStore = defineStore('app', {
             } else if (!isPaginated) {
               rows.set(item.id, item)
               if (item.status) {
+                countsAdjusted = true
                 statusCounts[item.status] = Number(statusCounts[item.status] || 0) + 1
               }
             } else if (
@@ -1755,12 +1762,13 @@ export const useAppStore = defineStore('app', {
           }
 
           const items = [...rows.values()]
-          const totalAll = typeof res.total_all === 'number'
+          const countedTotalAll = Object.values(statusCounts).reduce<number>((sum, n) => sum + Number(n || 0), 0)
+          const totalAll = !countsAdjusted && typeof res.total_all === 'number'
             ? res.total_all
             : isPaginated
-              ? Object.values(statusCounts).reduce<number>((sum, n) => sum + Number(n || 0), 0)
+              ? Math.max(Number(res.total_all || 0), countedTotalAll)
               : items.length
-          const filteredTotal = typeof res.total === 'number'
+          const filteredTotal = !countsAdjusted && typeof res.total === 'number'
             ? res.total
             : resStatus === 'all'
               ? totalAll
@@ -1796,7 +1804,7 @@ export const useAppStore = defineStore('app', {
               for (const prog of Object.values(res.live_progress)) {
                 if (!prog || Number(prog.job_id) !== jid) continue
                 const itemId = Number(prog.item_id)
-                if (!itemId) continue
+                if (!itemId || isTerminalProgressGuarded(itemId)) continue
                 authoritativeLiveIds.add(itemId)
                 if ((progressUpdates.get(itemId) ?? 0) > version) continue
                 hydratedFromLive.add(itemId)
@@ -1812,24 +1820,23 @@ export const useAppStore = defineStore('app', {
               }
             }
             for (const it of items) {
-              if (it.status === 'downloading' || it.status === 'uploading') {
-                authoritativeLiveIds.add(it.id)
-              }
+              if (it.status !== 'downloading' && it.status !== 'uploading') continue
+              if (isTerminalProgressGuarded(it.id)) continue
+              authoritativeLiveIds.add(it.id)
               if (hydratedFromLive.has(it.id)) continue
-              if (!it.speed_bps && it.status !== 'downloading' && it.status !== 'uploading') continue
               if ((progressUpdates.get(it.id) ?? 0) > version) continue
-              const isUploading =
-                it.status === 'uploading' ||
-                it.progress_phase === 'uploading' ||
-                it.progress_phase === 'verifying' ||
-                it.progress_phase === 'queued'
+              const isUploading = it.status === 'uploading'
+              const itemPhase = String(it.progress_phase || '').toLowerCase()
+              const validPhase = isUploading
+                ? (itemPhase === 'verifying' || itemPhase === 'queued' ? itemPhase : 'uploading')
+                : (itemPhase === 'remuxing' ? 'remuxing' : 'downloading')
               this.liveProgress[it.id] = {
                 job_id: jid,
                 item_id: it.id,
                 bytes_downloaded: isUploading ? Number(it.upload_bytes || 0) : Number(it.bytes_downloaded || 0),
                 bytes_total: Number(it.bytes_total || 0),
                 speed_bps: Number(it.speed_bps || 0),
-                phase: it.progress_phase || (isUploading ? 'uploading' : 'downloading'),
+                phase: validPhase,
               }
             }
             if (hasServerLive) {

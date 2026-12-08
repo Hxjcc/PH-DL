@@ -1384,16 +1384,23 @@ async def download_hls_to_mp4(
         if on_log:
             on_log(level, message)
 
+    progress_closed = False
+    last_progress: list[Any] = [0, 0, 0.0, "downloading"]
+
     def emit_progress(dl_bytes: int, tot_bytes: int, speed_bps: float, phase: str = "downloading") -> None:
-        if not on_progress:
+        if not on_progress or progress_closed:
             return
+        last_progress[0] = dl_bytes
+        last_progress[1] = tot_bytes
+        last_progress[2] = float(speed_bps or 0.0)
+        last_progress[3] = phase
         if accepts_phase:
             on_progress(dl_bytes, tot_bytes, speed_bps, phase)  # type: ignore[call-arg]
         else:
             on_progress(dl_bytes, tot_bytes, speed_bps)
 
     def emit_progress_threadsafe(dl_bytes: int, tot_bytes: int, speed_bps: float, phase: str = "downloading") -> None:
-        if not on_progress:
+        if not on_progress or progress_closed:
             return
         with contextlib.suppress(RuntimeError):
             loop.call_soon_threadsafe(emit_progress, dl_bytes, tot_bytes, speed_bps, phase)
@@ -1690,6 +1697,8 @@ async def download_hls_to_mp4(
                 return incomplete(str(err))
 
             if attempt < attempts - 1:
+                if last_progress[2] > 0.0 or last_progress[3] != "downloading":
+                    emit_progress(last_progress[0], last_progress[1], 0.0, "downloading")
                 emit("WARNING", f"{title}: {last_error}，准备重试")
                 await until_stopped(
                     asyncio.sleep(min(retry_delay_base * (2 ** attempt), retry_delay_max)),
@@ -1699,4 +1708,6 @@ async def download_hls_to_mp4(
         return incomplete("已取消", cancelled=True)
     except OSError as err:
         return incomplete(f"文件读写失败: {err.strerror or type(err).__name__}")
+    finally:
+        progress_closed = True
     return incomplete(last_error)

@@ -347,7 +347,7 @@ const recentJobCards = computed(() => {
     const metrics = computeJobLiveMetrics(
       job,
       showLive ? store.liveProgress : null,
-      isCancelling ? null : (store.jobItemMeta[job.id]?.status_counts ?? store.jobItems[job.id]),
+      isActive && !isCancelling ? (store.jobItemMeta[job.id]?.status_counts ?? store.jobItems[job.id]) : null,
       showLive ? store.scanStatus : null
     )
     return {
@@ -1368,16 +1368,27 @@ async function handleClearTemp() {
                     <span class="font-mono">#{{ entry.job.id }}</span>
                     <span>{{ entry.metrics.done }}/{{ entry.metrics.total }}</span>
                     <span
-                      v-if="entry.isActive && !entry.isCancelling && entry.metrics.speedBps > 0"
-                      class="ml-auto font-mono font-semibold text-emerald-600 dark:text-emerald-400"
+                      v-if="entry.isActive && !entry.isCancelling && (entry.metrics.downloadSpeedBps > 0 || entry.metrics.uploadSpeedBps > 0)"
+                      class="ml-auto inline-flex items-center gap-1.5 font-mono font-semibold"
                     >
-                      {{ formatSpeed(entry.metrics.speedBps) }}
+                      <span v-if="entry.metrics.downloadSpeedBps > 0" class="text-emerald-600 dark:text-emerald-400">
+                        ↓ {{ formatSpeed(entry.metrics.downloadSpeedBps) }}
+                      </span>
+                      <span v-if="entry.metrics.uploadSpeedBps > 0" class="text-amber-600 dark:text-amber-400">
+                        ↑ {{ formatSpeed(entry.metrics.uploadSpeedBps) }}
+                      </span>
                     </span>
                     <span
                       v-else-if="entry.isActive && !entry.isCancelling && entry.metrics.remuxingCount > 0"
                       class="ml-auto font-medium text-violet-600 dark:text-violet-400"
                     >
                       封装 MP4
+                    </span>
+                    <span
+                      v-else-if="entry.isActive && !entry.isCancelling && entry.metrics.uploadingCount > 0"
+                      class="ml-auto font-medium text-amber-600 dark:text-amber-400"
+                    >
+                      上传中
                     </span>
                     <span v-else class="ml-auto">{{ formatDateTime(entry.job.created_at) }}</span>
                   </div>

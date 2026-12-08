@@ -349,6 +349,16 @@ async def test_schema_v16_index_and_paginated_job_detail(repo):
     failed_clamped = await get_job_detail(job["id"], container, page=99, page_size=10, status="failed")
     assert failed_clamped["page"] == 2 and len(failed_clamped["items"]) == 5
 
+    # 5. Stale live_progress entries on already-done items must never leak speed_bps or live_progress
+    done_item = full["items"][0]
+    assert done_item["status"] == "done"
+    events.emit_item_progress(job["id"], done_item["id"], 9999, 10000, 555000.0, phase="uploading")
+    rechecked = await get_job_detail(job["id"], container, page=1, page_size=50, status="all")
+    assert rechecked["items"][0]["id"] == done_item["id"]
+    assert rechecked["items"][0]["speed_bps"] == 0.0
+    assert str(done_item["id"]) not in rechecked["live_progress"]
+    assert str(active_item["id"]) in rechecked["live_progress"]
+
 
 async def test_schema_v17_uploader_indexes_and_fast_queries(repo):
     # Verify Schema v17 composite uploader indexes are selected by SQLite without temp B-tree or site scans.

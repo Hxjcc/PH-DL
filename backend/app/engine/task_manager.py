@@ -1302,10 +1302,11 @@ class TaskManager:
                     remote_names_map[entry.viewkey] = dated_name
 
             active_upload_started: Optional[float] = None
+            upload_active = True
 
             def _on_upload_progress(vk: str, sent: int, total: int, speed: float, phase: str) -> None:
                 nonlocal active_upload_started
-                if ctx.cancel_event.is_set():
+                if not upload_active or ctx.cancel_event.is_set():
                     return
                 if phase != "queued" and active_upload_started is None:
                     active_upload_started = time.monotonic()
@@ -1546,6 +1547,7 @@ class TaskManager:
 
                 await _mark_entries_cancelled(remaining_entries)
             finally:
+                upload_active = False
                 for entry in chunk:
                     self.events.clear_item_progress(entry.item_id)
                 # Release disk backpressure immediately once local files are deleted.
@@ -1928,6 +1930,7 @@ class TaskManager:
                             await _refresh_job_progress()
                             return
 
+                        download_active = True
                         try:
                             if ctx.cancel_event.is_set():
                                 return
@@ -1952,7 +1955,7 @@ class TaskManager:
                                 speed_bps: float,
                                 phase: str = "downloading",
                             ) -> None:
-                                if ctx.cancel_event.is_set():
+                                if not download_active or ctx.cancel_event.is_set():
                                     return
                                 norm_phase = (phase or "downloading").strip().lower()
                                 self.events.emit_item_progress(
@@ -2033,6 +2036,7 @@ class TaskManager:
                                     on_log=lambda lvl, msg: self.events.emit_log(lvl, msg, job_id=job_id),
                                 )
                         finally:
+                            download_active = False
                             self.events.clear_item_progress(item_id)
                             if outcome is not None and outcome.success and outcome.local_path is not None and will_upload:
                                 handoff_slot_to_upload = True

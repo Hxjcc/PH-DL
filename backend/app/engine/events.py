@@ -115,6 +115,13 @@ def public_job_item(item: Dict[str, Any]) -> Dict[str, Any]:
     return {**item, "download_url": "", "is_hls": is_hls}
 
 
+def _is_droppable_telemetry(packet: Dict[str, Any]) -> bool:
+    if packet.get("type") not in _TELEMETRY_EVENTS:
+        return False
+    data = packet.get("data")
+    return not (isinstance(data, dict) and data.get("cleared") is True)
+
+
 class SubscriberQueue(asyncio.Queue[Dict[str, Any]]):
     def __init__(self) -> None:
         super().__init__(maxsize=500)
@@ -122,10 +129,10 @@ class SubscriberQueue(asyncio.Queue[Dict[str, Any]]):
 
     def publish(self, packet: Dict[str, Any]) -> None:
         if self.full():
-            if packet["type"] in _TELEMETRY_EVENTS:
+            if _is_droppable_telemetry(packet):
                 return
             for index, queued in enumerate(self._queue):
-                if queued["type"] in _TELEMETRY_EVENTS:
+                if _is_droppable_telemetry(queued):
                     del self._queue[index]
                     break
             else:
@@ -321,7 +328,11 @@ class EventBus:
         self._raw_upload_speeds.pop(item_id, None)
         entry = self._live_progress.get(item_id)
         if entry is not None and entry.get("phase") == "uploading" and float(entry.get("speed_bps") or 0.0) > 0.0:
-            self._live_progress[item_id] = {**entry, "speed_bps": 0.0}
+            updated = {**entry, "speed_bps": 0.0}
+            self._live_progress[item_id] = updated
+            jid = entry.get("job_id")
+            if jid is not None and int(jid) not in self._cancelling_jobs:
+                self.broadcast("item_progress", updated)
 
     def clear_item_progress(self, item_id: int) -> None:
         entry = self._live_progress.pop(item_id, None)

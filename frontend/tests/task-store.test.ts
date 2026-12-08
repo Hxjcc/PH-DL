@@ -1206,7 +1206,7 @@ test('stale item_progress ticks cannot resurrect finished uploads and loadJobDet
   store.jobs = [running]
   const send = startTestEventStream(store)
 
-  vi.spyOn(api, 'getJob')
+  const getJob = vi.spyOn(api, 'getJob')
     .mockResolvedValueOnce({
       job: running,
       items: [
@@ -1277,6 +1277,31 @@ test('stale item_progress ticks cannot resurrect finished uploads and loadJobDet
     await vi.advanceTimersByTimeAsync(150)
     const afterHandoff = computeJobLiveMetrics(running, store.liveProgress, store.jobItemMeta[43]?.status_counts)
     assert.equal(afterHandoff.uploadSpeedBps, 15_000_000)
+
+    // Non-active items carrying stale speed_bps or terminal-guarded live_progress must not hydrate ghosts.
+    getJob.mockResolvedValueOnce({
+      job: running,
+      items: [
+        makeJobItem(10, 43, { status: 'done', speed_bps: 25_000_000, progress_phase: 'uploading', revision: 3 }),
+        makeJobItem(11, 43, { status: 'uploading', bytes_total: 1000, revision: 2 }),
+      ],
+      total: 2,
+      total_all: 500,
+      page: 1,
+      page_size: 50,
+      status: 'all',
+      status_counts: { uploading: 1, done: 101, pending: 398 },
+      paginated: true,
+      live_progress: {
+        '10': { job_id: 43, item_id: 10, bytes_downloaded: 1000, bytes_total: 1000, speed_bps: 25_000_000, phase: 'uploading' },
+        '11': { job_id: 43, item_id: 11, bytes_downloaded: 700, bytes_total: 1000, speed_bps: 18_000_000, phase: 'uploading' },
+      },
+    })
+    await store.loadJobDetail(43, { page: 1, page_size: 50, status: 'all' })
+    assert.equal(store.liveProgress[10], undefined)
+    const afterGuardedLoad = computeJobLiveMetrics(running, store.liveProgress, store.jobItemMeta[43]?.status_counts)
+    assert.equal(afterGuardedLoad.uploadingCount, 1)
+    assert.equal(afterGuardedLoad.uploadSpeedBps, 18_000_000)
   } finally {
     store.stopRealtime()
     store._resetSessionState()

@@ -208,10 +208,13 @@ async def batch_delete_jobs(
     }
 
 
+_ACTIVE_ITEM_STATUSES = frozenset({"downloading", "uploading"})
+
+
 def _public_job_items_with_live(items: List[dict], live: Dict[int, dict]) -> List[dict]:
     result: List[dict] = []
     for it in items:
-        prog = live.get(int(it["id"]))
+        prog = live.get(int(it["id"])) if it.get("status") in _ACTIVE_ITEM_STATUSES else None
         if prog:
             phase = prog.get("phase", "downloading")
             it["progress_phase"] = phase
@@ -229,6 +232,25 @@ def _public_job_items_with_live(items: List[dict], live: Dict[int, dict]) -> Lis
     return result
 
 
+def _job_live_progress_snapshot(
+    container: AppContainer,
+    job_id: int,
+    items: List[dict],
+) -> tuple[Dict[int, dict], Dict[str, dict]]:
+    live = container.events.live_progress_snapshot()
+    inactive_ids = {
+        int(it["id"])
+        for it in items
+        if it.get("status") not in _ACTIVE_ITEM_STATUSES
+    }
+    job_live_progress = {
+        str(item_id): prog
+        for item_id, prog in live.items()
+        if int(prog.get("job_id") or 0) == job_id and int(item_id) not in inactive_ids
+    }
+    return live, job_live_progress
+
+
 @router.get("/{job_id}")
 async def get_job_detail(
     job_id: int,
@@ -239,12 +261,6 @@ async def get_job_detail(
 ):
     status_filter = (status or "").strip()
     use_pagination = page is not None or page_size is not None or (bool(status_filter) and status_filter != "all")
-    live = container.events.live_progress_snapshot()
-    job_live_progress = {
-        str(item_id): prog
-        for item_id, prog in live.items()
-        if int(prog.get("job_id") or 0) == job_id
-    }
 
     if use_pagination:
         detail = await container.repo.get_job_detail_page(
@@ -255,6 +271,7 @@ async def get_job_detail(
         )
         if not detail:
             raise HTTPException(status_code=404, detail="任务不存在")
+        live, job_live_progress = _job_live_progress_snapshot(container, job_id, detail["items"])
         return {
             "job": detail["job"],
             "items": _public_job_items_with_live(detail["items"], live),
@@ -271,6 +288,7 @@ async def get_job_detail(
     job, items = await container.repo.get_job_detail(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="任务不存在")
+    live, job_live_progress = _job_live_progress_snapshot(container, job_id, items)
     status_counts: Dict[str, int] = {}
     for it in items:
         st = str(it.get("status") or "").strip()

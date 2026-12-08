@@ -1637,9 +1637,13 @@ def test_event_bus_stop_upload_speed_and_clear_item_progress_prevent_stale_rebro
     while not q.empty():
         q.get_nowait()
 
-    # Stopping item 101's upload speed excludes it from ceiling rescaling and zeroes its cached speed.
+    # Stopping item 101's upload speed excludes it from ceiling rescaling and immediately broadcasts 0 speed.
     bus.stop_item_upload_speed(101)
     assert bus.live_progress_snapshot()[101]["speed_bps"] == 0.0
+    zero_ev = q.get_nowait()
+    assert zero_ev["type"] == "item_progress"
+    assert zero_ev["data"]["item_id"] == 101
+    assert zero_ev["data"]["speed_bps"] == 0.0
 
     bus.emit_item_progress(7, 102, 128 * mib, 256 * mib, 30 * mib, phase="uploading")
     drained = []
@@ -1655,9 +1659,108 @@ def test_event_bus_stop_upload_speed_and_clear_item_progress_prevent_stale_rebro
     assert clear_ev["type"] == "item_progress"
     assert clear_ev["data"] == {"job_id": 7, "item_id": 101, "cleared": True}
 
+    # Backpressure must preserve cleared control markers even when the subscriber queue is full of telemetry.
+    for i in range(520):
+        q.publish({"type": "log", "data": {"id": i, "message": "noise"}})
+    assert q.full()
+    q.publish({"type": "item_progress", "data": {"job_id": 7, "item_id": 102, "cleared": True}})
+    queued_items = []
+    while not q.empty():
+        queued_items.append(q.get_nowait())
+    assert any(
+        ev["type"] == "item_progress" and ev["data"].get("cleared") is True and ev["data"].get("item_id") == 102
+        for ev in queued_items
+    )
+
     # Cancelling jobs must never emit item_progress clears after stop.
     bus.set_job_cancelling(7)
     cancel_ev = q.get_nowait()
     assert cancel_ev["type"] == "job_cancelling"
     bus.clear_item_progress(102)
     assert q.empty()
+
+
+async def test_uploader_copyto_summary_stats_after_copied_and_failed_copy_zero_speed(tmp_path: Path, monkeypatch):
+    dl_dir = tmp_path / "alice"
+    dl_dir.mkdir()
+    f_ok = dl_dir / "Clip One [vk_ok].mp4"
+    f_fail = dl_dir / "Clip Two [vk_fail].mp4"
+    f_ok.write_bytes(VALID_MP4)
+    f_fail.write_bytes(VALID_MP4)
+
+    async def fake_run_cmd(cmd: List[str], **kwargs):
+        action = cmd[1]
+        if action == "listremotes":
+            return 0, "drive: drive\n", ""
+        if action == "mkdir":
+            return 0, "", ""
+        if action == "copyto":
+            cb = kwargs.get("on_stderr_line")
+            assert cb is not None
+            remote_dest = cmd[3]
+            remote_name = remote_dest.rsplit("/", 1)[-1]
+            if "vk_ok" in remote_name:
+                cb(json.dumps({
+                    "level": "notice",
+                    "stats": {
+                        "bytes": len(VALID_MP4) // 2,
+                        "speed": 40_000_000,
+                        "transferring": [{
+                            "name": remote_name,
+                            "bytes": len(VALID_MP4) // 2,
+                            "size": len(VALID_MP4),
+                            "speed": 40_000_000,
+                        }],
+                    },
+                }))
+                cb(json.dumps({"level": "info", "msg": "Copied (new)", "object": remote_name, "size": len(VALID_MP4)}))
+                # Final exit summary emitted by rclone after Copied (transferring is empty, stats.bytes == size).
+                cb(json.dumps({
+                    "level": "notice",
+                    "stats": {
+                        "bytes": len(VALID_MP4),
+                        "speed": 35_000_000,
+                        "transferring": [],
+                    },
+                }))
+                return 0, "", ""
+            # Failing copyto: transfers half then exits with rc=1 without Copied or empty transferring.
+            cb(json.dumps({
+                "level": "notice",
+                "stats": {
+                    "bytes": len(VALID_MP4) // 2,
+                    "speed": 25_000_000,
+                    "transferring": [{
+                        "name": remote_name,
+                        "bytes": len(VALID_MP4) // 2,
+                        "size": len(VALID_MP4),
+                        "speed": 25_000_000,
+                    }],
+                },
+            }))
+            return 1, "", "connection reset by peer"
+        return 1, "", "unexpected"
+
+    monkeypatch.setattr(uploader, "_run_cmd", fake_run_cmd)
+    settings = RuntimeSettings(rclone_remote="drive", rclone_remote_base_dir="Pornhub", min_file_size_bytes=64)
+    events: List[tuple[str, int, int, float, str]] = []
+
+    res = await uploader.upload_file_batch(
+        download_dir=dl_dir,
+        uploader_folder="alice",
+        files_by_viewkey={"vk_ok": f_ok, "vk_fail": f_fail},
+        remote_names_by_viewkey={
+            "vk_ok": "2026-12-08_Clip One [vk_ok].mp4",
+            "vk_fail": "2026-12-08_Clip Two [vk_fail].mp4",
+        },
+        settings=settings,
+        on_progress=lambda vk, sent, total, speed, phase: events.append((vk, sent, total, speed, phase)),
+    )
+    assert res.uploaded_viewkeys == ["vk_ok"]
+    assert res.failed_viewkeys == ["vk_fail"]
+
+    ok_events = [e for e in events if e[0] == "vk_ok" and e[4] == "uploading"]
+    assert ok_events and ok_events[-1][3] == 0.0 and ok_events[-1][1] == len(VALID_MP4)
+
+    fail_events = [e for e in events if e[0] == "vk_fail" and e[4] == "uploading"]
+    assert fail_events and fail_events[-1][3] == 0.0 and fail_events[-1][1] == len(VALID_MP4) // 2

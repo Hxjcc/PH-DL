@@ -1288,7 +1288,7 @@ async def upload_file_batch(
             else None
         )
         copy_started = time.monotonic()
-        active_totals: Dict[str, int] = {}
+        active_progress: Dict[str, Tuple[int, int]] = {}
         speed_windows: Dict[str, deque[Tuple[float, int]]] = {}
         last_speeds: Dict[str, float] = {}
 
@@ -1345,8 +1345,8 @@ async def upload_file_batch(
                     matched = by_name.get(name) or by_name.get(Path(name).name)
                 if matched is not None and parsed.get("size", matched[1]) == matched[1]:
                     transferred.add(matched[0])
-                    if on_progress is not None and matched[0] in active_totals:
-                        done_total = active_totals.pop(matched[0])
+                    if on_progress is not None and matched[0] in active_progress:
+                        _, done_total = active_progress.pop(matched[0])
                         speed_windows.pop(matched[0], None)
                         last_speeds.pop(matched[0], None)
                         on_progress(matched[0], done_total, done_total, 0.0, "uploading")
@@ -1374,6 +1374,8 @@ async def upload_file_batch(
                     if matched is None:
                         continue
                     vk_m, local_total = matched
+                    if vk_m in transferred:
+                        continue
                     seen_vks.add(vk_m)
                     raw_total = item.get("size")
                     total = int(raw_total) if isinstance(raw_total, (int, float)) and raw_total > 0 else local_total
@@ -1384,32 +1386,47 @@ async def upload_file_batch(
                     speed = _smoothed_upload_speed(
                         vk_m, sent, item.get("speed"), item.get("speedAvg"), per_item_fallback,
                     )
-                    active_totals[vk_m] = total
+                    active_progress[vk_m] = (sent, total)
                     on_progress(vk_m, sent, total, speed, "uploading")
-                for finished_vk in list(active_totals):
+                for finished_vk in list(active_progress):
                     if finished_vk not in seen_vks:
-                        done_total = active_totals.pop(finished_vk)
+                        _, done_total = active_progress.pop(finished_vk)
                         speed_windows.pop(finished_vk, None)
                         last_speeds.pop(finished_vk, None)
                         on_progress(finished_vk, done_total, done_total, 0.0, "uploading")
             elif sole_entry is not None:
                 vk_m, local_total = sole_entry
+                if vk_m in transferred:
+                    return
                 raw_bytes = stats.get("bytes")
                 if isinstance(raw_bytes, (int, float)) and raw_bytes > 0:
                     sent = min(int(raw_bytes), local_total) if local_total > 0 else int(raw_bytes)
                     speed = _smoothed_upload_speed(
                         vk_m, sent, stats.get("speed"), None, 0.0,
                     )
-                    active_totals[vk_m] = local_total
+                    active_progress[vk_m] = (sent, local_total)
                     on_progress(vk_m, sent, local_total, speed, "uploading")
-            elif active_totals:
-                for finished_vk in list(active_totals):
-                    done_total = active_totals.pop(finished_vk)
+            elif active_progress:
+                for finished_vk in list(active_progress):
+                    _, done_total = active_progress.pop(finished_vk)
                     speed_windows.pop(finished_vk, None)
                     last_speeds.pop(finished_vk, None)
                     on_progress(finished_vk, done_total, done_total, 0.0, "uploading")
 
-        return _on_stderr_line
+        def _flush_remaining() -> None:
+            if on_progress is None or (cancel_event is not None and cancel_event.is_set()):
+                active_progress.clear()
+                speed_windows.clear()
+                last_speeds.clear()
+                return
+            for rem_vk in list(active_progress):
+                last_sent, last_total = active_progress.pop(rem_vk)
+                speed_windows.pop(rem_vk, None)
+                last_speeds.pop(rem_vk, None)
+                sent_val = last_total if rem_vk in transferred else last_sent
+                on_progress(rem_vk, sent_val, last_total, 0.0, "uploading")
+
+        return _on_stderr_line, _flush_remaining
 
     same_name_entries = {vk: val for vk, val in entries.items() if val[1] == val[2]}
     renamed_entries = {vk: val for vk, val in entries.items() if val[1] != val[2]}
@@ -1496,7 +1513,7 @@ async def upload_file_batch(
     ) -> Tuple[int, str, str, Set[str]]:
         errors: deque[str] = deque(maxlen=32)
         transferred: Set[str] = set()
-        handler = _make_stderr_handler(subset, errors, transferred)
+        handler, flush_remaining = _make_stderr_handler(subset, errors, transferred)
         waited_for_budget = False
 
         def _notify_budget_wait() -> None:
@@ -1535,10 +1552,12 @@ async def upload_file_batch(
                     cmd, timeout=settings.rclone_timeout_seconds, cancel_event=cancel_event, on_stderr_line=handler,
                 )
         except StopRequested:
+            flush_remaining()
             return 130, "rclone 执行已取消", "", set()
         for line in stderr.splitlines():
             if parse_rclone_json_line(line) is not None:
                 handler(line)
+        flush_remaining()
         if rc == 0:
             return rc, "", "", transferred
         error, fatal = summarize_rclone_error(

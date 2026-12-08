@@ -652,6 +652,18 @@ async def download_mp4_with_resume(
         if on_log:
             on_log(level, message)
 
+    last_dl = 0
+    last_tot = 0
+    last_speed = 0.0
+
+    def report_progress(downloaded_bytes: int, total_bytes: int, speed_bps: float) -> None:
+        nonlocal last_dl, last_tot, last_speed
+        last_dl = downloaded_bytes
+        last_tot = total_bytes
+        last_speed = float(speed_bps or 0.0)
+        if on_progress:
+            on_progress(downloaded_bytes, total_bytes, speed_bps)
+
     def incomplete(error: str, *, cancelled: bool = False, disk_wait_bytes: int = 0) -> DownloadOutcome:
         try:
             size = _size(part)
@@ -903,7 +915,7 @@ async def download_mp4_with_resume(
                                 viewkey, current_quality, request_fingerprint, resolved, etag, total,
                             ))
                         validated_response_url = response_url
-                        advance = _progress_tracker(on_progress, saved, total)
+                        advance = _progress_tracker(report_progress if on_progress else None, saved, total)
                         fp.seek(write_from)
                         try:
                             received = await _stream_mp4_body(
@@ -928,7 +940,7 @@ async def download_mp4_with_resume(
                 return await receive(allow_probe=False)
             raise aiohttp.ClientPayloadError(f"下载不完整 ({size}/{total})")
         if on_progress:
-            on_progress(size, total, 0.0)
+            report_progress(size, total, 0.0)
         return size
 
     async def receive_with_fallback() -> int:
@@ -999,6 +1011,8 @@ async def download_mp4_with_resume(
                 return incomplete(str(err), disk_wait_bytes=err.required_bytes)
 
             if attempt < attempts - 1:
+                if on_progress and last_speed > 0.0:
+                    report_progress(last_dl, last_tot, 0.0)
                 emit("WARNING", f"{title}: {last_error}，准备重试")
                 await until_stopped(asyncio.sleep(min(retry_delay_base * (2 ** attempt), retry_delay_max)), stop)
     except StopRequested:
