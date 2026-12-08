@@ -76,9 +76,11 @@ const VIEW_MODE_KEY = 'phdl-targets-view'
 const SORT_BY_KEY = 'phdl-targets-sort'
 const TARGET_SORT_OPTIONS = [
   { label: '按名称 A-Z', value: 'name_asc' },
+  { label: '按名称 Z-A', value: 'name_desc' },
   { label: '最新加入', value: 'created_desc' },
   { label: '最早加入', value: 'created_asc' },
   { label: '视频最多', value: 'videos_desc' },
+  { label: '视频最少', value: 'videos_asc' },
 ] as const
 type TargetSort = typeof TARGET_SORT_OPTIONS[number]['value']
 const targetPageSizeOptions = TARGETS_PAGE_SIZES.map((value) => ({
@@ -403,6 +405,13 @@ const filteredTargets = computed(() => {
     return true
   })
 
+  if (sortBy.value === 'name_desc') {
+    return list.toSorted((a, b) => {
+      const diff = targetDisplayName(b).toLowerCase().localeCompare(targetDisplayName(a).toLowerCase())
+      if (diff !== 0) return diff
+      return Number(b.id || 0) - Number(a.id || 0)
+    })
+  }
   if (sortBy.value === 'created_desc') {
     return list.toSorted((a, b) => {
       const diff = parseCreatedTs(b.created_at) - parseCreatedTs(a.created_at)
@@ -420,6 +429,13 @@ const filteredTargets = computed(() => {
   if (sortBy.value === 'videos_desc') {
     return list.toSorted((a, b) => {
       const diff = targetVideoCount(b) - targetVideoCount(a)
+      if (diff !== 0) return diff
+      return targetDisplayName(a).toLowerCase().localeCompare(targetDisplayName(b).toLowerCase())
+    })
+  }
+  if (sortBy.value === 'videos_asc') {
+    return list.toSorted((a, b) => {
+      const diff = targetVideoCount(a) - targetVideoCount(b)
       if (diff !== 0) return diff
       return targetDisplayName(a).toLowerCase().localeCompare(targetDisplayName(b).toLowerCase())
     })
