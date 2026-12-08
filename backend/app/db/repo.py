@@ -807,11 +807,18 @@ class Repository:
         unique_keys = [k for k in dict.fromkeys(str(v).strip() for v in viewkeys) if k]
         if not unique_keys:
             return []
-        placeholders = ",".join("?" for _ in unique_keys)
-        return await self.db.fetch_all(
-            f"SELECT * FROM videos WHERE viewkey IN ({placeholders})",
-            unique_keys, conn=conn,
-        )
+        rows: List[Dict[str, Any]] = []
+        for start in range(0, len(unique_keys), 400):
+            batch = unique_keys[start : start + 400]
+            placeholders = ",".join("?" for _ in batch)
+            rows.extend(
+                await self.db.fetch_all(
+                    f"SELECT * FROM videos WHERE viewkey IN ({placeholders})",
+                    batch,
+                    conn=conn,
+                )
+            )
+        return rows
 
     async def clear_missing_pending_uploads(self, viewkeys: Iterable[str]) -> int:
         unique_keys = [k for k in dict.fromkeys(str(v).strip() for v in viewkeys) if k]
@@ -2008,6 +2015,22 @@ class Repository:
     async def get_job_item(self, item_id: int) -> Optional[Dict[str, Any]]:
         return await self.db.fetch_one("SELECT * FROM job_items WHERE id = ?", (item_id,))
 
+    async def get_job_items_by_ids(self, item_ids: Iterable[int]) -> Dict[int, Dict[str, Any]]:
+        unique_ids = [int(i) for i in dict.fromkeys(item_ids)]
+        if not unique_ids:
+            return {}
+        result: Dict[int, Dict[str, Any]] = {}
+        for start in range(0, len(unique_ids), 400):
+            batch = unique_ids[start : start + 400]
+            placeholders = ",".join("?" for _ in batch)
+            rows = await self.db.fetch_all(
+                f"SELECT * FROM job_items WHERE id IN ({placeholders})",
+                batch,
+            )
+            for row in rows:
+                result[int(row["id"])] = row
+        return result
+
     async def list_job_items(self, job_id: int, *, status: Optional[str] = None) -> List[Dict[str, Any]]:
         if status is not None:
             return await self.db.fetch_all(
@@ -2161,6 +2184,29 @@ class Repository:
                 """,
                 params,
             )
+
+    async def bulk_skip_job_items(
+        self,
+        job_id: int,
+        entries: Iterable[Tuple[int, str, str]],
+    ) -> int:
+        now = utc_now_iso()
+        params = [
+            (temp_path, self.redact_diagnostic(error_message), now, int(job_id), int(item_id))
+            for item_id, temp_path, error_message in entries
+        ]
+        if not params:
+            return 0
+        async with self.db.transaction(touches_video_meta=False) as conn:
+            await conn.executemany(
+                """
+                UPDATE job_items
+                SET status = 'skipped', temp_path = ?, error_message = ?, updated_at = ?
+                WHERE job_id = ? AND id = ?
+                """,
+                params,
+            )
+        return len(params)
 
     async def bulk_cancel_pending_job_items(
         self,

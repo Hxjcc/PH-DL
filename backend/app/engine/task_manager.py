@@ -106,6 +106,48 @@ def _quality_set(raw: Optional[str]) -> Optional[Set[str]]:
     return {q for part in (_split_csv_set(raw) or ()) if (q := normalized_quality(part))} or None
 
 
+def _quality_height(quality: str) -> int:
+    norm = normalized_quality(quality)
+    return int(norm) if norm.isdigit() else 0
+
+
+def _ledger_quality_satisfies_request(
+    ledger: Optional[Dict[str, Any]],
+    requested: Optional[Set[str]],
+    *,
+    item_quality: str = "",
+) -> bool:
+    """Return True if an already-recorded video's quality satisfies ``requested``."""
+    if not ledger:
+        return False
+    if not requested:
+        return True
+    saved = normalized_quality(ledger.get("quality") or "")
+    if not saved:
+        return False
+    norm_item = normalized_quality(item_quality)
+    if norm_item:
+        return saved == norm_item
+    if saved not in requested:
+        return False
+    saved_h = _quality_height(saved)
+    max_req_h = max((_quality_height(q) for q in requested), default=0)
+    return len(requested) == 1 or (saved_h > 0 and saved_h >= max_req_h)
+
+
+def _uploaded_ledger_satisfies_request(
+    ledger: Optional[Dict[str, Any]],
+    requested: Optional[Set[str]],
+    *,
+    item_quality: str = "",
+) -> bool:
+    return (
+        bool(ledger)
+        and ledger.get("status") == "uploaded"
+        and _ledger_quality_satisfies_request(ledger, requested, item_quality=item_quality)
+    )
+
+
 def _effective_auto_upload(params: Dict[str, Any], settings: RuntimeSettings) -> bool:
     opt_in = params.get("auto_upload")
     return opt_in is True or (opt_in is None and settings.uploader_enabled)
@@ -1095,6 +1137,7 @@ class TaskManager:
         include_keywords: Optional[Set[str]] = None,
         exclude_keywords: Optional[Set[str]] = None,
         on_detail_parsed: Optional[Callable[[VideoDetail], Awaitable[None]]] = None,
+        require_detail_for_skipped: bool = False,
         uploader_display_names: Optional[Dict[str, str]] = None,
     ) -> Tuple[Dict[str, int], Dict[str, List[str]]]:
         """Stream pre-parse, byte-adaptive downloads, and multi-worker zero-wait uploads."""
@@ -1590,12 +1633,120 @@ class TaskManager:
                     if refreshed and not ctx.cancel_event.is_set():
                         self.events.broadcast("job_updated", refreshed)
 
+            def _cleanup_stale_temp_path(partial_path: Path) -> bool:
+                if partial_path.name.endswith(".mp4.tmp") and partial_path.is_file():
+                    with contextlib.suppress(OSError):
+                        partial_path.unlink(missing_ok=True)
+                        remove_download_checkpoint(partial_path)
+                        return True
+                elif partial_path.name.endswith(".hls") and partial_path.is_dir() and not ytdlp_hls_dir_in_use(partial_path):
+                    with contextlib.suppress(OSError):
+                        shutil.rmtree(partial_path, ignore_errors=True)
+                        return True
+                return False
+
+            active_target_ids = list(target_item_ids)
+            active_parse_specs: Dict[int, _PendingParseSpec] = dict(pass_parse_specs) if pass_parse_specs else {}
+
+            if not redownload and not require_detail_for_skipped and active_target_ids and not ctx.cancel_event.is_set():
+                items_by_id = await self.repo.get_job_items_by_ids(active_target_ids)
+                candidate_vkeys: List[str] = []
+                item_vkey_map: Dict[int, str] = {}
+                for iid in active_target_ids:
+                    row = items_by_id.get(iid)
+                    if not row:
+                        continue
+                    vk = str(row.get("viewkey") or "").strip()
+                    if not vk:
+                        spec_i = active_parse_specs.get(iid)
+                        vk = extract_viewkey_from_url(spec_i.page_url if spec_i else row.get("page_url")) or ""
+                    if vk:
+                        item_vkey_map[iid] = vk
+                        candidate_vkeys.append(vk)
+
+                ledgers_by_vkey: Dict[str, Dict[str, Any]] = {}
+                if candidate_vkeys:
+                    for vrow in await self.repo.get_videos_by_viewkeys(candidate_vkeys):
+                        vk_val = str(vrow.get("viewkey") or "").strip()
+                        if vk_val:
+                            ledgers_by_vkey[vk_val] = vrow
+
+                skip_updates: List[Tuple[int, str, str]] = []
+                cleaned_temp_names: List[str] = []
+                remaining_ids: List[int] = []
+
+                for iid in active_target_ids:
+                    if ctx.cancel_event.is_set():
+                        return pass_failed
+                    row = items_by_id.get(iid)
+                    vk = item_vkey_map.get(iid, "")
+                    ledger = ledgers_by_vkey.get(vk) if vk else None
+                    requested = _resolve_item_qualities(iid)
+                    item_quality = normalized_quality((row or {}).get("quality") or "")
+
+                    if row and _uploaded_ledger_satisfies_request(ledger, requested, item_quality=item_quality):
+                        temp_path_val = str(row.get("temp_path") or "")
+                        cleaned_stale = False
+                        if temp_path_val:
+                            partial_path = Path(temp_path_val)
+                            if not partial_path.is_symlink() and is_within_directory(partial_path, self.env.temp_dir):
+                                cleaned_stale = await asyncio.to_thread(_cleanup_stale_temp_path, partial_path)
+                                if cleaned_stale:
+                                    cleaned_temp_names.append(partial_path.name)
+                        skip_updates.append((
+                            iid,
+                            "" if cleaned_stale else temp_path_val,
+                            "已在云端上传记录中，跳过（已清理残留临时文件）" if cleaned_stale else "已在云端上传记录中，跳过",
+                        ))
+                        active_parse_specs.pop(iid, None)
+                        continue
+
+                    if (
+                        row
+                        and iid in active_parse_specs
+                        and ledger
+                        and ledger.get("status") == "downloaded"
+                        and ledger.get("local_path")
+                        and _ledger_quality_satisfies_request(ledger, requested, item_quality=item_quality)
+                    ):
+                        existing_local = await asyncio.to_thread(
+                            self._existing_local_file,
+                            ledger["local_path"],
+                            settings.min_file_size_bytes,
+                            ledger.get("file_size") or None,
+                        )
+                        if existing_local is not None:
+                            active_parse_specs.pop(iid, None)
+
+                    remaining_ids.append(iid)
+
+                if skip_updates and not ctx.cancel_event.is_set():
+                    await self.repo.bulk_skip_job_items(job_id, skip_updates)
+                    for cname in cleaned_temp_names:
+                        self.events.emit_log(
+                            "INFO",
+                            f"已在云端上传记录中，已自动清理残留临时文件: {cname}",
+                            job_id=job_id,
+                        )
+                    self.events.emit_log(
+                        "INFO",
+                        f"已快速跳过 {len(skip_updates)} 个云端已上传视频（免重复详情页解析）",
+                        job_id=job_id,
+                    )
+                    self.events.broadcast("job_items_changed", {"job_id": job_id})
+                    if cleaned_temp_names:
+                        self.events.broadcast("overview_changed", {})
+                    await _refresh_job_progress(force=True)
+                active_target_ids = remaining_ids
+                if not active_target_ids:
+                    return pass_failed
+
             read_timeout = max(10.0, min(float(settings.request_timeout or 30.0), 30.0))
             connect_timeout = min(read_timeout, 20.0)
             timeout = aiohttp.ClientTimeout(
                 total=None, connect=connect_timeout, sock_connect=connect_timeout, sock_read=read_timeout,
             )
-            if not pass_parse_specs:
+            if not active_parse_specs:
                 await self._release_idle_http_sessions(ctx)
             connector, _ = create_aiohttp_connector(
                 settings.normalized_proxy,
@@ -1656,17 +1807,7 @@ class TaskManager:
                     )
 
                     if ledger and ledger["status"] == "uploaded" and (not requested or quality_matches):
-                        cleaned_stale = False
-                        if partial_path is not None:
-                            if partial_path.name.endswith(".mp4.tmp") and partial_path.is_file():
-                                with contextlib.suppress(OSError):
-                                    partial_path.unlink(missing_ok=True)
-                                    remove_download_checkpoint(partial_path)
-                                    cleaned_stale = True
-                            elif partial_path.name.endswith(".hls") and partial_path.is_dir() and not ytdlp_hls_dir_in_use(partial_path):
-                                with contextlib.suppress(OSError):
-                                    shutil.rmtree(partial_path, ignore_errors=True)
-                                    cleaned_stale = True
+                        cleaned_stale = await asyncio.to_thread(_cleanup_stale_temp_path, partial_path) if partial_path is not None else False
                         it = await self.repo.update_job_item(
                             item_id,
                             status="skipped",
@@ -2032,21 +2173,21 @@ class TaskManager:
 
                     await _refresh_job_progress()
 
-                worker_count = min(len(target_item_ids), max(1, settings.max_concurrent_downloads))
+                worker_count = min(len(active_target_ids), max(1, settings.max_concurrent_downloads))
                 if worker_count > 0:
                     ready_queue: asyncio.Queue[Optional[int]] = asyncio.Queue()
                     in_window_ids: Set[int] = set()
                     window_sem: Optional[asyncio.Semaphore] = None
                     producer_task: Optional[asyncio.Task] = None
 
-                    if pass_parse_specs:
+                    if active_parse_specs:
                         prefetch_window = max(8, max(1, settings.max_concurrent_downloads) * 3)
                         parse_concurrency = max(1, min(settings.max_concurrent_video_details, 6))
                         window_sem = asyncio.Semaphore(prefetch_window)
 
                         async def _preparse_producer() -> None:
                             parse_input: asyncio.Queue[Optional[int]] = asyncio.Queue()
-                            for iid in target_item_ids:
+                            for iid in active_target_ids:
                                 parse_input.put_nowait(iid)
                             for _ in range(parse_concurrency):
                                 parse_input.put_nowait(None)
@@ -2060,10 +2201,38 @@ class TaskManager:
                                             return
                                         if ctx.cancel_event.is_set():
                                             continue
-                                        spec = pass_parse_specs.get(iid)
+                                        spec = active_parse_specs.get(iid)
                                         if spec is None:
                                             ready_queue.put_nowait(iid)
                                             continue
+
+                                        if not redownload and not require_detail_for_skipped:
+                                            spec_vk = extract_viewkey_from_url(spec.page_url) or ""
+                                            if spec_vk:
+                                                live_ledger = await self.repo.get_video(spec_vk)
+                                                if _uploaded_ledger_satisfies_request(live_ledger, _resolve_item_qualities(iid)):
+                                                    row_live = await self.repo.get_job_item(iid)
+                                                    temp_val = str((row_live or {}).get("temp_path") or "")
+                                                    cleaned = False
+                                                    if temp_val:
+                                                        p_live = Path(temp_val)
+                                                        if not p_live.is_symlink() and is_within_directory(p_live, self.env.temp_dir):
+                                                            cleaned = await asyncio.to_thread(_cleanup_stale_temp_path, p_live)
+                                                    it = await self.repo.update_job_item(
+                                                        iid,
+                                                        status="skipped",
+                                                        temp_path="" if cleaned else temp_val,
+                                                        error_message=(
+                                                            "已在云端上传记录中，跳过（已清理残留临时文件）"
+                                                            if cleaned
+                                                            else "已在云端上传记录中，跳过"
+                                                        ),
+                                                    )
+                                                    _emit_item_updated(it)
+                                                    if cleaned:
+                                                        self.events.broadcast("overview_changed", {})
+                                                    await _refresh_job_progress()
+                                                    continue
 
                                         try:
                                             await until_stopped(window_sem.acquire(), ctx.cancel_event)
@@ -2207,7 +2376,7 @@ class TaskManager:
 
                         producer_task = asyncio.create_task(_preparse_producer(), name=f"phdl-preparse-{job_id}")
                     else:
-                        for iid in target_item_ids:
+                        for iid in active_target_ids:
                             ready_queue.put_nowait(iid)
                         for _ in range(worker_count):
                             ready_queue.put_nowait(None)
@@ -2775,7 +2944,14 @@ class TaskManager:
         known_vkeys.update(existing_keys)
 
         async def lookup_uploaded(keys: List[str]) -> Set[str]:
-            return await self.repo.get_known_viewkeys(keys, uploaded_only=True)
+            if not qualities:
+                return await self.repo.get_known_viewkeys(keys, uploaded_only=True)
+            rows = await self.repo.get_videos_by_viewkeys(keys)
+            return {
+                str(r["viewkey"])
+                for r in rows
+                if _uploaded_ledger_satisfies_request(r, qualities)
+            }
         all_details: List[VideoDetail] = []
         scoped_listed: Dict[str, Tuple[ListedVideo, str, str]] = {}
         scan_errors: List[str] = []
@@ -2996,7 +3172,7 @@ class TaskManager:
                     "on_page_progress": _emit_manual_page_progress,
                     "on_error": page_errors.append,
                 }
-                if not (redownload or export_only or qualities):
+                if not (redownload or export_only):
                     scan_kwargs["lookup_skipped"] = lookup_uploaded
                 if can_link_creator:
                     scan_kwargs["on_canonical_target"] = _handle_manual_canonical
@@ -3385,6 +3561,7 @@ class TaskManager:
                 include_keywords=include_kw,
                 exclude_keywords=exclude_kw,
                 on_detail_parsed=_handle_url_detail_parsed,
+                require_detail_for_skipped=on_detail_parsed is not None,
                 uploader_display_names=url_profile_names,
             )
 
@@ -4338,6 +4515,7 @@ class TaskManager:
             + "，开始下载与上传...",
             job_id=job_id,
         )
+        url_linkage_handler = self._url_creator_linkage_handler(job_id, params, settings, ctx) if params.get("urls") else None
         await self._run_download_upload_pipeline(
             job_id,
             item_ids,
@@ -4349,7 +4527,8 @@ class TaskManager:
             parse_specs=parse_specs or None,
             include_keywords=_split_csv_set(params.get("keywords"), lower=True),
             exclude_keywords=_split_csv_set(params.get("exclude_keywords"), lower=True),
-            on_detail_parsed=self._url_creator_linkage_handler(job_id, params, settings, ctx) if params.get("urls") else None,
+            on_detail_parsed=url_linkage_handler,
+            require_detail_for_skipped=url_linkage_handler is not None,
         )
 
     async def _exec_retry_items(

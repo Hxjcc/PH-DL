@@ -2518,3 +2518,194 @@ async def test_count_and_list_temp_files_prune_hls_segment_dirs(tmp_path: Path):
     finally:
         await tm.stop()
         await db.close()
+
+
+async def test_preparse_bulk_skips_uploaded_and_reuses_downloaded_without_http_fetches(tmp_path: Path, monkeypatch):
+    from app.config import RuntimeSettings
+    from app.engine import task_manager as tm_mod
+
+    valid_mp4 = mp4_payload()
+    env = EnvSettings(data_dir=tmp_path)
+    env.ensure_dirs()
+    db = Database(env.db_path)
+    await db.connect()
+    repo = Repository(db)
+    events = EventBus()
+    tm = TaskManager(env=env, repo=repo, events=events)
+
+    try:
+        settings = RuntimeSettings(uploader_enabled=False, min_file_size_bytes=32)
+        await repo.save_settings(settings)
+
+        # Seed 3 uploaded videos in ledger (one 2160p, one 1080p, one 720p) + 1 locally downloaded video.
+        for vk, q in (("vkup1", "2160"), ("vkup2", "1080"), ("vkuptmp", "720")):
+            await repo.upsert_video(
+                viewkey=vk,
+                site="pornhub",
+                title=f"Title {vk}",
+                uploader="alice",
+                target_type="model",
+                quality=q,
+                status="uploaded",
+                remote_path=f"gd:Pornhub/alice/{vk}.mp4",
+                video_page_url=f"https://www.pornhub.com/view_video.php?viewkey={vk}",
+            )
+
+        local_dir = env.downloads_dir / "alice"
+        local_dir.mkdir(parents=True, exist_ok=True)
+        local_mp4 = local_dir / "Local Clip [vklocal].mp4"
+        local_mp4.write_bytes(valid_mp4)
+        await repo.upsert_video(
+            viewkey="vklocal",
+            site="pornhub",
+            title="Local Clip",
+            uploader="alice",
+            target_type="model",
+            quality="1080",
+            status="downloaded",
+            local_path=str(local_mp4),
+            file_size=len(valid_mp4),
+            video_page_url="https://www.pornhub.com/view_video.php?viewkey=vklocal",
+        )
+
+        # Stale .mp4.tmp for vkuptmp should be removed during bulk pre-parse skip.
+        stale_tmp_dir = env.temp_dir / "alice"
+        stale_tmp_dir.mkdir(parents=True, exist_ok=True)
+        stale_tmp = stale_tmp_dir / "Old [vkuptmp].mp4.tmp"
+        stale_tmp.write_bytes(b"partial" * 16)
+
+        job = await repo.create_job("target", "alice", {"targets": [{"username": "alice", "target_type": "model"}]})
+        job_id = int(job["id"])
+
+        specs_meta = [
+            ("vkup1", ""),
+            ("vkup2", ""),
+            ("vkuptmp", str(stale_tmp)),
+            ("vklocal", ""),
+            ("vknew", ""),
+        ]
+        item_ids = []
+        parse_specs = {}
+        for idx, (vk, tpath) in enumerate(specs_meta, start=1):
+            page_url = f"https://www.pornhub.com/view_video.php?viewkey={vk}"
+            row = await repo.add_job_item(
+                job_id=job_id,
+                site="pornhub",
+                viewkey=vk,
+                title=vk,
+                uploader="alice",
+                target_type="model",
+                page_url=page_url,
+                download_url="",
+                referer_url=page_url,
+                quality="",
+                status="pending",
+                temp_path=tpath,
+                upload_requested=False,
+            )
+            iid = int(row["id"])
+            item_ids.append(iid)
+            parse_specs[iid] = tm_mod._PendingParseSpec(
+                item_id=iid,
+                page_url=page_url,
+                page_num=1,
+                item_num=idx,
+                default_uploader="alice",
+                default_type="model",
+                uploader_hint=("alice", "model"),
+                site="pornhub",
+            )
+
+        parsed_urls = []
+
+        async def fake_fetch_details(_ctx, entries, *_args, **_kwargs):
+            out = []
+            for url, pnum, inum in entries:
+                parsed_urls.append(url)
+                vk = tm_mod.extract_viewkey_from_url(url) or ""
+                out.append(VideoDetail(
+                    viewkey=vk,
+                    title=f"Parsed {vk}",
+                    page_url=url,
+                    referer_url=url,
+                    download_url=f"https://cdn.example/{vk}.mp4",
+                    quality="1080",
+                    uploader_username="alice",
+                    uploader_type="model",
+                    page_num=pnum,
+                    item_num=inum,
+                ))
+            return out
+
+        async def fake_download_mp4(**kwargs):
+            dest_path = kwargs["download_dir"] / f"{kwargs['viewkey']}.mp4"
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            dest_path.write_bytes(valid_mp4)
+            return DownloadOutcome(success=True, local_path=dest_path, file_size=len(valid_mp4))
+
+        monkeypatch.setattr(tm_mod, "fetch_video_details_batch", fake_fetch_details)
+        monkeypatch.setattr(tm_mod, "download_mp4_with_resume", fake_download_mp4)
+
+        seen_events = []
+        orig_broadcast = events.broadcast
+
+        def capture_broadcast(event_type: str, data: dict) -> None:
+            seen_events.append((event_type, data))
+            orig_broadcast(event_type, data)
+
+        monkeypatch.setattr(events, "broadcast", capture_broadcast)
+
+        async with tm_mod.TaskHttpContext(
+            site="pornhub",
+            cookie_str="",
+            proxy_url=None,
+            concurrency=2,
+            timeout=10.0,
+            max_retries=1,
+            retry_delay_base=0.1,
+            retry_delay_max=0.2,
+            cancel_event=asyncio.Event(),
+        ) as ctx:
+            await tm._run_download_upload_pipeline(
+                job_id,
+                item_ids,
+                settings,
+                ctx,
+                auto_upload=False,
+                redownload=False,
+                parse_specs=parse_specs,
+            )
+
+        # Only the genuinely new video may trigger an HTTP detail parse.
+        assert parsed_urls == ["https://www.pornhub.com/view_video.php?viewkey=vknew"]
+        assert not stale_tmp.exists()
+        assert any(et == "job_items_changed" and data.get("job_id") == job_id for et, data in seen_events)
+
+        rows = await repo.list_job_items(job_id)
+        by_vk = {r["viewkey"]: r for r in rows}
+        assert by_vk["vkup1"]["status"] == "skipped"
+        assert by_vk["vkup2"]["status"] == "skipped"
+        assert by_vk["vkuptmp"]["status"] == "skipped"
+        assert by_vk["vkuptmp"]["temp_path"] == ""
+        assert "清理残留临时文件" in by_vk["vkuptmp"]["error_message"]
+        assert by_vk["vklocal"]["status"] == "skipped"
+        assert by_vk["vknew"]["status"] == "downloaded"
+
+        # Quality upgrade matrix: never skip uploaded 1080p when user explicitly wants 2160p.
+        assert tm_mod._uploaded_ledger_satisfies_request({"status": "uploaded", "quality": "2160"}, {"2160"}) is True
+        assert tm_mod._uploaded_ledger_satisfies_request({"status": "uploaded", "quality": "2160"}, {"2160", "1080"}) is True
+        assert tm_mod._uploaded_ledger_satisfies_request({"status": "uploaded", "quality": "1080"}, {"2160"}) is False
+        assert tm_mod._uploaded_ledger_satisfies_request({"status": "uploaded", "quality": "1080"}, {"2160", "1080"}) is False
+        assert tm_mod._uploaded_ledger_satisfies_request({"status": "uploaded", "quality": ""}, {"1080"}) is False
+        assert tm_mod._uploaded_ledger_satisfies_request({"status": "uploaded", "quality": ""}, None) is True
+
+        # Chunked lookup (>400 keys) must not hit SQLite variable limits.
+        many_keys = [f"vkchunk{i}" for i in range(950)] + ["vkup1"]
+        fetched_videos = await repo.get_videos_by_viewkeys(many_keys)
+        assert [v["viewkey"] for v in fetched_videos] == ["vkup1"]
+        many_ids = list(range(10000, 10950)) + item_ids
+        fetched_items = await repo.get_job_items_by_ids(many_ids)
+        assert set(item_ids).issubset(fetched_items.keys())
+    finally:
+        await tm.stop()
+        await db.close()
