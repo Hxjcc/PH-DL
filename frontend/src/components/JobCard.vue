@@ -760,14 +760,14 @@ async function downloadExportTxt() {
   >
     <!-- Job Header -->
     <div
-      class="px-3.5 sm:px-5 py-3.5 sm:py-4 cursor-pointer select-none"
+      class="px-3 sm:px-5 py-3 sm:py-4 cursor-pointer select-none"
       @pointerenter="schedulePrefetchItems"
       @pointerleave="cancelPrefetchItems"
       @click="toggleExpand"
     >
       <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 sm:gap-3.5">
         <!-- Left: Checkbox + Avatar/Icon + Title & Capsules -->
-        <div class="min-w-0 w-full sm:w-auto sm:flex-1 flex items-start sm:items-center gap-2.5 sm:gap-3.5">
+        <div class="min-w-0 w-full sm:w-auto sm:flex-1 flex items-start sm:items-center gap-2 sm:gap-3.5">
           <div v-if="selectable" class="shrink-0 pt-2 sm:pt-0" @click.stop>
             <Checkbox
               :model-value="selected"
@@ -778,18 +778,18 @@ async function downloadExportTxt() {
           </div>
 
           <!-- Visual Anchor: Creator Avatar / Stack / Category Tile -->
-          <div class="relative w-10 h-10 shrink-0">
+          <div class="relative w-9 h-9 sm:w-10 sm:h-10 shrink-0">
             <!-- Single Creator / Liked -->
             <template v-if="visual.avatars.length === 1">
               <div
                 v-if="visual.avatars[0].isLiked"
-                class="w-10 h-10 rounded-full bg-gradient-to-br from-rose-500 to-pink-600 text-white flex items-center justify-center shadow-xs"
+                class="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-gradient-to-br from-rose-500 to-pink-600 text-white flex items-center justify-center shadow-xs"
               >
                 <Heart class="w-4 h-4 fill-white/95" />
               </div>
               <div
                 v-else-if="visual.avatars[0].isFavorites"
-                class="w-10 h-10 rounded-full bg-gradient-to-br from-red-500 to-rose-600 text-white flex items-center justify-center shadow-xs"
+                class="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-gradient-to-br from-red-500 to-rose-600 text-white flex items-center justify-center shadow-xs"
               >
                 <Bookmark class="w-4 h-4 fill-white/95" />
               </div>
@@ -799,7 +799,7 @@ async function downloadExportTxt() {
                 :alt="visual.avatars[0].name"
                 width="40"
                 height="40"
-                class="w-10 h-10 rounded-full object-cover bg-secondary ring-1 ring-border/70 shadow-2xs"
+                class="w-9 h-9 sm:w-10 sm:h-10 rounded-full object-cover bg-secondary ring-1 ring-border/70 shadow-2xs"
                 decoding="sync"
                 referrerpolicy="no-referrer"
                 @error="markAvatarBroken(visual.avatars[0].avatarUrl)"
@@ -807,7 +807,7 @@ async function downloadExportTxt() {
               <div
                 v-else
                 :class="[
-                  'w-10 h-10 rounded-full bg-gradient-to-br text-white flex items-center justify-center text-xs font-semibold shadow-xs',
+                  'w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-gradient-to-br text-white flex items-center justify-center text-xs font-semibold shadow-xs',
                   avatarGradient(visual.avatars[0].name),
                 ]"
               >
@@ -823,7 +823,7 @@ async function downloadExportTxt() {
 
             <!-- Multi-Creator Avatar Cluster -->
             <template v-else-if="visual.avatars.length > 1">
-              <div class="w-10 h-10 relative">
+              <div class="w-9 h-9 sm:w-10 sm:h-10 relative">
                 <template v-for="(av, idx) in visual.avatars.slice(0, 2)" :key="av.key">
                   <img
                     v-if="isAvatarValid(av)"
@@ -832,7 +832,7 @@ async function downloadExportTxt() {
                     width="24"
                     height="24"
                     :class="[
-                      'w-6 h-6 rounded-full object-cover bg-secondary ring-2 ring-card absolute',
+                      'w-5.5 h-5.5 sm:w-6 sm:h-6 rounded-full object-cover bg-secondary ring-2 ring-card absolute',
                       idx === 0 ? 'top-0 left-0 z-10' : 'bottom-0 right-0',
                     ]"
                     decoding="sync"
@@ -842,7 +842,7 @@ async function downloadExportTxt() {
                   <div
                     v-else
                     :class="[
-                      'w-6 h-6 rounded-full bg-gradient-to-br text-white flex items-center justify-center text-[10px] font-semibold ring-2 ring-card absolute',
+                      'w-5.5 h-5.5 sm:w-6 sm:h-6 rounded-full bg-gradient-to-br text-white flex items-center justify-center text-[10px] font-semibold ring-2 ring-card absolute',
                       avatarGradient(av.name),
                       idx === 0 ? 'top-0 left-0 z-10' : 'bottom-0 right-0',
                     ]"
@@ -856,7 +856,7 @@ async function downloadExportTxt() {
             <!-- Category Icon Tile (URL Batch / Metadata / System) -->
             <div
               v-else
-              :class="['w-10 h-10 rounded-xl flex items-center justify-center', visual.category.iconClass]"
+              :class="['w-9 h-9 sm:w-10 sm:h-10 rounded-xl flex items-center justify-center', visual.category.iconClass]"
             >
               <component :is="categoryIcon" class="w-4 h-4" />
             </div>
@@ -967,6 +967,7 @@ async function downloadExportTxt() {
               v-if="hasExportText"
               variant="outline"
               size="xs"
+              class="h-8 sm:h-7"
               :title="`导出为 ${exportFilename}`"
               :disabled="busyAction"
               @click="downloadExportTxt"
@@ -979,7 +980,7 @@ async function downloadExportTxt() {
               v-if="isActive"
               variant="outline"
               size="xs"
-              class="text-red-600 dark:text-red-400 hover:text-red-600 hover:bg-red-500/10 border-red-500/30"
+              class="h-8 sm:h-7 text-red-600 dark:text-red-400 hover:text-red-600 hover:bg-red-500/10 border-red-500/30"
               :disabled="busyAction || isCancelling"
               @click="handleCancel"
             >
@@ -992,6 +993,7 @@ async function downloadExportTxt() {
               v-if="canRetry"
               variant="outline"
               size="xs"
+              class="h-8 sm:h-7"
               :disabled="busyAction"
               :title="retryButtonTitle"
               @click="handleRetry"
@@ -1012,7 +1014,7 @@ async function downloadExportTxt() {
               >
                 <button
                   type="button"
-                  class="inline-flex items-center justify-center h-7 w-7 rounded-lg text-muted-foreground hover:bg-accent hover:text-red-600 transition-colors cursor-pointer disabled:pointer-events-none disabled:opacity-50"
+                  class="inline-flex items-center justify-center h-8 w-8 sm:h-7 sm:w-7 rounded-lg text-muted-foreground hover:bg-accent hover:text-red-600 transition-colors cursor-pointer disabled:pointer-events-none disabled:opacity-50"
                   title="删除任务记录"
                   :disabled="busyAction"
                 >
@@ -1022,7 +1024,7 @@ async function downloadExportTxt() {
               <button
                 v-else
                 type="button"
-                class="inline-flex items-center justify-center h-7 w-7 rounded-lg text-muted-foreground hover:bg-accent hover:text-red-600 transition-colors cursor-pointer disabled:pointer-events-none disabled:opacity-50"
+                class="inline-flex items-center justify-center h-8 w-8 sm:h-7 sm:w-7 rounded-lg text-muted-foreground hover:bg-accent hover:text-red-600 transition-colors cursor-pointer disabled:pointer-events-none disabled:opacity-50"
                 title="删除任务记录"
                 :disabled="busyAction"
                 @pointerenter="warmDeletePopover"
@@ -1035,7 +1037,7 @@ async function downloadExportTxt() {
 
             <button
               type="button"
-              class="inline-flex items-center justify-center h-7 w-7 rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground transition-colors cursor-pointer"
+              class="inline-flex items-center justify-center h-8 w-8 sm:h-7 sm:w-7 rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground transition-colors cursor-pointer"
               :aria-label="expanded ? '收起任务明细' : '展开任务明细'"
               :aria-expanded="expanded"
               :aria-controls="`job-details-${job.id}`"
@@ -1058,16 +1060,16 @@ async function downloadExportTxt() {
             <Loader2 :class="['w-3 h-3 animate-spin shrink-0 will-change-transform', isCancelling ? 'text-amber-500' : 'text-brand']" />
             <span>{{ isCancelling ? '正在安全停止任务并保留断点与本地文件...' : liveMetrics.phaseText }}</span>
           </span>
-          <div v-if="!isCancelling" class="flex flex-wrap items-center gap-1.5 ml-auto">
+          <div v-if="!isCancelling" class="flex flex-wrap items-center gap-1.5 sm:ml-auto">
             <span
               v-if="schedulerChip"
               :class="[
-                'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[10px] font-medium',
+                'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[10px] font-medium max-w-full',
                 schedulerChip.toneClass,
               ]"
             >
               <span :class="['w-1.5 h-1.5 rounded-full shrink-0', schedulerChip.dotClass]" />
-              {{ schedulerChip.text }}
+              <span class="truncate">{{ schedulerChip.text }}</span>
             </span>
             <span
               v-if="liveMetrics.downloadSpeedBps > 0"
@@ -1123,7 +1125,7 @@ async function downloadExportTxt() {
     >
       <div
         v-if="detailsMounted"
-        class="job-details border-t border-border bg-surface-subtle/50 dark:bg-surface-subtle/25 px-3 sm:px-5 py-3 sm:py-3.5"
+        class="job-details border-t border-border bg-surface-subtle/50 dark:bg-surface-subtle/25 px-2.5 sm:px-5 py-2.5 sm:py-3.5"
         @click="!focused && emit('activate', job.id, true)"
       >
         <div v-if="loadingItems && totalAllItems === 0 && items.length === 0" class="py-5 flex items-center justify-center gap-2 text-xs text-muted-foreground leading-none">
@@ -1165,14 +1167,14 @@ async function downloadExportTxt() {
 
         <div v-else class="space-y-2.5">
           <div v-if="itemFilterPills.length > 1" class="flex flex-wrap items-center justify-between gap-2">
-            <div class="flex items-center gap-1.5 flex-nowrap overflow-x-auto no-scrollbar max-w-full sm:flex-wrap">
+            <div class="flex items-center gap-1.5 flex-nowrap overflow-x-auto no-scrollbar mobile-scroll-fade-r pr-5 sm:pr-0 max-w-full sm:flex-wrap">
               <button
                 v-for="pill in itemFilterPills"
                 :key="pill.value"
                 type="button"
                 :aria-pressed="itemStatusFilter === pill.value"
                 :class="[
-                  'inline-flex items-center gap-1.5 h-6 px-2.5 rounded-full border text-[11px] font-medium shrink-0 transition-colors cursor-pointer select-none tabular-nums',
+                  'inline-flex items-center gap-1.5 h-7 sm:h-6 px-2.5 rounded-full border text-[11px] font-medium shrink-0 transition-colors cursor-pointer select-none tabular-nums',
                   itemStatusFilter === pill.value
                     ? 'border-brand/35 bg-brand/10 dark:bg-brand/15 text-brand'
                     : 'border-border bg-card text-muted-foreground hover:text-foreground hover:border-foreground/20',
@@ -1215,16 +1217,16 @@ async function downloadExportTxt() {
               v-for="(item, idx) in renderedItems"
               :key="item.id"
               :class="[
-                'job-item-row rounded-lg border border-border/80 bg-card px-3 sm:px-3.5 py-2 sm:py-2.5 space-y-1.5 sm:space-y-2 transition-colors hover:border-foreground/20',
+                'job-item-row rounded-lg border border-border/80 bg-card px-2.5 sm:px-3.5 py-2 sm:py-2.5 space-y-1.5 sm:space-y-2 transition-colors hover:border-foreground/20',
                 idx >= 8 && 'cv-deferred-job-item',
               ]"
             >
               <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 sm:gap-2.5">
                 <!-- Left: Index + Status Badge + Title -->
-                <div class="min-w-0 flex-1 flex items-center gap-1.5 sm:gap-2">
+                <div class="min-w-0 flex-1 flex items-start sm:items-center gap-1.5 sm:gap-2">
                   <span
                     :class="[
-                      'shrink-0 text-[11px] font-mono text-muted-foreground/65 tabular-nums',
+                      'shrink-0 text-[11px] font-mono text-muted-foreground/65 tabular-nums pt-0.5 sm:pt-0',
                       itemIndexWidthClass,
                     ]"
                   >
@@ -1234,7 +1236,7 @@ async function downloadExportTxt() {
                     <span :class="['w-1.5 h-1.5 rounded-full shrink-0', itemStatusMeta(item.status).dot]" />
                     {{ itemStatusLabel(item) }}
                   </span>
-                  <span class="text-xs sm:text-[13px] font-medium text-foreground truncate" :title="item.title || item.viewkey">
+                  <span class="text-xs sm:text-[13px] font-medium text-foreground leading-snug line-clamp-2 sm:line-clamp-none sm:truncate" :title="item.title || item.viewkey">
                     {{ item.title || item.viewkey }}
                   </span>
                 </div>
@@ -1243,7 +1245,7 @@ async function downloadExportTxt() {
                 <div class="flex flex-wrap items-center sm:justify-end gap-1.5 shrink-0 text-[11px] tabular-nums pl-5 sm:pl-0">
                   <span
                     v-if="showItemUploader && item.uploader && visibleItemUploaderMap[item.id]"
-                    class="hidden md:inline-flex h-[21px] items-center rounded-full border border-border/80 bg-surface-subtle px-2.5 text-[11px] leading-none text-muted-foreground max-w-36"
+                    class="inline-flex h-[21px] items-center rounded-full border border-border/80 bg-surface-subtle px-2 sm:px-2.5 text-[10px] sm:text-[11px] leading-none text-muted-foreground max-w-28 md:max-w-36"
                     :title="visibleItemUploaderMap[item.id]?.label"
                   >
                     <span v-if="visibleItemUploaderMap[item.id]?.isHandle" class="opacity-65 mr-[1px] shrink-0">@</span>
@@ -1360,7 +1362,7 @@ async function downloadExportTxt() {
                     :href="safeExternalVideoUrl(item.page_url, item.site, item.viewkey)"
                     target="_blank"
                     rel="noopener noreferrer"
-                    class="inline-flex h-6 w-6 ml-auto sm:ml-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground transition-colors"
+                    class="inline-flex h-7 w-7 sm:h-6 sm:w-6 ml-auto sm:ml-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground transition-colors"
                     :title="`打开原视频页 (${item.viewkey || 'PornHub'})`"
                     @click.stop
                   >
@@ -1422,19 +1424,19 @@ async function downloadExportTxt() {
             <span>
               每页 {{ ITEMS_PER_PAGE }} 项 · 第 {{ safeItemPage }} / {{ totalItemPages }} 页
             </span>
-            <div class="flex items-center gap-1">
-              <Button variant="outline" size="xs" :disabled="safeItemPage <= 1" @pointerenter="prefetchItemPage(1)" @click="goItemPage(1)">
+            <div class="flex items-center gap-1.5 sm:gap-1">
+              <Button variant="outline" size="xs" class="hidden sm:inline-flex" :disabled="safeItemPage <= 1" @pointerenter="prefetchItemPage(1)" @click="goItemPage(1)">
                 首页
               </Button>
-              <Button variant="outline" size="xs" :disabled="safeItemPage <= 1" @pointerenter="prefetchItemPage(safeItemPage - 1)" @click="goItemPage(safeItemPage - 1)">
+              <Button variant="outline" size="xs" class="h-8 sm:h-7" :disabled="safeItemPage <= 1" @pointerenter="prefetchItemPage(safeItemPage - 1)" @click="goItemPage(safeItemPage - 1)">
                 <ChevronLeft class="w-3.5 h-3.5" />
                 上一页
               </Button>
-              <Button variant="outline" size="xs" :disabled="safeItemPage >= totalItemPages" @pointerenter="prefetchItemPage(safeItemPage + 1)" @click="goItemPage(safeItemPage + 1)">
+              <Button variant="outline" size="xs" class="h-8 sm:h-7" :disabled="safeItemPage >= totalItemPages" @pointerenter="prefetchItemPage(safeItemPage + 1)" @click="goItemPage(safeItemPage + 1)">
                 下一页
                 <ChevronRight class="w-3.5 h-3.5" />
               </Button>
-              <Button variant="outline" size="xs" :disabled="safeItemPage >= totalItemPages" @pointerenter="prefetchItemPage(totalItemPages)" @click="goItemPage(totalItemPages)">
+              <Button variant="outline" size="xs" class="hidden sm:inline-flex" :disabled="safeItemPage >= totalItemPages" @pointerenter="prefetchItemPage(totalItemPages)" @click="goItemPage(totalItemPages)">
                 末页
               </Button>
             </div>

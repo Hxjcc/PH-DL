@@ -53,9 +53,9 @@ async function submit() {
 <template>
   <div :class="['auth-scene login-scene relative min-h-dvh flex flex-col items-center justify-center bg-background bg-dot-grid px-4 py-8 sm:py-12 overflow-hidden', { 'auth-scene-leaving': authTransition.visible && authTransition.kind === 'login' }]" :inert="authTransition.visible">
     <!-- Top-right theme switcher -->
-    <div class="fixed top-4 right-4 z-10">
+    <div class="fixed top-[max(1rem,env(safe-area-inset-top,0px))] right-[max(1rem,env(safe-area-inset-right,0px))] z-10">
       <ThemeToggleButton
-        size-class="h-8 w-8"
+        size-class="h-9 w-9 sm:h-8 sm:w-8"
         icon-class="w-4 h-4"
         class="bg-card/85 backdrop-blur-sm"
       />
@@ -85,8 +85,9 @@ async function submit() {
               />
               <button
                 type="button"
-                class="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground cursor-pointer"
+                class="absolute right-1 top-1/2 -translate-y-1/2 inline-flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground hover:text-foreground cursor-pointer"
                 tabindex="-1"
+                :aria-label="showPassword ? '隐藏密码' : '显示密码'"
                 @click="showPassword = !showPassword"
               >
                 <EyeOff v-if="showPassword" class="w-4 h-4" />

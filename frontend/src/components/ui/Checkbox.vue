@@ -34,7 +34,7 @@ function toggle() {
     :title="title"
     :class="
       cn(
-        'inline-flex h-4 w-4 shrink-0 align-middle items-center justify-center rounded-[5px] border transition-all duration-150 cursor-pointer active:scale-90 focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-foreground/15 disabled:cursor-not-allowed disabled:opacity-40',
+        'touch-hit inline-flex h-4 w-4 shrink-0 align-middle items-center justify-center rounded-[5px] border transition-all duration-150 cursor-pointer active:scale-90 focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-foreground/15 disabled:cursor-not-allowed disabled:opacity-40',
         modelValue || indeterminate
           ? 'border-primary bg-primary text-primary-foreground shadow-xs'
           : 'border-input bg-card hover:border-foreground/40',

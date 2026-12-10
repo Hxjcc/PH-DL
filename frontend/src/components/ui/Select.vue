@@ -78,7 +78,7 @@ const selectedLabel = computed(() =>
 
 const triggerClass = computed(() =>
   cn(
-    'group relative flex h-9 w-full overflow-hidden select-none items-center justify-between gap-2 whitespace-nowrap rounded-lg border border-input bg-card px-3 py-1 text-sm text-foreground shadow-xs transition-[border-color,box-shadow,background-color] duration-150 hover:border-foreground/20 focus-visible:outline-none focus-visible:border-foreground/35 focus-visible:ring-[3px] focus-visible:ring-foreground/10 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer data-[state=open]:border-brand/35 data-[state=open]:ring-[3px] data-[state=open]:ring-brand/10',
+    'group relative flex h-10 sm:h-9 w-full overflow-hidden select-none items-center justify-between gap-2 whitespace-nowrap rounded-lg border border-input bg-card px-3 py-1 text-sm text-foreground shadow-xs transition-[border-color,box-shadow,background-color] duration-150 hover:border-foreground/20 focus-visible:outline-none focus-visible:border-foreground/35 focus-visible:ring-[3px] focus-visible:ring-foreground/10 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer data-[state=open]:border-brand/35 data-[state=open]:ring-[3px] data-[state=open]:ring-brand/10',
     props.class
   )
 )
@@ -143,7 +143,7 @@ function handleOptionHover(encoded: string, event: PointerEvent) {
             :class="
               cn(
                 'relative flex w-full cursor-pointer select-none items-center rounded-sm outline-none transition-colors duration-100 data-[disabled]:pointer-events-none data-[disabled]:opacity-50 data-[highlighted]:bg-accent data-[highlighted]:text-accent-foreground data-[state=checked]:bg-brand/10 data-[state=checked]:font-medium data-[state=checked]:text-brand',
-                isCompact ? 'py-1.5 pl-2 pr-6 text-xs' : 'py-1.5 pl-2.5 pr-7 text-sm'
+                isCompact ? 'py-2 sm:py-1.5 pl-2.5 sm:pl-2 pr-6 text-xs' : 'py-2 sm:py-1.5 pl-2.5 pr-7 text-sm'
               )
             "
           >

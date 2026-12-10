@@ -784,9 +784,9 @@ async function handleClearTemp() {
   <div class="download-page">
     <!-- Page Heading with tinted brand icon badge -->
     <div class="download-heading flex flex-wrap items-center justify-between gap-2.5 sm:gap-3">
-      <div class="flex items-center gap-3 sm:gap-3.5 min-w-0">
+      <div class="flex items-start sm:items-center gap-3 sm:gap-3.5 min-w-0">
         <div
-          class="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-brand/10 text-brand flex items-center justify-center shrink-0 ring-1 ring-brand/15"
+          class="mt-0.5 sm:mt-0 w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-brand/10 text-brand flex items-center justify-center shrink-0 ring-1 ring-brand/15"
         >
           <Download class="w-4 h-4 sm:w-5 sm:h-5" />
         </div>
@@ -797,7 +797,7 @@ async function handleClearTemp() {
           </p>
         </div>
       </div>
-      <Button variant="outline" size="sm" class="w-full sm:w-auto shrink-0" :disabled="triggeringAuto" @click="triggerQuickAutoUpdate">
+      <Button variant="outline" size="sm" class="w-full sm:w-auto h-9 sm:h-8 shrink-0" :disabled="triggeringAuto" @click="triggerQuickAutoUpdate">
         <RefreshCw :class="['w-3.5 h-3.5', triggeringAuto ? 'animate-spin text-brand' : '']" />
         立即全量追更
       </Button>
@@ -976,7 +976,7 @@ async function handleClearTemp() {
                   </div>
                   <Button
                     variant="outline"
-                    class="subscription-picker text-xs"
+                    class="subscription-picker h-10 sm:h-9 text-xs"
                     :disabled="isSelfCollectionTarget"
                     @click="subsModalOpen = true"
                   >
@@ -1002,7 +1002,7 @@ async function handleClearTemp() {
                         :aria-pressed="isQuickTargetSelected(target)"
                         :title="isQuickTargetSelected(target) ? `点击取消选择 ${targetName(target)}` : `点击加入 ${targetName(target)}（可多选）`"
                         :class="[
-                          'h-[26px] shrink-0 gap-1.5 rounded-full px-2 text-[11px] shadow-none hover:shadow-none',
+                          'h-7 sm:h-[26px] shrink-0 gap-1.5 rounded-full px-2.5 sm:px-2 text-[11px] shadow-none hover:shadow-none',
                           isQuickTargetSelected(target)
                             ? 'border-brand/40 bg-brand/10 text-brand hover:border-brand/40 hover:bg-brand/10'
                             : 'border-border text-muted-foreground hover:text-foreground',
@@ -1087,7 +1087,7 @@ async function handleClearTemp() {
                       v-model="form.urlsText"
                       :rows="5"
                       placeholder="每行粘贴一个视频页链接（支持 PornHub 与 xHamster 混合粘贴）&#10;https://www.pornhub.com/view_video.php?viewkey=...&#10;https://xhamster.com/videos/...-xhOwQIZ"
-                      class="url-textarea font-mono text-xs"
+                      class="url-textarea font-mono text-base sm:text-xs"
                     />
                     <Button
                       variant="outline"
@@ -1196,12 +1196,12 @@ async function handleClearTemp() {
                             从第 1 页扫描至末页
                           </div>
                           <div :class="['mode-panel scope-range', { 'mode-panel-inactive': downloadScope !== 'range' }]" :inert="downloadScope !== 'range'" :aria-hidden="downloadScope !== 'range'">
-                            <Input v-model="pageStart" type="number" :min="1" class="min-w-0 px-2 text-xs" aria-label="起始页码" />
+                            <Input v-model="pageStart" type="number" :min="1" class="min-w-0 px-2 text-base sm:text-xs" aria-label="起始页码" />
                             <span class="text-[11px] text-muted-foreground">至</span>
-                            <Input v-model="pageEnd" type="number" :min="1" class="min-w-0 px-2 text-xs" aria-label="结束页码" />
+                            <Input v-model="pageEnd" type="number" :min="1" class="min-w-0 px-2 text-base sm:text-xs" aria-label="结束页码" />
                           </div>
                           <div :class="['mode-panel scope-specific', { 'mode-panel-inactive': downloadScope !== 'specific' }]" :inert="downloadScope !== 'specific'" :aria-hidden="downloadScope !== 'specific'">
-                            <Input v-model="specificPage" type="number" :min="1" class="min-w-0 px-2 text-xs" title="页码" aria-label="指定视频页码" />
+                            <Input v-model="specificPage" type="number" :min="1" class="min-w-0 px-2 text-base sm:text-xs" title="页码" aria-label="指定视频页码" />
                             <TagsInput
                               v-model="specificPositions"
                               :commit-keys="['Enter', ';', '；']"
@@ -1230,7 +1230,7 @@ async function handleClearTemp() {
                           <Switch v-model="form.group_by_uploader" aria-label="按上传者自动分组" />
                           <span>按上传者</span>
                         </label>
-                        <Input v-model="form.batch_name" :disabled="form.group_by_uploader" placeholder="批次目录名" class="min-w-0 text-xs" aria-label="统一批次目录名" />
+                        <Input v-model="form.batch_name" :disabled="form.group_by_uploader" placeholder="批次目录名" class="min-w-0 text-base sm:text-xs" aria-label="统一批次目录名" />
                       </div>
                     </div>
                   </div>
@@ -1259,7 +1259,7 @@ async function handleClearTemp() {
             <Button
               variant="ghost"
               size="sm"
-              class="text-muted-foreground hover:text-foreground"
+              class="h-9 sm:h-8 text-muted-foreground hover:text-foreground"
               :aria-expanded="showAdvanced"
               aria-controls="download-advanced-filters"
               @click="showAdvanced = !showAdvanced"
@@ -1269,7 +1269,7 @@ async function handleClearTemp() {
               <Badge v-if="activeFilterCount > 0" variant="secondary" class="px-1.5 py-0 text-[10px] tabular-nums">{{ activeFilterCount }}</Badge>
               <ChevronDown :class="['w-3.5 h-3.5 transition-transform', showAdvanced ? 'rotate-180' : '']" />
             </Button>
-            <Button type="submit" size="sm" class="px-5" :disabled="cannotSubmit">
+            <Button type="submit" size="sm" class="h-9 sm:h-8 px-5" :disabled="cannotSubmit">
               <Loader2 v-if="submitting" class="w-3.5 h-3.5 animate-spin" />
               <Play v-else class="w-3.5 h-3.5" />
               {{ form.export_only ? '导出页面链接' : '加入下载队列' }}
@@ -2057,45 +2057,45 @@ async function handleClearTemp() {
 
 @media (max-width: 639px) {
   .download-page {
-    gap: 14px;
+    gap: 12px;
   }
 
   .overview-card {
     min-height: 0;
-    padding: 12px 14px;
+    padding: 10px 12px;
   }
 
   .overview-icon {
-    top: 10px;
-    right: 12px;
-    width: 28px;
-    height: 28px;
+    top: 9px;
+    right: 10px;
+    width: 26px;
+    height: 26px;
   }
 
   .overview-icon :deep(svg) {
-    width: 15px;
-    height: 15px;
+    width: 14px;
+    height: 14px;
   }
 
   .overview-value {
-    margin-top: 6px;
-    font-size: 20px;
-    line-height: 26px;
+    margin-top: 4px;
+    font-size: 18px;
+    line-height: 24px;
   }
 
   .overview-card > p {
-    margin-top: 4px;
+    margin-top: 3px;
     font-size: 11px;
     line-height: 15px;
   }
 
   .download-workspace {
-    gap: 14px;
+    gap: 12px;
   }
 
   .workspace-card-header {
     min-height: 0;
-    padding: 12px 14px;
+    padding: 11px 14px;
     gap: 10px;
   }
 
@@ -2104,12 +2104,34 @@ async function handleClearTemp() {
     padding: 12px 14px;
   }
 
+  .download-options {
+    gap: 12px;
+    padding: 11px 12px;
+  }
+
+  .quality-choices {
+    gap: 6px;
+  }
+
+  .quality-choice {
+    min-height: 30px;
+    padding: 0 10px;
+  }
+
   .preview-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 
   .scope-controls {
-    grid-template-columns: 96px minmax(0, 1fr);
+    grid-template-columns: 98px minmax(0, 1fr);
+  }
+
+  .scope-specific {
+    grid-template-columns: 60px minmax(0, 1fr);
+  }
+
+  .scope-positions :deep(input) {
+    font-size: 16px;
   }
 
   .composer-footer {
@@ -2126,11 +2148,19 @@ async function handleClearTemp() {
     display: none;
   }
 
-  .quick-rail-mask-left,
-  .quick-rail-mask-right,
+  .quick-rail-mask-right {
+    -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 22px), transparent 100%);
+    mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 22px), transparent 100%);
+  }
+
+  .quick-rail-mask-left {
+    -webkit-mask-image: linear-gradient(to right, transparent 0, #000 22px, #000 100%);
+    mask-image: linear-gradient(to right, transparent 0, #000 22px, #000 100%);
+  }
+
   .quick-rail-mask-both {
-    -webkit-mask-image: none;
-    mask-image: none;
+    -webkit-mask-image: linear-gradient(to right, transparent 0, #000 22px, #000 calc(100% - 22px), transparent 100%);
+    mask-image: linear-gradient(to right, transparent 0, #000 22px, #000 calc(100% - 22px), transparent 100%);
   }
 }
 

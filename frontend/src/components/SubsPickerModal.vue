@@ -421,7 +421,7 @@ function confirm() {
         {{ error }}<span v-if="items.length">，当前保留上次获取的订阅。</span>
       </div>
 
-      <div :class="['min-h-[180px] overflow-y-auto pr-1', showBaselineOption && initBaseline ? 'max-h-[min(28vh,240px)]' : 'max-h-[min(42vh,340px)]']">
+      <div :class="['min-h-[180px] overflow-y-auto overscroll-contain pr-1', showBaselineOption && initBaseline ? 'max-h-[min(32dvh,240px)]' : 'max-h-[min(44dvh,340px)]']">
         <div v-if="loading && items.length === 0" class="flex min-h-[180px] flex-col items-center justify-center gap-3 text-xs text-muted-foreground" role="status">
           <Spinner class="w-7 h-7 text-foreground" />
           <span>正在获取订阅列表...</span>

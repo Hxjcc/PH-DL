@@ -269,10 +269,10 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="space-y-4 sm:space-y-5">
-    <div class="flex flex-wrap items-center justify-between gap-3 sm:gap-4">
-      <div class="flex items-center gap-3 sm:gap-3.5 min-w-0">
+    <div class="flex items-start sm:items-center justify-between gap-2.5 sm:gap-4">
+      <div class="flex items-start sm:items-center gap-3 sm:gap-3.5 min-w-0">
         <div
-          class="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-brand/10 text-brand flex items-center justify-center shrink-0 ring-1 ring-brand/15"
+          class="mt-0.5 sm:mt-0 w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-brand/10 text-brand flex items-center justify-center shrink-0 ring-1 ring-brand/15"
         >
           <ListChecks class="w-4 h-4 sm:w-5 sm:h-5" />
         </div>
@@ -283,11 +283,11 @@ onBeforeUnmount(() => {
           </p>
         </div>
       </div>
-      <div class="flex items-center gap-2">
-        <Badge v-if="activeJobCount > 0" variant="secondary" class="h-7 px-2.5 tabular-nums">
+      <div class="flex items-center gap-1.5 sm:gap-2 shrink-0">
+        <Badge v-if="activeJobCount > 0" variant="secondary" class="hidden sm:inline-flex h-7 px-2.5 tabular-nums">
           运行/排队 {{ activeJobCount }}
         </Badge>
-        <Button variant="outline" size="sm" :disabled="refreshing" @click="handleRefreshJobs">
+        <Button variant="outline" size="sm" class="h-9 sm:h-8 px-2.5 sm:px-3" :disabled="refreshing" @click="handleRefreshJobs">
           <RefreshCw :class="['w-3.5 h-3.5', refreshing ? 'animate-spin text-brand' : '']" />
           刷新
         </Button>
@@ -295,10 +295,10 @@ onBeforeUnmount(() => {
     </div>
 
     <Card>
-      <div class="px-3.5 sm:px-5 py-3 sm:py-3.5 border-b border-border bg-surface-subtle rounded-t-[calc(var(--radius-2xl)-1px)] flex flex-col sm:flex-row sm:flex-wrap sm:items-center sm:justify-between gap-2.5 sm:gap-3 min-h-[56px]">
+      <div class="px-3 sm:px-5 py-2.5 sm:py-3.5 border-b border-border bg-surface-subtle rounded-t-[calc(var(--radius-2xl)-1px)] flex flex-col sm:flex-row sm:flex-wrap sm:items-center sm:justify-between gap-2.5 sm:gap-3 min-h-[56px]">
         <div class="flex flex-wrap items-center gap-2 min-w-0">
           <!-- Category Filter Pills -->
-          <div class="flex items-center gap-1.5 flex-nowrap overflow-x-auto no-scrollbar max-w-full sm:flex-wrap">
+          <div class="flex items-center gap-1.5 flex-nowrap overflow-x-auto no-scrollbar mobile-scroll-fade-r pr-5 sm:pr-0 max-w-full sm:flex-wrap">
             <Button
               v-for="pill in categoryPills"
               :key="pill.value"
@@ -306,7 +306,7 @@ onBeforeUnmount(() => {
               size="xs"
               :aria-pressed="categoryFilter === pill.value"
               :class="[
-                'h-7 px-2.5 rounded-full text-xs gap-1.5 shrink-0 shadow-none hover:shadow-none',
+                'h-8 sm:h-7 px-2.5 rounded-full text-xs gap-1.5 shrink-0 shadow-none hover:shadow-none',
                 categoryFilter === pill.value
                   ? 'border-brand/35 bg-brand/10 dark:bg-brand/15 text-brand hover:bg-brand/10 hover:border-brand/35 dark:hover:bg-brand/15'
                   : 'border-border bg-card text-muted-foreground hover:text-foreground',
@@ -398,7 +398,7 @@ onBeforeUnmount(() => {
         </p>
       </div>
 
-      <div v-else class="jobs-list p-2.5 sm:p-4 space-y-2.5 sm:space-y-3 bg-background rounded-b-[calc(var(--radius-2xl)-1px)]">
+      <div v-else class="jobs-list p-1.5 sm:p-4 space-y-2 sm:space-y-3 bg-background rounded-b-[calc(var(--radius-2xl)-1px)]">
         <JobCard
           v-for="job in visibleJobs"
           :id="`job-${job.id}`"

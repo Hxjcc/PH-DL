@@ -985,9 +985,9 @@ async function handleDelete(t: TargetRecord) {
   <div class="space-y-4 sm:space-y-6">
     <!-- Page Header with tinted section icon -->
     <div class="flex flex-wrap items-center justify-between gap-3 sm:gap-4">
-      <div class="flex items-center gap-3 sm:gap-3.5 min-w-0">
+      <div class="flex items-start sm:items-center gap-3 sm:gap-3.5 min-w-0">
         <div
-          class="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-brand/10 text-brand flex items-center justify-center shrink-0 ring-1 ring-brand/15"
+          class="mt-0.5 sm:mt-0 w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-brand/10 text-brand flex items-center justify-center shrink-0 ring-1 ring-brand/15"
         >
           <RefreshCw class="w-4 h-4 sm:w-5 sm:h-5" />
         </div>
@@ -1000,11 +1000,11 @@ async function handleDelete(t: TargetRecord) {
       </div>
 
       <div class="grid grid-cols-2 w-full sm:flex sm:w-auto sm:flex-wrap items-center gap-2">
-        <Button variant="outline" size="sm" class="w-full sm:w-auto" @click="triggerUpdate(null, false)">
+        <Button variant="outline" size="sm" class="w-full sm:w-auto h-9 sm:h-8" @click="triggerUpdate(null, false)">
           <Eye class="w-3.5 h-3.5" />
           仅检查更新
         </Button>
-        <Button size="sm" class="w-full sm:w-auto" @click="triggerUpdate(null, true)">
+        <Button size="sm" class="w-full sm:w-auto h-9 sm:h-8" @click="triggerUpdate(null, true)">
           <Play class="w-3.5 h-3.5" />
           立即全量追更
         </Button>
@@ -1012,7 +1012,7 @@ async function handleDelete(t: TargetRecord) {
     </div>
 
     <!-- Compact Schedule Strip -->
-    <Card class="px-3.5 sm:px-5 py-3.5 sm:py-4 flex flex-wrap items-center justify-between gap-3 sm:gap-4">
+    <Card class="px-3.5 sm:px-5 py-3 sm:py-4 flex flex-wrap items-center justify-between gap-3 sm:gap-4">
       <div class="flex flex-wrap items-center gap-2.5 sm:gap-3.5">
         <div class="inline-flex items-center gap-2 text-sm font-medium text-foreground">
           <span class="w-7 h-7 rounded-lg bg-brand/10 text-brand flex items-center justify-center shrink-0">
@@ -1025,7 +1025,7 @@ async function handleDelete(t: TargetRecord) {
           v-model="schedule.time"
           type="time"
           :disabled="!schedule.enabled"
-          class="h-8 rounded-lg border border-input bg-background px-2.5 text-xs text-foreground tabular-nums shadow-xs transition-all duration-150 hover:border-foreground/20 focus:outline-none focus:border-foreground/35 focus:ring-[3px] focus:ring-foreground/10 disabled:opacity-50"
+          class="h-9 sm:h-8 rounded-lg border border-input bg-background px-2.5 text-base sm:text-xs text-foreground tabular-nums shadow-xs transition-all duration-150 hover:border-foreground/20 focus:outline-none focus:border-foreground/35 focus:ring-[3px] focus:ring-foreground/10 disabled:opacity-50"
           @change="saveSchedule"
         />
         <span class="text-xs text-muted-foreground">
@@ -1042,11 +1042,11 @@ async function handleDelete(t: TargetRecord) {
       </div>
 
       <div class="grid grid-cols-2 w-full sm:flex sm:w-auto items-center gap-2">
-        <Button variant="outline" size="sm" class="w-full sm:w-auto" @click="subsModalOpen = true">
+        <Button variant="outline" size="sm" class="w-full sm:w-auto h-9 sm:h-8" @click="subsModalOpen = true">
           <Users class="w-3.5 h-3.5" />
           从订阅导入
         </Button>
-        <Button variant="outline" size="sm" class="w-full sm:w-auto" @click="addModalOpen = true">
+        <Button variant="outline" size="sm" class="w-full sm:w-auto h-9 sm:h-8" @click="addModalOpen = true">
           <Plus class="w-3.5 h-3.5" />
           添加目标
         </Button>
@@ -1057,7 +1057,7 @@ async function handleDelete(t: TargetRecord) {
     <div class="space-y-3 sm:space-y-4">
       <div class="flex flex-col sm:flex-row sm:flex-wrap sm:items-center sm:justify-between gap-2.5 sm:gap-3">
         <!-- Pill Filter Strip -->
-        <div class="flex items-center gap-1.5 flex-nowrap overflow-x-auto no-scrollbar max-w-full sm:flex-wrap" role="group" aria-label="按目标状态筛选">
+        <div class="flex items-center gap-1.5 flex-nowrap overflow-x-auto no-scrollbar mobile-scroll-fade-r pr-5 sm:pr-0 max-w-full sm:flex-wrap" role="group" aria-label="按目标状态筛选">
           <Button
             v-for="pill in statusPills"
             :key="pill.value"
@@ -1093,50 +1093,58 @@ async function handleDelete(t: TargetRecord) {
             :options="siteFilterTabs"
             aria-label="按站点筛选"
             size="sm"
+            class="hidden sm:inline-flex h-8"
+          />
+        </div>
+
+        <!-- Mobile Site Filter + View Toggle Row -->
+        <div class="flex sm:hidden items-center justify-between gap-2">
+          <SegmentedControl
+            v-model="siteFilter"
+            :options="siteFilterTabs"
+            aria-label="按站点筛选"
+            size="sm"
             class="h-8"
           />
+          <div class="inline-flex items-center rounded-lg border border-border bg-card p-0.5 shrink-0" role="group" aria-label="目标视图">
+            <Button
+              variant="ghost"
+              size="icon"
+              :aria-pressed="viewMode === 'grid'"
+              :class="[
+                'h-7 w-7 rounded-md',
+                viewMode === 'grid'
+                  ? 'bg-brand/12 text-brand hover:bg-brand/12'
+                  : 'text-muted-foreground hover:text-foreground',
+              ]"
+              title="卡片视图"
+              @click="setViewMode('grid')"
+            >
+              <LayoutGrid class="w-3.5 h-3.5" />
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon"
+              :aria-pressed="viewMode === 'table'"
+              :class="[
+                'h-7 w-7 rounded-md',
+                viewMode === 'table'
+                  ? 'bg-brand/12 text-brand hover:bg-brand/12'
+                  : 'text-muted-foreground hover:text-foreground',
+              ]"
+              title="列表视图"
+              @click="setViewMode('table')"
+            >
+              <List class="w-3.5 h-3.5" />
+            </Button>
+          </div>
         </div>
 
         <!-- Search + Sort + Page Size + View Mode Switcher -->
         <div class="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2 w-full sm:w-auto">
-          <div class="flex items-center gap-2 w-full sm:w-auto">
-            <div class="relative flex-1 sm:w-56">
-              <Search class="w-3.5 h-3.5 text-muted-foreground absolute left-3 top-1/2 -translate-y-1/2" />
-              <Input v-model="search" placeholder="搜索监控目标..." class="pl-8 rounded-full" />
-            </div>
-
-            <div class="inline-flex sm:hidden items-center rounded-lg border border-border bg-card p-0.5 shrink-0" role="group" aria-label="目标视图">
-              <Button
-                variant="ghost"
-                size="icon"
-                :aria-pressed="viewMode === 'grid'"
-                :class="[
-                  'h-7 w-7 rounded-md',
-                  viewMode === 'grid'
-                    ? 'bg-brand/12 text-brand hover:bg-brand/12'
-                    : 'text-muted-foreground hover:text-foreground',
-                ]"
-                title="卡片视图"
-                @click="setViewMode('grid')"
-              >
-                <LayoutGrid class="w-3.5 h-3.5" />
-              </Button>
-              <Button
-                variant="ghost"
-                size="icon"
-                :aria-pressed="viewMode === 'table'"
-                :class="[
-                  'h-7 w-7 rounded-md',
-                  viewMode === 'table'
-                    ? 'bg-brand/12 text-brand hover:bg-brand/12'
-                    : 'text-muted-foreground hover:text-foreground',
-                ]"
-                title="列表视图"
-                @click="setViewMode('table')"
-              >
-                <List class="w-3.5 h-3.5" />
-              </Button>
-            </div>
+          <div class="relative w-full sm:w-56">
+            <Search class="w-3.5 h-3.5 text-muted-foreground absolute left-3 top-1/2 -translate-y-1/2" />
+            <Input v-model="search" placeholder="搜索监控目标..." class="pl-8 rounded-full" />
           </div>
 
           <div class="grid grid-cols-2 gap-2 sm:flex sm:items-center">
@@ -1144,14 +1152,14 @@ async function handleDelete(t: TargetRecord) {
               :model-value="sortBy"
               :options="TARGET_SORT_OPTIONS"
               aria-label="排序方式"
-              class="h-9 w-full sm:w-32 text-xs"
+              class="h-10 sm:h-9 w-full sm:w-32 text-xs"
               @update:model-value="setSortBy"
             />
             <Select
               :model-value="pageSize"
               :options="targetPageSizeOptions"
               aria-label="每页显示数量"
-              class="h-9 w-full sm:w-28 text-xs"
+              class="h-10 sm:h-9 w-full sm:w-28 text-xs"
               @update:model-value="setPageSize"
             />
 
@@ -1233,12 +1241,12 @@ async function handleDelete(t: TargetRecord) {
           v-for="(t, idx) in pagedTargets"
           :key="t.id"
           :class="[
-            'group p-4 sm:p-5 flex flex-col justify-between gap-3 sm:gap-4 transition-all duration-200 hover:border-brand/35',
+            'group p-3.5 sm:p-5 flex flex-col justify-between gap-3 sm:gap-4 transition-all duration-200 hover:border-brand/35',
             isDeferredTargetCard(idx) && 'cv-deferred-target-card',
           ]"
         >
           <!-- Card Top Row: Status Pill + Enable Switch -->
-          <div class="space-y-4">
+          <div class="space-y-3 sm:space-y-4">
             <div class="flex items-center justify-between gap-2">
               <span
                 v-if="t.last_error"
@@ -1346,11 +1354,11 @@ async function handleDelete(t: TargetRecord) {
               </span>
             </div>
 
-            <div class="inline-flex items-center gap-0.5 sm:gap-1 shrink-0 ml-auto">
+            <div class="inline-flex items-center gap-1 shrink-0 ml-auto">
               <Button
                 variant="ghost"
                 size="icon"
-                class="h-7 w-7 text-muted-foreground hover:text-brand hover:bg-brand/10"
+                class="h-8 w-8 sm:h-7 sm:w-7 text-muted-foreground hover:text-brand hover:bg-brand/10"
                 title="立即检查并下载此目标新视频"
                 @click="triggerUpdate([t.id], true)"
               >
@@ -1359,7 +1367,7 @@ async function handleDelete(t: TargetRecord) {
               <Button
                 variant="ghost"
                 size="icon"
-                class="h-7 w-7 text-muted-foreground hover:text-foreground"
+                class="h-8 w-8 sm:h-7 sm:w-7 text-muted-foreground hover:text-foreground"
                 title="编辑目标属性与画质偏好"
                 @click="openEditDialog(t)"
               >
@@ -1368,7 +1376,7 @@ async function handleDelete(t: TargetRecord) {
               <Button
                 variant="ghost"
                 size="icon"
-                class="h-7 w-7 text-muted-foreground hover:text-foreground"
+                class="h-8 w-8 sm:h-7 sm:w-7 text-muted-foreground hover:text-foreground"
                 title="初始化基线（选择扫描范围，跳过已有视频）"
                 @click="openBaselineDialog(t)"
               >
@@ -1379,7 +1387,7 @@ async function handleDelete(t: TargetRecord) {
                 :href="buildTargetProfileVideosUrl(t)"
                 target="_blank"
                 rel="noopener noreferrer"
-                class="inline-flex items-center justify-center h-7 w-7 rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground transition-colors"
+                class="inline-flex items-center justify-center h-8 w-8 sm:h-7 sm:w-7 rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground transition-colors"
                 :title="`打开 ${targetDisplayName(t)} 视频主页`"
               >
                 <ExternalLink class="w-3.5 h-3.5" />
@@ -1393,7 +1401,7 @@ async function handleDelete(t: TargetRecord) {
                 <Button
                   variant="ghost"
                   size="icon"
-                  class="h-7 w-7 text-muted-foreground hover:text-red-500 hover:bg-red-500/10"
+                  class="h-8 w-8 sm:h-7 sm:w-7 text-muted-foreground hover:text-red-500 hover:bg-red-500/10"
                   title="移除目标"
                 >
                   <Trash2 class="w-3.5 h-3.5" />
@@ -1404,9 +1412,90 @@ async function handleDelete(t: TargetRecord) {
         </Card>
       </div>
 
-      <!-- Compact Table View (Optional Toggle) -->
+      <!-- Compact Table / Mobile Dense List View (Optional Toggle) -->
       <Card v-else class="overflow-hidden">
-        <div class="overflow-x-auto">
+        <!-- Mobile Dense List (< md) -->
+        <div class="md:hidden divide-y divide-border">
+          <div
+            v-for="(t, idx) in pagedTargets"
+            :key="`m-${t.id}`"
+            :class="['px-3 py-2.5 flex items-center gap-2.5', isDeferredTargetCard(idx) && 'cv-deferred-target-card']"
+          >
+            <img
+              v-if="t.avatar_url"
+              :src="t.avatar_url"
+              :alt="targetDisplayName(t)"
+              width="36"
+              height="36"
+              class="w-9 h-9 rounded-full object-cover shrink-0 bg-secondary ring-1 ring-border/60"
+              :loading="isDeferredTargetCard(idx) ? 'lazy' : 'eager'"
+              :decoding="isDeferredTargetCard(idx) ? 'async' : 'sync'"
+              referrerpolicy="no-referrer"
+              @error="handleAvatarError(t)"
+            />
+            <div
+              v-else
+              :class="[
+                'w-9 h-9 rounded-full bg-gradient-to-br text-white flex items-center justify-center font-semibold text-xs shrink-0',
+                avatarGradient(targetDisplayName(t)),
+              ]"
+            >
+              <Heart v-if="t.target_type === 'liked'" class="w-3.5 h-3.5 fill-white/90" />
+              <Bookmark v-else-if="t.site === 'xhamster' && t.target_type === 'favorites'" class="w-3.5 h-3.5 fill-white/90" />
+              <span v-else>{{ targetInitial(t) }}</span>
+            </div>
+
+            <div class="min-w-0 flex-1">
+              <div class="flex items-center gap-1.5 min-w-0">
+                <span class="text-sm font-medium text-foreground truncate">{{ targetDisplayName(t) }}</span>
+                <span
+                  v-if="targetTodayNewCount(t) > 0"
+                  class="inline-flex items-center rounded-full bg-emerald-500/12 px-1.5 py-0 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400 shrink-0 tabular-nums"
+                >
+                  +{{ targetTodayNewCount(t) }}
+                </span>
+              </div>
+              <div class="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground tabular-nums">
+                <SiteBadge :site="t.site" size="xs" />
+                <button
+                  type="button"
+                  class="inline-flex items-center gap-0.5 text-muted-foreground hover:text-foreground cursor-pointer"
+                  @click="openTargetHistory(t)"
+                >
+                  <Film class="w-3 h-3 opacity-75 shrink-0" />
+                  <span>{{ targetVideoCount(t) }}</span>
+                </button>
+                <span v-if="t.last_error" class="text-red-500 truncate">异常</span>
+                <span v-else class="truncate">{{ formatDateTime(t.last_checked_at).slice(5) }}</span>
+              </div>
+            </div>
+
+            <div class="flex items-center gap-1 shrink-0">
+              <Button
+                variant="ghost"
+                size="icon"
+                class="h-8 w-8 text-muted-foreground hover:text-brand hover:bg-brand/10"
+                title="立即检查并下载此目标新视频"
+                @click="triggerUpdate([t.id], true)"
+              >
+                <RefreshCw :class="['w-3.5 h-3.5', updatingTargetId === t.id ? 'animate-spin text-brand' : '']" />
+              </Button>
+              <Button
+                variant="ghost"
+                size="icon"
+                class="h-8 w-8 text-muted-foreground hover:text-foreground"
+                title="编辑目标属性与画质偏好"
+                @click="openEditDialog(t)"
+              >
+                <Pencil class="w-3.5 h-3.5" />
+              </Button>
+              <Switch :model-value="Boolean(t.enabled)" @update:model-value="toggleEnabled(t, $event)" />
+            </div>
+          </div>
+        </div>
+
+        <!-- Desktop Table (>= md) -->
+        <div class="hidden md:block overflow-x-auto">
           <table class="w-full min-w-[720px] text-left text-sm">
             <thead>
               <tr class="border-b border-border bg-surface-subtle text-xs font-medium text-muted-foreground whitespace-nowrap">
@@ -1567,6 +1656,7 @@ async function handleDelete(t: TargetRecord) {
           <Button
             variant="outline"
             size="xs"
+            class="h-8 sm:h-7"
             :disabled="currentPage <= 1"
             @pointerenter="warmTargetPageAvatars(currentPage - 1)"
             @click="goTargetPage(currentPage - 1)"
@@ -1577,6 +1667,7 @@ async function handleDelete(t: TargetRecord) {
           <Button
             variant="outline"
             size="xs"
+            class="h-8 sm:h-7"
             :disabled="currentPage >= totalPages"
             @pointerenter="warmTargetPageAvatars(currentPage + 1)"
             @click="goTargetPage(currentPage + 1)"
@@ -1767,7 +1858,7 @@ async function handleDelete(t: TargetRecord) {
               {{ q }}p
             </Button>
           </div>
-          <Input v-model="editForm.preferred_quality" placeholder="例如 2160,1440,1080（留空则继承系统默认）" class="font-mono text-xs" />
+          <Input v-model="editForm.preferred_quality" placeholder="例如 2160,1440,1080（留空则继承系统默认）" class="font-mono text-base sm:text-xs" />
         </div>
       </form>
       <template #footer>

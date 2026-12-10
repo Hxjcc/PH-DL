@@ -116,6 +116,23 @@
   html {
     overflow-y: auto;
     -webkit-tap-highlight-color: transparent;
+    scroll-padding-top: calc(3.5rem + env(safe-area-inset-top, 0px));
+  }
+
+  @media (max-width: 767px) {
+    html {
+      scroll-padding-bottom: calc(4.75rem + env(safe-area-inset-bottom, 0px));
+    }
+  }
+
+  h1,
+  h2,
+  h3 {
+    text-wrap: balance;
+  }
+
+  p {
+    text-wrap: pretty;
   }
 
   @media (min-width: 768px) {
@@ -263,17 +280,22 @@
   display: none;
 }
 
-@keyframes drawer-slide-in {
-  from {
-    transform: translateX(-100%);
-  }
-  to {
-    transform: translateX(0);
+@media (max-width: 639px) {
+  .mobile-scroll-fade-r {
+    -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 20px), transparent 100%);
+    mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 20px), transparent 100%);
   }
 }
 
-.animate-drawer-in {
-  animation: drawer-slide-in 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+@media (pointer: coarse) {
+  .touch-hit {
+    position: relative;
+  }
+  .touch-hit::after {
+    content: '';
+    position: absolute;
+    inset: -7px;
+  }
 }
 
 /* Smooth circular View Transition for Light / Dark theme switching */
@@ -475,5 +497,5 @@ html.theme-fallback-transition * {
     animation: none !important;
     transition: none !important;
   }
-  .auth-scene, .login-scene, .animate-drawer-in { animation: none; transition: none; }
+  .auth-scene, .login-scene { animation: none; transition: none; }
 }

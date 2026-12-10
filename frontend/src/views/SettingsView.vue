@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { getErrorMessage } from '../utils/errors'
-import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { onViewActivated, onViewDeactivated } from '../composables/useViewActivation'
 import { useRoute, useRouter, type LocationQuery } from 'vue-router'
 import {
@@ -216,11 +216,23 @@ const route = useRoute()
 const router = useRouter()
 const store = useAppStore()
 const activeTab = ref(resolveSettingsTab(route.query.tab))
+const tabsScrollerRef = ref<HTMLElement | null>(null)
 const loading = ref(false)
 const saving = ref(false)
 const busyTool = ref('')
 const form = ref(cloneSettings(store.settingsCache))
 const savedSnapshot = shallowRef(cloneSettings(store.settingsCache))
+const hasUnsavedChanges = computed(() => {
+  if (!form.value || !savedSnapshot.value) return false
+  return Object.keys(settingsPatch(form.value, savedSnapshot.value)).length > 0
+})
+
+watch(activeTab, () => {
+  nextTick(() => {
+    const activeEl = tabsScrollerRef.value?.querySelector<HTMLElement>('[data-state="active"]')
+    activeEl?.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' })
+  })
+})
 const pasteCookie = ref('')
 const pasteXhCookie = ref('')
 const phAuthMode = ref(
@@ -817,9 +829,9 @@ async function handleTestNotify() {
   <div class="space-y-4 sm:space-y-6">
     <!-- Page Header -->
     <div class="flex flex-wrap items-center justify-between gap-3 sm:gap-4">
-      <div class="flex items-center gap-3 sm:gap-3.5 min-w-0">
+      <div class="flex items-start sm:items-center gap-3 sm:gap-3.5 min-w-0">
         <div
-          class="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-brand/10 text-brand flex items-center justify-center shrink-0 ring-1 ring-brand/15"
+          class="mt-0.5 sm:mt-0 w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-brand/10 text-brand flex items-center justify-center shrink-0 ring-1 ring-brand/15"
         >
           <Settings class="w-4 h-4 sm:w-5 sm:h-5" />
         </div>
@@ -830,7 +842,7 @@ async function handleTestNotify() {
           </p>
         </div>
       </div>
-      <Button size="sm" class="w-full sm:w-auto" :disabled="saving || !form" @click="saveAll">
+      <Button size="sm" class="w-full sm:w-auto h-9 sm:h-8" :disabled="saving || !form" @click="saveAll">
         <Loader2 v-if="saving" class="w-3.5 h-3.5 animate-spin" />
         <Save v-else class="w-3.5 h-3.5" />
         {{ saving ? '保存中...' : '保存全部设置' }}
@@ -846,7 +858,10 @@ async function handleTestNotify() {
     </div>
 
     <template v-else>
-      <div class="overflow-x-auto no-scrollbar -mx-3.5 px-3.5 sm:mx-0 sm:px-0 pb-0.5">
+      <div
+        ref="tabsScrollerRef"
+        class="overflow-x-auto no-scrollbar mobile-scroll-fade-r -mx-3.5 px-3.5 pr-6 sm:mx-0 sm:px-0 sm:pr-0 pb-0.5"
+      >
         <Tabs v-model="activeTab" :items="tabs" />
       </div>
 
@@ -928,19 +943,20 @@ async function handleTestNotify() {
               v-model="pasteCookie"
               :rows="3"
               placeholder="粘贴从 pornhub.com 浏览器请求头复制的 Cookie 字符串..."
-              class="font-mono text-xs"
+              class="font-mono text-base sm:text-xs"
             />
             <div class="flex flex-wrap items-center justify-between gap-3">
-              <div class="flex items-center gap-2 min-w-0">
+              <div class="flex items-center gap-2 min-w-0 w-full sm:w-auto">
                 <label class="text-xs text-muted-foreground shrink-0">已登录用户名</label>
                 <Input
                   v-model="form.ph_logged_in_username"
                   placeholder="测活后自动识别（可选）"
-                  class="h-8 w-48 text-xs"
+                  class="h-9 sm:h-8 flex-1 sm:flex-none sm:w-48 text-base sm:text-xs"
                 />
               </div>
               <Button
                 size="sm"
+                class="w-full sm:w-auto h-9 sm:h-8"
                 :disabled="!pasteCookie.trim() || busyTool !== ''"
                 @click="handleImportCookie"
               >
@@ -1027,7 +1043,7 @@ async function handleTestNotify() {
               v-model="pasteXhCookie"
               :rows="3"
               placeholder="粘贴从 xhamster.com 浏览器请求头复制的 Cookie 字符串..."
-              class="font-mono text-xs"
+              class="font-mono text-base sm:text-xs"
             />
             <div class="flex flex-wrap items-center justify-between gap-3">
               <span v-if="form.xh_logged_in_username" class="text-xs text-muted-foreground">
@@ -1038,6 +1054,7 @@ async function handleTestNotify() {
               </span>
               <Button
                 size="sm"
+                class="w-full sm:w-auto h-9 sm:h-8"
                 :disabled="!pasteXhCookie.trim() || busyTool !== ''"
                 @click="handleImportXhCookie"
               >
@@ -1274,11 +1291,11 @@ async function handleTestNotify() {
             </div>
           </div>
 
-          <div class="flex items-center gap-2 sm:ml-auto">
+          <div class="grid grid-cols-2 w-full sm:flex sm:w-auto items-center gap-2 sm:ml-auto">
             <Button
               variant="outline"
               size="xs"
-              class="h-8"
+              class="h-9 sm:h-8 w-full sm:w-auto"
               title="重新扫描 rclone.conf"
               :disabled="remotesPending"
               @click="loadRcloneRemotes({ force: true })"
@@ -1286,7 +1303,7 @@ async function handleTestNotify() {
               <RefreshCw :class="['w-3.5 h-3.5', remotesPending ? 'animate-spin' : '']" />
               扫描配置
             </Button>
-            <Button variant="outline" size="xs" class="h-8" :disabled="busyTool !== ''" @click="handleTestRclone">
+            <Button variant="outline" size="xs" class="h-9 sm:h-8 w-full sm:w-auto" :disabled="busyTool !== ''" @click="handleTestRclone">
               <PlugZap class="w-3.5 h-3.5" />
               测试连接
             </Button>
@@ -1481,7 +1498,7 @@ async function handleTestNotify() {
               <Input
                 v-model="form.rclone_extra_flags"
                 placeholder="如 --onedrive-chunk-size=60M 或 --s3-chunk-size=32Mi --s3-upload-concurrency=4"
-                class="font-mono text-xs"
+                class="font-mono text-base sm:text-xs"
               />
             </div>
             <p class="text-[11px] text-muted-foreground">
@@ -1551,7 +1568,7 @@ async function handleTestNotify() {
                 <div class="text-xs text-muted-foreground mt-0.5">每次自动追更结束后推送新增与上传汇总</div>
               </div>
             </div>
-            <Button variant="outline" size="sm" :disabled="busyTool !== ''" @click="handleTestNotify">
+            <Button variant="outline" size="sm" class="w-full sm:w-auto h-9 sm:h-8" :disabled="busyTool !== ''" @click="handleTestNotify">
               <Send class="w-3.5 h-3.5" />
               发送测试通知
             </Button>
@@ -1579,7 +1596,7 @@ async function handleTestNotify() {
               当目标站点改版 DOM 结构时，可在此热更新选择器规则而无需重新构建镜像；多项以英文逗号分隔
             </p>
           </div>
-          <Button variant="outline" size="sm" @click="resetSelectorsToDefault">
+          <Button variant="outline" size="sm" class="w-full sm:w-auto h-9 sm:h-8" @click="resetSelectorsToDefault">
             <RotateCcw class="w-3.5 h-3.5" />
             恢复默认选择器
           </Button>
@@ -1591,10 +1608,25 @@ async function handleTestNotify() {
               <label class="text-xs font-medium text-foreground">{{ field.label }}</label>
               <span class="font-mono text-[10px] text-muted-foreground">{{ field.key }}</span>
             </div>
-            <Input v-model="form.selectors[field.key]" class="font-mono text-xs" />
+            <Input v-model="form.selectors[field.key]" class="font-mono text-base sm:text-xs" />
           </div>
         </div>
       </Card>
+
+      <!-- Floating Unsaved Changes Save Bar on Mobile (< md) -->
+      <Teleport to="body">
+        <div
+          v-if="route.name === 'settings' && hasUnsavedChanges"
+          class="fixed left-3.5 right-3.5 bottom-[calc(4.15rem+env(safe-area-inset-bottom,0px))] z-[35] md:hidden rounded-2xl border border-border bg-popover/95 backdrop-blur-md px-3.5 py-2.5 shadow-lg flex items-center justify-between gap-3 animate-dialog-in"
+        >
+          <span class="text-xs font-medium text-foreground truncate">检测到未保存的配置修改</span>
+          <Button size="sm" class="h-8 shrink-0 px-3.5" :disabled="saving" @click="saveAll">
+            <Loader2 v-if="saving" class="w-3.5 h-3.5 animate-spin" />
+            <Save v-else class="w-3.5 h-3.5" />
+            {{ saving ? '保存中...' : '保存设置' }}
+          </Button>
+        </div>
+      </Teleport>
     </template>
   </div>
 </template>

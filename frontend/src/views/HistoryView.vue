@@ -17,6 +17,8 @@ import {
   Layers,
   Sparkles,
   CalendarDays,
+  SlidersHorizontal,
+  X,
 } from 'lucide-vue-next'
 import { api } from '../api/client'
 import type { VideoFilters, VideoRecord } from '../types/api'
@@ -67,6 +69,7 @@ const cached = store.hasRouteCache('history') ? store.historyCache : null
 const loading = ref(false)
 const fetching = ref(false)
 const refreshing = ref(false)
+const mobileFiltersOpen = ref(false)
 const enriching = ref(false)
 const batchDeleting = ref(false)
 const playingVideo = shallowRef<VideoRecord | null>(null)
@@ -137,6 +140,29 @@ const metadataCandidates = computed(
 const metadataScope = computed(() => filters.site === 'pornhub' ? 'PornHub' : filters.site === 'xhamster' ? 'xHamster' : '全站')
 
 const selectedCount = computed(() => selectedViewkeys.value.size)
+const activeFilterCount = computed(() => {
+  let count = 0
+  if (filters.site) count += 1
+  if (filters.uploader) count += 1
+  if (filters.status) count += 1
+  if (filters.time_range) count += 1
+  if (filters.quality) count += 1
+  if (filters.sort_by && filters.sort_by !== 'activity') count += 1
+  return count
+})
+
+function resetAllFilters() {
+  const siteChanged = filters.site !== ''
+  filters.site = ''
+  filters.uploader = ''
+  filters.status = ''
+  filters.time_range = ''
+  filters.quality = ''
+  filters.sort_by = 'activity'
+  sortBeforeTimeRange = null
+  if (siteChanged) changeSiteFilter()
+  else changeFilter()
+}
 const selectedHasLocalFiles = computed(() =>
   items.value.some(
     (v) => selectedViewkeys.value.has(v.viewkey) && (v.status === 'downloaded' || Boolean(v.local_path))
@@ -943,9 +969,9 @@ onViewDeactivated(() => {
   <div class="space-y-4 sm:space-y-6">
     <!-- Page Header with tinted section icon -->
     <div class="flex flex-wrap items-center justify-between gap-3 sm:gap-4">
-      <div class="flex items-center gap-3 sm:gap-3.5 min-w-0">
+      <div class="flex items-start sm:items-center gap-3 sm:gap-3.5 min-w-0">
         <div
-          class="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-brand/10 text-brand flex items-center justify-center shrink-0 ring-1 ring-brand/15"
+          class="mt-0.5 sm:mt-0 w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-brand/10 text-brand flex items-center justify-center shrink-0 ring-1 ring-brand/15"
         >
           <Database class="w-4 h-4 sm:w-5 sm:h-5" />
         </div>
@@ -979,14 +1005,13 @@ onViewDeactivated(() => {
     </div>
 
     <!-- Interactive Semantic KPI Cards (inspired by rust-srec Pipeline Statistics) -->
-    <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5 sm:gap-3.5">
+    <div class="flex overflow-x-auto no-scrollbar -mx-3.5 px-3.5 pb-0.5 sm:mx-0 sm:px-0 sm:pb-0 sm:grid sm:grid-cols-3 lg:grid-cols-5 gap-2 sm:gap-3.5">
       <button
         v-for="card in statCards"
         :key="card.id"
         type="button"
         :class="[
-          'text-left rounded-2xl border bg-card p-3.5 sm:p-4 shadow-[var(--card-shadow)] transition-all duration-200 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/30',
-          card.spanClass,
+          'text-left rounded-2xl border bg-card min-w-[106px] shrink-0 sm:min-w-0 p-2.5 sm:p-4 shadow-[var(--card-shadow)] transition-all duration-200 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/30',
           card.active
             ? 'border-brand/45 ring-2 ring-brand/12'
             : 'border-border hover:border-foreground/20',
@@ -994,12 +1019,12 @@ onViewDeactivated(() => {
         @click="selectStatCard(card)"
       >
         <div class="flex items-center justify-between gap-2">
-          <span class="text-xs font-medium text-muted-foreground">{{ card.label }}</span>
-          <span :class="['w-7 h-7 sm:w-8 sm:h-8 rounded-full flex items-center justify-center shrink-0', card.iconBox]">
-            <component :is="card.icon" class="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+          <span class="text-[11px] sm:text-xs font-medium text-muted-foreground whitespace-nowrap">{{ card.label }}</span>
+          <span :class="['w-6 h-6 sm:w-8 sm:h-8 rounded-full flex items-center justify-center shrink-0', card.iconBox]">
+            <component :is="card.icon" class="w-3 h-3 sm:w-4 sm:h-4" />
           </span>
         </div>
-        <div class="mt-2 sm:mt-2.5 text-xl sm:text-2xl font-bold tracking-tight text-foreground tabular-nums">
+        <div class="mt-1.5 sm:mt-2.5 text-lg sm:text-2xl font-bold tracking-tight text-foreground tabular-nums">
           {{ card.value }}
         </div>
       </button>
@@ -1008,20 +1033,44 @@ onViewDeactivated(() => {
     <!-- Filter Bar + Elevated DataTable / Mobile Card List -->
     <div class="space-y-3">
       <div class="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2">
-        <div class="relative w-full sm:flex-1 sm:min-w-[200px]">
-          <span class="pointer-events-none absolute inset-y-0 left-3 flex items-center">
-            <Loader2 v-if="fetching" class="w-3.5 h-3.5 text-brand animate-spin" />
-            <Search v-else class="w-3.5 h-3.5 text-muted-foreground" />
-          </span>
-          <Input
-            v-model="filters.search"
-            placeholder="搜索标题、Viewkey 或上传者..."
-            class="pl-8"
-            @update:model-value="triggerSearch"
-          />
+        <div class="flex items-center gap-2 w-full sm:contents">
+          <div class="relative flex-1 min-w-0 sm:min-w-[200px]">
+            <span class="pointer-events-none absolute inset-y-0 left-3 flex items-center">
+              <Loader2 v-if="fetching" class="w-3.5 h-3.5 text-brand animate-spin" />
+              <Search v-else class="w-3.5 h-3.5 text-muted-foreground" />
+            </span>
+            <Input
+              v-model="filters.search"
+              placeholder="搜索标题、Viewkey 或上传者..."
+              class="pl-8"
+              @update:model-value="triggerSearch"
+            />
+          </div>
+          <Button
+            variant="outline"
+            size="sm"
+            :aria-expanded="mobileFiltersOpen"
+            :class="[
+              'sm:hidden h-10 px-3 shrink-0 gap-1.5',
+              mobileFiltersOpen || activeFilterCount > 0 ? 'border-brand/40 bg-brand/8 text-brand' : '',
+            ]"
+            @click="mobileFiltersOpen = !mobileFiltersOpen"
+          >
+            <SlidersHorizontal class="w-3.5 h-3.5" />
+            <span>筛选</span>
+            <span
+              v-if="activeFilterCount > 0"
+              class="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-brand px-1 text-[10px] font-semibold text-brand-foreground tabular-nums"
+            >
+              {{ activeFilterCount }}
+            </span>
+          </Button>
+          <Button variant="outline" size="icon" class="sm:hidden h-10 w-10 shrink-0" title="刷新" @click="handleRefresh">
+            <RefreshCw :class="['w-3.5 h-3.5', refreshing ? 'animate-spin text-brand' : '']" />
+          </Button>
         </div>
 
-        <div class="grid grid-cols-2 gap-2 sm:contents">
+        <div :class="[mobileFiltersOpen ? 'grid' : 'hidden', 'grid-cols-2 gap-2 sm:contents']">
           <Select
             v-model="filters.site"
             :options="siteOptions"
@@ -1061,9 +1110,31 @@ onViewDeactivated(() => {
             class="w-full sm:w-32"
             @change="changeSortBy"
           />
+          <div class="col-span-2 flex sm:hidden items-center justify-between gap-2 pt-0.5">
+            <label for="history-page-size-mobile" class="inline-flex items-center gap-2 text-xs text-muted-foreground">
+              每页
+              <Select
+                id="history-page-size-mobile"
+                :model-value="filters.page_size"
+                :options="pageSizeOptions"
+                class="w-24 h-9"
+                @update:model-value="changePageSize"
+              />
+            </label>
+            <Button
+              v-if="activeFilterCount > 0"
+              variant="ghost"
+              size="xs"
+              class="h-8 text-muted-foreground"
+              @click="resetAllFilters"
+            >
+              <X class="w-3.5 h-3.5" />
+              重置筛选
+            </Button>
+          </div>
         </div>
 
-        <div class="flex flex-wrap items-center justify-between sm:justify-start gap-2 sm:contents">
+        <div class="hidden sm:contents">
           <label for="history-page-size" class="inline-flex items-center gap-2 text-xs text-muted-foreground">
             每页
             <Select
@@ -1074,9 +1145,54 @@ onViewDeactivated(() => {
               @update:model-value="changePageSize"
             />
           </label>
-          <div class="flex flex-wrap items-center gap-2 sm:contents">
-            <template v-if="selectedCount > 0">
-              <Badge variant="secondary" class="h-9 px-2.5 tabular-nums">已选 {{ selectedCount }}</Badge>
+          <template v-if="selectedCount > 0">
+            <Badge variant="secondary" class="h-9 px-2.5 tabular-nums">已选 {{ selectedCount }}</Badge>
+            <ConfirmPopover
+              :title="`确定从去重库删除选中的 ${selectedCount} 条记录？`"
+              description="删除后自动追更会重新视这些视频为未下载。"
+              confirm-text="删除所选"
+              @open-change="(val) => { if (val) deleteLocalBatch = false }"
+              @confirm="handleBatchDelete"
+            >
+              <template v-if="selectedHasLocalFiles" #extra>
+                <label class="flex items-center gap-2 text-xs leading-4 text-foreground cursor-pointer select-none">
+                  <Checkbox v-model="deleteLocalBatch" />
+                  <span>同时删除本地已下载的视频文件</span>
+                </label>
+              </template>
+              <Button variant="destructive" size="sm" :disabled="batchDeleting">
+                <Loader2 v-if="batchDeleting" class="w-3.5 h-3.5 animate-spin" />
+                <Trash2 v-else class="w-3.5 h-3.5" />
+                删除所选
+              </Button>
+            </ConfirmPopover>
+          </template>
+          <Button variant="outline" size="icon" class="h-9 w-9 shrink-0" title="刷新" @click="handleRefresh">
+            <RefreshCw :class="['w-3.5 h-3.5', refreshing ? 'animate-spin text-brand' : '']" />
+          </Button>
+        </div>
+      </div>
+
+      <Card class="overflow-hidden">
+        <!-- Mobile Card List (< md) -->
+        <div v-if="!isDesktop">
+          <div
+            v-if="items.length > 0"
+            class="px-3.5 py-2.5 border-b border-border bg-surface-subtle flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground"
+          >
+            <label class="inline-flex items-center gap-2 cursor-pointer select-none">
+              <Checkbox
+                :model-value="allSelected"
+                :indeterminate="partiallySelected"
+                title="全选本页"
+                @update:model-value="toggleSelectAll"
+              />
+              <span>{{ selectedCount > 0 ? `已选 ${selectedCount} 条` : '全选本页' }}</span>
+            </label>
+            <div v-if="selectedCount > 0" class="flex items-center gap-1.5">
+              <Button variant="ghost" size="xs" class="h-7 text-muted-foreground" @click="clearSelection">
+                取消
+              </Button>
               <ConfirmPopover
                 :title="`确定从去重库删除选中的 ${selectedCount} 条记录？`"
                 description="删除后自动追更会重新视这些视频为未下载。"
@@ -1090,37 +1206,14 @@ onViewDeactivated(() => {
                     <span>同时删除本地已下载的视频文件</span>
                   </label>
                 </template>
-                <Button variant="destructive" size="sm" :disabled="batchDeleting">
+                <Button variant="destructive" size="xs" class="h-7" :disabled="batchDeleting">
                   <Loader2 v-if="batchDeleting" class="w-3.5 h-3.5 animate-spin" />
                   <Trash2 v-else class="w-3.5 h-3.5" />
                   删除所选
                 </Button>
               </ConfirmPopover>
-            </template>
-            <Button variant="outline" size="icon" class="h-9 w-9 shrink-0" title="刷新" @click="handleRefresh">
-              <RefreshCw :class="['w-3.5 h-3.5', refreshing ? 'animate-spin text-brand' : '']" />
-            </Button>
-          </div>
-        </div>
-      </div>
-
-      <Card class="overflow-hidden">
-        <!-- Mobile Card List (< md) -->
-        <div v-if="!isDesktop">
-          <div
-            v-if="items.length > 0"
-            class="px-3.5 py-2.5 border-b border-border bg-surface-subtle flex items-center justify-between gap-2 text-xs text-muted-foreground"
-          >
-            <label class="inline-flex items-center gap-2 cursor-pointer select-none">
-              <Checkbox
-                :model-value="allSelected"
-                :indeterminate="partiallySelected"
-                title="全选本页"
-                @update:model-value="toggleSelectAll"
-              />
-              <span>{{ selectedCount > 0 ? `已选 ${selectedCount} 条` : '全选本页' }}</span>
-            </label>
-            <span class="tabular-nums text-[11px]">本页 {{ items.length }} 条</span>
+            </div>
+            <span v-else class="tabular-nums text-[11px]">本页 {{ items.length }} 条</span>
           </div>
 
           <div v-if="loadingHistory && items.length === 0" class="py-12 text-center text-xs text-muted-foreground">
@@ -1150,7 +1243,7 @@ onViewDeactivated(() => {
                   :aria-checked="selectedViewkeys.has(v.viewkey)"
                   :title="`选择 ${v.viewkey}`"
                   :class="[
-                    'mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-[5px] border transition-colors cursor-pointer active:scale-90 focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-foreground/15',
+                    'touch-hit mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-[5px] border transition-colors cursor-pointer active:scale-90 focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-foreground/15',
                     selectedViewkeys.has(v.viewkey)
                       ? 'border-primary bg-primary text-primary-foreground shadow-xs'
                       : 'border-input bg-card hover:border-foreground/40',
@@ -1501,6 +1594,7 @@ onViewDeactivated(() => {
             <Button
               variant="outline"
               size="xs"
+              class="h-8 sm:h-7"
               :disabled="filters.page <= 1"
               @pointerenter="prefetchPage(filters.page - 1)"
               @focus="prefetchPage(filters.page - 1)"
@@ -1512,6 +1606,7 @@ onViewDeactivated(() => {
             <Button
               variant="outline"
               size="xs"
+              class="h-8 sm:h-7"
               :disabled="filters.page >= totalPages"
               @pointerenter="prefetchPage(filters.page + 1)"
               @focus="prefetchPage(filters.page + 1)"

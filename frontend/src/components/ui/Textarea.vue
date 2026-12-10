@@ -31,7 +31,7 @@ function onInput(event: Event) {
     :disabled="disabled"
     :class="
       cn(
-        'ph-textarea flex w-full rounded-lg border border-input bg-card px-3.5 py-2.5 text-sm text-foreground shadow-xs transition-all duration-150 placeholder:text-muted-foreground hover:border-foreground/20 focus-visible:outline-none focus-visible:border-foreground/35 focus-visible:ring-[3px] focus-visible:ring-foreground/10 disabled:cursor-not-allowed disabled:opacity-50 resize-y',
+        'ph-textarea flex w-full rounded-lg border border-input bg-card px-3.5 py-2.5 text-base sm:text-sm text-foreground shadow-xs transition-all duration-150 placeholder:text-sm placeholder:text-muted-foreground hover:border-foreground/20 focus-visible:outline-none focus-visible:border-foreground/35 focus-visible:ring-[3px] focus-visible:ring-foreground/10 disabled:cursor-not-allowed disabled:opacity-50 resize-y',
         props.class
       )
     "

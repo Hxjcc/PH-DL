@@ -42,7 +42,7 @@ function onOpenChange(val: boolean) {
         @open-auto-focus="emit('open-auto-focus', $event)"
         :class="
           cn(
-            'fixed inset-0 m-auto h-fit z-50 w-[calc(100vw-1.5rem)] max-w-lg max-h-[calc(100dvh-2rem)] overflow-y-auto rounded-2xl border border-border bg-card p-4 sm:p-6 text-card-foreground shadow-xl outline-none animate-dialog-in',
+            'fixed inset-0 m-auto h-fit z-50 w-[calc(100vw-1.5rem)] max-w-lg max-h-[calc(100dvh-1.5rem-env(safe-area-inset-top,0px)-env(safe-area-inset-bottom,0px))] overflow-y-auto overscroll-contain rounded-2xl border border-border bg-card p-4 pb-[max(1rem,env(safe-area-inset-bottom,0px))] sm:p-6 text-card-foreground shadow-xl outline-none animate-dialog-in',
             props.class
           )
         "
@@ -63,7 +63,7 @@ function onOpenChange(val: boolean) {
         </div>
 
         <DialogClose
-          class="absolute right-3.5 top-3.5 sm:right-4 sm:top-4 rounded-sm opacity-60 transition-opacity hover:opacity-100 focus:outline-none focus:ring-1 focus:ring-ring cursor-pointer"
+          class="absolute right-2.5 top-2.5 sm:right-3 sm:top-3 inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus:outline-none focus:ring-1 focus:ring-ring cursor-pointer"
           aria-label="关闭"
         >
           <X class="h-4 w-4" />

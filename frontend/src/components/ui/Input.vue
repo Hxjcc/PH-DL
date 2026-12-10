@@ -52,7 +52,7 @@ function onInput(e: Event) {
     :step="step"
     :class="
       cn(
-        'flex h-9 w-full rounded-lg border border-input bg-card px-3 py-1 text-sm text-foreground shadow-xs transition-all duration-150 placeholder:text-muted-foreground hover:border-foreground/20 focus-visible:outline-none focus-visible:border-foreground/35 focus-visible:ring-[3px] focus-visible:ring-foreground/10 disabled:cursor-not-allowed disabled:opacity-50',
+        'flex h-10 sm:h-9 w-full rounded-lg border border-input bg-card px-3 py-1 text-base sm:text-sm text-foreground shadow-xs transition-all duration-150 placeholder:text-sm placeholder:text-muted-foreground hover:border-foreground/20 focus-visible:outline-none focus-visible:border-foreground/35 focus-visible:ring-[3px] focus-visible:ring-foreground/10 disabled:cursor-not-allowed disabled:opacity-50',
         props.class
       )
     "

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { ConfigProvider } from 'reka-ui'
 import { Toaster } from 'vue-sonner'
@@ -12,6 +12,19 @@ import WorkspaceViewHost from './components/WorkspaceViewHost.vue'
 const route = useRoute()
 const { theme } = useTheme()
 const isPublic = computed(() => Boolean(route.meta.public))
+
+const mobileMedia = typeof window !== 'undefined' ? window.matchMedia?.('(max-width: 767px)') : undefined
+const isMobile = ref(mobileMedia?.matches ?? false)
+function syncMobile() {
+  isMobile.value = mobileMedia?.matches ?? false
+}
+onMounted(() => {
+  syncMobile()
+  mobileMedia?.addEventListener('change', syncMobile)
+})
+onBeforeUnmount(() => {
+  mobileMedia?.removeEventListener('change', syncMobile)
+})
 </script>
 
 <template>
@@ -24,7 +37,8 @@ const isPublic = computed(() => Boolean(route.meta.public))
     </AppLayout>
     <AuthTransition />
     <Toaster
-      position="bottom-right"
+      :position="isMobile ? 'top-center' : 'bottom-right'"
+      :offset="isMobile ? 'calc(3.75rem + env(safe-area-inset-top, 0px))' : undefined"
       :theme="theme"
       :toast-options="{
         style: {

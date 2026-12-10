@@ -121,9 +121,9 @@ async function handleClear() {
   <div class="space-y-4 sm:space-y-5">
     <!-- Page Header -->
     <div class="flex flex-wrap items-center justify-between gap-3 sm:gap-4">
-      <div class="flex items-center gap-3 sm:gap-3.5 min-w-0">
+      <div class="flex items-start sm:items-center gap-3 sm:gap-3.5 min-w-0">
         <div
-          class="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-brand/10 text-brand flex items-center justify-center shrink-0 ring-1 ring-brand/15"
+          class="mt-0.5 sm:mt-0 w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-brand/10 text-brand flex items-center justify-center shrink-0 ring-1 ring-brand/15"
         >
           <Terminal class="w-4 h-4 sm:w-5 sm:h-5" />
         </div>
@@ -159,23 +159,26 @@ async function handleClear() {
     <!-- Filter Strip -->
     <div class="flex flex-col sm:flex-row sm:flex-wrap sm:items-center sm:justify-between gap-2.5 sm:gap-3">
       <div class="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2 sm:flex-1 min-w-0">
-        <div class="flex items-center gap-1.5 flex-nowrap overflow-x-auto no-scrollbar max-w-full sm:flex-wrap" role="group" aria-label="按日志级别筛选">
-          <Button
-            v-for="pill in levelPills"
-            :key="pill.value"
-            variant="outline"
-            size="sm"
-            :aria-pressed="levelFilter === pill.value"
-            :class="[
-              'h-8 rounded-full px-3 text-xs shrink-0 shadow-none hover:shadow-none',
-              levelFilter === pill.value
-                ? 'bg-brand/10 dark:bg-brand/15 text-brand border-brand/35 hover:bg-brand/10 hover:border-brand/35 dark:hover:bg-brand/15'
-                : 'text-muted-foreground border-border hover:text-foreground',
-            ]"
-            @click="levelFilter = pill.value"
-          >
-            {{ pill.label }}
-          </Button>
+        <div class="flex items-center justify-between gap-2 w-full sm:w-auto">
+          <div class="flex items-center gap-1.5 flex-nowrap overflow-x-auto no-scrollbar max-w-full sm:flex-wrap" role="group" aria-label="按日志级别筛选">
+            <Button
+              v-for="pill in levelPills"
+              :key="pill.value"
+              variant="outline"
+              size="sm"
+              :aria-pressed="levelFilter === pill.value"
+              :class="[
+                'h-8 rounded-full px-3 text-xs shrink-0 shadow-none hover:shadow-none',
+                levelFilter === pill.value
+                  ? 'bg-brand/10 dark:bg-brand/15 text-brand border-brand/35 hover:bg-brand/10 hover:border-brand/35 dark:hover:bg-brand/15'
+                  : 'text-muted-foreground border-border hover:text-foreground',
+              ]"
+              @click="levelFilter = pill.value"
+            >
+              {{ pill.label }}
+            </Button>
+          </div>
+          <Badge variant="secondary" class="sm:hidden tabular-nums h-7 px-2.5 shrink-0">{{ filtered.length }} 条</Badge>
         </div>
 
         <div class="flex items-center gap-2 w-full sm:w-auto sm:flex-1 sm:max-w-sm">
@@ -184,11 +187,15 @@ async function handleClear() {
             <Input v-model="search" placeholder="过滤日志关键词..." class="pl-8 rounded-full" />
           </div>
 
-          <Badge variant="secondary" class="tabular-nums h-8 px-2.5 sm:px-3 shrink-0">{{ filtered.length }} 条</Badge>
+          <Badge variant="secondary" class="hidden sm:inline-flex tabular-nums h-8 px-3 shrink-0">{{ filtered.length }} 条</Badge>
+          <label class="inline-flex sm:hidden items-center gap-1.5 text-xs text-muted-foreground cursor-pointer shrink-0 select-none">
+            <Switch v-model="autoScroll" />
+            <span>自动滚底</span>
+          </label>
         </div>
       </div>
 
-      <label class="inline-flex items-center gap-2 text-xs text-muted-foreground cursor-pointer self-start sm:self-auto">
+      <label class="hidden sm:inline-flex items-center gap-2 text-xs text-muted-foreground cursor-pointer">
         <Switch v-model="autoScroll" />
         <span>自动滚动到底部</span>
       </label>
@@ -198,7 +205,7 @@ async function handleClear() {
     <Card class="overflow-hidden">
       <div
         ref="boxRef"
-        class="p-2.5 sm:p-4 font-mono text-[11px] sm:text-xs leading-relaxed h-[calc(100dvh-19.5rem)] sm:h-[calc(100dvh-17.5rem)] min-h-[340px] sm:min-h-[380px] overflow-y-auto space-y-1 bg-surface-subtle/70 dark:bg-[#0c0c0f]"
+        class="p-2.5 sm:p-4 font-mono text-[11px] sm:text-xs leading-relaxed h-[calc(100dvh-22rem-env(safe-area-inset-bottom,0px))] sm:h-[calc(100dvh-17.5rem)] min-h-[260px] sm:min-h-[380px] overflow-y-auto overscroll-contain space-y-1 bg-surface-subtle/70 dark:bg-[#0c0c0f]"
       >
         <div
           v-if="filtered.length === 0"

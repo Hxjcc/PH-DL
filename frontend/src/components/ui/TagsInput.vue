@@ -74,7 +74,7 @@ function handleKeydown(event: KeyboardEvent) {
   <div
     :class="
       cn(
-        'flex min-h-9 w-full flex-wrap items-center gap-1.5 rounded-lg border border-input bg-card px-2 py-1.5 shadow-xs transition-all duration-150 focus-within:border-foreground/35 focus-within:ring-[3px] focus-within:ring-foreground/10',
+        'flex min-h-10 sm:min-h-9 w-full flex-wrap items-center gap-1.5 rounded-lg border border-input bg-card px-2 py-1.5 shadow-xs transition-all duration-150 focus-within:border-foreground/35 focus-within:ring-[3px] focus-within:ring-foreground/10',
         props.class
       )
     "
@@ -88,7 +88,7 @@ function handleKeydown(event: KeyboardEvent) {
       <span class="truncate">{{ tag }}</span>
       <button
         type="button"
-        class="shrink-0 rounded-full text-muted-foreground hover:text-foreground cursor-pointer"
+        class="touch-hit shrink-0 rounded-full text-muted-foreground hover:text-foreground cursor-pointer"
         :title="`移除 ${tag}`"
         @click.stop="removeTag(tag)"
       >
@@ -100,7 +100,7 @@ function handleKeydown(event: KeyboardEvent) {
       v-model="draft"
       type="text"
       :placeholder="modelValue.length === 0 ? placeholder : ''"
-      class="h-6 min-w-[90px] flex-1 bg-transparent px-1 text-sm text-foreground outline-none placeholder:text-muted-foreground"
+      class="h-6 min-w-[90px] flex-1 bg-transparent px-1 text-base sm:text-sm text-foreground outline-none placeholder:text-muted-foreground"
       @keydown="handleKeydown"
       @blur="commit"
     />
