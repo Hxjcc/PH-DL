@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { getErrorMessage } from '../utils/errors'
-import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { onViewActivated, onViewDeactivated } from '../composables/useViewActivation'
 import { useRoute, useRouter } from 'vue-router'
 import {
   ListChecks,
@@ -242,12 +243,12 @@ async function handleBatchDeleteJobs() {
 
 let activatedOnce = false
 
-onActivated(async () => {
+onViewActivated(async () => {
   isRouteActive.value = true
   const tasks = []
   if (activatedOnce || !store.hydratedFromCache) {
     if (store.targetsCache === null) tasks.push(store.ensureTargets())
-    if (activatedOnce || !store.hasRouteCache('jobs') || Date.now() - store.jobsLoadedAt > 1500) {
+    if (!store.hasRouteCache('jobs') || Date.now() - store.jobsLoadedAt > 3000) {
       tasks.push(store.refreshJobs())
     }
   }
@@ -256,7 +257,7 @@ onActivated(async () => {
   await scrollToFocusedJob()
 })
 
-onDeactivated(() => {
+onViewDeactivated(() => {
   isRouteActive.value = false
   clearPendingQuerySync()
 })

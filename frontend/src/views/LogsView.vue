@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { getErrorMessage } from '../utils/errors'
-import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { onViewActivated, onViewDeactivated } from '../composables/useViewActivation'
 import { Trash2, Search, Copy, Terminal, Activity } from 'lucide-vue-next'
 import { useAppStore } from '../stores/app'
 import { formatLogTime, formatLogTimestamp } from '../utils/format'
@@ -62,7 +63,7 @@ async function scrollToBottom(force = false) {
 }
 
 watch(() => filtered.value.at(-1), () => { void scrollToBottom() })
-onActivated(() => {
+onViewActivated(() => {
   routeActive = true
   stopLiveUpdates = watch(
     [() => store.logs, () => store.logsLoaded, () => store.overview?.event_loop],
@@ -82,7 +83,7 @@ function freezeLogs() {
   stopLiveUpdates = undefined
 }
 
-onDeactivated(freezeLogs)
+onViewDeactivated(freezeLogs)
 onBeforeUnmount(freezeLogs)
 
 function levelStyle(level: string) {

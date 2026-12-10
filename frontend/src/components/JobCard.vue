@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { getErrorMessage } from '../utils/errors'
 import { safeExternalVideoUrl } from '../utils/videoLinks'
-import { computed, onBeforeUnmount, onDeactivated, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { onViewDeactivated } from '../composables/useViewActivation'
 import {
   ChevronDown,
   ChevronLeft,
@@ -546,7 +547,7 @@ function stopSpeculativePrefetches() {
   store.cancelJobDetailSlicePrefetches(props.job.id)
 }
 
-onDeactivated(stopSpeculativePrefetches)
+onViewDeactivated(stopSpeculativePrefetches)
 onBeforeUnmount(() => {
   stopSpeculativePrefetches()
   clearSwitchLoadingTimer()

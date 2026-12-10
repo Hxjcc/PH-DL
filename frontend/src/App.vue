@@ -7,6 +7,7 @@ import 'vue-sonner/style.css'
 import AppLayout from './layouts/AppLayout.vue'
 import { useTheme } from './composables/useTheme'
 import AuthTransition from './components/AuthTransition.vue'
+import WorkspaceViewHost from './components/WorkspaceViewHost.vue'
 
 const route = useRoute()
 const { theme } = useTheme()
@@ -17,10 +18,8 @@ const isPublic = computed(() => Boolean(route.meta.public))
   <ConfigProvider :scroll-body="false" locale="zh-CN">
     <RouterView v-if="isPublic" />
     <AppLayout v-else>
-      <RouterView v-slot="{ Component }">
-        <KeepAlive>
-          <component :is="Component" />
-        </KeepAlive>
+      <RouterView v-slot="{ Component, route: matchedRoute }">
+        <WorkspaceViewHost :component="Component" :route-key="String(matchedRoute.name || matchedRoute.path)" />
       </RouterView>
     </AppLayout>
     <AuthTransition />

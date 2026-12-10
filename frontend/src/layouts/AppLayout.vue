@@ -35,6 +35,24 @@ const collapsed = ref(false)
 const mobileOpen = ref(false)
 const headerAvatarBroken = ref(false)
 const loggingOut = ref(false)
+const navRipples = ref<{ id: number; name: string; x: number; y: number; size: number }[]>([])
+let nextNavRippleId = 0
+
+function handleNavPointerDown(name: string, event: PointerEvent) {
+  if (event.button !== 0) return
+  if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return
+  const el = event.currentTarget as HTMLElement | null
+  if (!el) return
+  const rect = el.getBoundingClientRect()
+  const size = Math.max(rect.width, rect.height) * 1.4
+  const x = event.clientX - rect.left
+  const y = event.clientY - rect.top
+  const id = ++nextNavRippleId
+  navRipples.value = [...navRipples.value, { id, name, x, y, size }]
+  setTimeout(() => {
+    navRipples.value = navRipples.value.filter((r) => r.id !== id)
+  }, 480)
+}
 
 watch(
   () => store.accountAvatarUrl,
@@ -150,7 +168,7 @@ onMounted(() => {
     <!-- Desktop Sidebar: crisp elevated rail with signature warm-orange active accent -->
     <aside
       :class="[
-        'hidden md:flex flex-col shrink-0 overflow-hidden border-r border-border bg-sidebar sticky top-0 h-screen transition-[width] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]',
+        'sidebar-rail hidden md:flex flex-col shrink-0 overflow-hidden border-r border-border bg-sidebar sticky top-0 h-screen transition-[width] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]',
         collapsed ? 'w-[64px]' : 'w-[240px]',
       ]"
     >
@@ -199,7 +217,7 @@ onMounted(() => {
             :to="item.path"
             :title="collapsed ? item.label : undefined"
             :class="[
-              'group relative flex items-center h-9 px-2.5 gap-2.5 rounded-md text-[13px] whitespace-nowrap overflow-hidden transition-[transform,background-color,color,box-shadow] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-[0.98] no-underline',
+              'group relative flex items-center h-9 px-2.5 gap-2.5 rounded-md text-[13px] whitespace-nowrap overflow-hidden transition-[transform,background-color,color,box-shadow] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-[0.97] motion-reduce:active:scale-100 no-underline',
               route.name === item.name
                 ? [
                     'bg-secondary text-foreground font-medium',
@@ -207,17 +225,30 @@ onMounted(() => {
                   ]
                 : 'text-muted-foreground hover:text-foreground hover:bg-accent/80',
             ]"
+            @pointerdown="handleNavPointerDown(item.name, $event)"
           >
             <span
-              v-if="route.name === item.name"
+              v-for="r in navRipples.filter((rip) => rip.name === item.name)"
+              :key="r.id"
+              class="btn-ripple-circle"
+              :style="{
+                left: `${r.x}px`,
+                top: `${r.y}px`,
+                width: `${r.size}px`,
+                height: `${r.size}px`,
+                backgroundColor: 'rgba(128, 128, 128, 0.14)',
+              }"
+            />
+            <span
+              aria-hidden="true"
               :class="[
-                'absolute left-0 top-2.5 bottom-2.5 w-[3px] rounded-r-full bg-brand transition-all duration-150',
-                collapsed ? 'opacity-0 scale-y-0' : 'opacity-100 scale-y-100',
+                'absolute left-0 top-2.5 bottom-2.5 w-[3px] rounded-r-full bg-brand transition-[opacity,transform] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)]',
+                route.name === item.name && !collapsed ? 'opacity-100 scale-y-100' : 'opacity-0 scale-y-0',
               ]"
             />
             <component
               :is="item.icon"
-              :class="['w-4 h-4 shrink-0', route.name === item.name ? 'text-brand' : '']"
+              :class="['w-4 h-4 shrink-0 transition-colors duration-150', route.name === item.name ? 'text-brand' : '']"
             />
             <span
               :class="[
@@ -462,3 +493,9 @@ onMounted(() => {
     </Teleport>
   </div>
 </template>
+
+<style scoped>
+.sidebar-rail {
+  contain: layout style;
+}
+</style>

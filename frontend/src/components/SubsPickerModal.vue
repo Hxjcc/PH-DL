@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { getErrorMessage } from '../utils/errors'
-import { computed, nextTick, onBeforeUnmount, onDeactivated, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { onViewDeactivated } from '../composables/useViewActivation'
 import { Search, Check, RefreshCw, UserRound, Camera } from 'lucide-vue-next'
 import { useAppStore } from '../stores/app'
 import type { SiteKey, SubscriptionItem, TargetRecord } from '../types/api'
@@ -256,7 +257,7 @@ watch(() => props.open, (isOpen) => {
   }
 })
 
-onDeactivated(cancelSubscriptionRequest)
+onViewDeactivated(cancelSubscriptionRequest)
 onBeforeUnmount(cancelSubscriptionRequest)
 
 async function handleAvatarPicked(event: Event) {

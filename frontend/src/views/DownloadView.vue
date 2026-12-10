@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { getErrorMessage } from '../utils/errors'
-import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { onViewActivated, onViewDeactivated } from '../composables/useViewActivation'
 import {
   Download,
   Play,
@@ -585,7 +586,7 @@ watch(quickRailRef, (el, prev) => {
   if (isRouteActive.value) measureQuickScroll()
 }, { flush: 'post' })
 
-onDeactivated(() => {
+onViewDeactivated(() => {
   isRouteActive.value = false
   subsModalOpen.value = false
   resetQuickScrollReady()
@@ -601,10 +602,10 @@ onBeforeUnmount(() => {
 
 let activatedOnce = false
 
-onActivated(async () => {
+onViewActivated(async () => {
   isRouteActive.value = true
-  measureQuickScroll()
   if (!activatedOnce) {
+    measureQuickScroll()
     activatedOnce = true
     if (store.hydratedFromCache) return
     const tasks = []
@@ -623,8 +624,15 @@ onActivated(async () => {
     }
     return
   }
-  store.refreshJobs()
-  store.refreshTempFiles()
+  if (typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(() => {
+      if (isRouteActive.value) measureQuickScroll()
+    })
+  } else {
+    measureQuickScroll()
+  }
+  if (Date.now() - store.jobsLoadedAt > 3000) store.refreshJobs()
+  if (Date.now() - store.tempFilesLoadedAt > 3000) store.refreshTempFiles()
 })
 
 function importTxtFile(file: File | undefined) {

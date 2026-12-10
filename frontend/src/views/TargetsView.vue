@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { getErrorMessage } from '../utils/errors'
-import { computed, onActivated, onDeactivated, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, onUnmounted, reactive, ref, watch } from 'vue'
+import { onViewActivated, onViewDeactivated } from '../composables/useViewActivation'
 import { useRoute, useRouter, type LocationQuery } from 'vue-router'
 import {
   Plus,
@@ -689,18 +690,18 @@ watch(
   }
 )
 
-onActivated(() => {
+onViewActivated(() => {
   if (!activatedOnce) {
     activatedOnce = true
     if (store.hydratedFromCache) return
     if (store.targetsCache === null || store.settingsCache === null) {
       loadData({ silent: false })
-    } else if (Date.now() - Math.min(store.targetsLoadedAt, store.settingsLoadedAt) > 1500) {
+    } else if (Date.now() - Math.min(store.targetsLoadedAt, store.settingsLoadedAt) > 3000) {
       loadData({ silent: true })
     }
     return
   }
-  if (Date.now() - Math.min(store.targetsLoadedAt, store.settingsLoadedAt) > 1500) loadData({ silent: true })
+  if (Date.now() - Math.min(store.targetsLoadedAt, store.settingsLoadedAt) > 3000) loadData({ silent: true })
 })
 
 function clearLoadingTimer() {
@@ -710,7 +711,7 @@ function clearLoadingTimer() {
   loading.value = false
 }
 
-onDeactivated(() => {
+onViewDeactivated(() => {
   clearLoadingTimer()
   addModalOpen.value = false
   baselineModalOpen.value = false

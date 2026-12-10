@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { getErrorMessage } from '../utils/errors'
-import { computed, onActivated, onBeforeUnmount, onDeactivated, ref, shallowRef, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { onViewActivated, onViewDeactivated } from '../composables/useViewActivation'
 import { useRoute, useRouter, type LocationQuery } from 'vue-router'
 import {
   Save,
@@ -558,21 +559,23 @@ async function saveChanges(includes?: (key: string) => boolean) {
   store.setSettingsCache(result.settings)
 }
 
-onActivated(() => {
+onViewActivated(() => {
   if (!activatedOnce) {
     activatedOnce = true
     if (store.hydratedFromCache) return
     if (!form.value) {
       loadSettings()
-    } else if (Date.now() - store.settingsLoadedAt > 1500) {
+    } else if (Date.now() - store.settingsLoadedAt > 3000) {
       loadSettings()
     }
     return
   }
-  loadSettings()
+  if (!form.value || Date.now() - store.settingsLoadedAt > 3000) {
+    loadSettings()
+  }
 })
 
-onDeactivated(() => {
+onViewDeactivated(() => {
   loginPoll?.abort()
   pasteCookie.value = ''
   pasteXhCookie.value = ''

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { getErrorMessage } from '../utils/errors'
-import { computed, nextTick, onActivated, onDeactivated, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
+import { onViewActivated, onViewDeactivated } from '../composables/useViewActivation'
 import { useRoute, useRouter, type LocationQuery } from 'vue-router'
 import {
   Search,
@@ -873,7 +874,7 @@ watch(
   }
 )
 
-onActivated(() => {
+onViewActivated(() => {
   updateDesktopLayout()
   desktopMedia?.addEventListener('change', updateDesktopLayout)
   routeActive = true
@@ -901,14 +902,16 @@ onActivated(() => {
     }
     if (!store.hasRouteCache('history')) {
       loadVideos({ silent: false, includeMeta: true })
-    } else if (Date.now() - store.historyLoadedAt > 1500) {
+    } else if (Date.now() - store.historyLoadedAt > 3000) {
       loadVideos({ silent: true, includeMeta: true })
     } else {
       scheduleAdjacentPrefetch()
     }
     return
   }
-  loadVideos({ silent: true, includeMeta: true })
+  if (!store.hasRouteCache('history') || Date.now() - store.historyLoadedAt > 3000) {
+    loadVideos({ silent: true, includeMeta: true })
+  }
 })
 
 function stopHistoryRequests() {
@@ -929,7 +932,7 @@ function stopHistoryRequests() {
 
 onUnmounted(stopHistoryRequests)
 
-onDeactivated(() => {
+onViewDeactivated(() => {
   stopHistoryRequests()
   playingVideo.value = null
   playbackTrigger = null
