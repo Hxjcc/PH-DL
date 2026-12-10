@@ -1,7 +1,7 @@
 import { createApp, nextTick } from 'vue'
 import { createPinia } from 'pinia'
 import App from './App.vue'
-import { createAppRouter, prefetchWorkspaceViews, type PreloadedRoute } from './router'
+import { createAppRouter, hasHistoryFilters, prefetchWorkspaceViews, type PreloadedRoute } from './router'
 import { useAppStore } from './stores/app'
 import { setUnauthorizedHandler } from './api/client'
 import { useAuthTransition } from './composables/useAuthTransition'
@@ -81,29 +81,46 @@ function waitForMountTarget(): Promise<void> {
   })
 }
 
-function dismissBootSplash(animate: boolean) {
+function dismissBootSplash(animate: boolean, onDone?: () => void) {
   const el = document.getElementById('boot-splash')
   if (!el) {
     document.documentElement.classList.remove('boot-splash-active')
+    onDone?.()
     return
   }
   const reduced = Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches)
   if (!animate || reduced) {
     el.remove()
     document.documentElement.classList.remove('boot-splash-active')
+    onDone?.()
     return
   }
   el.classList.add('boot-splash-reveal')
+  const finishTarget = el.querySelector<HTMLElement>('.boot-splash-mist') || el
   let done = false
+  let timer: ReturnType<typeof setTimeout> | null = null
   const cleanup = () => {
     if (done) return
     done = true
-    clearTimeout(timer)
+    if (timer !== null) {
+      clearTimeout(timer)
+      timer = null
+    }
     el.remove()
     document.documentElement.classList.remove('boot-splash-active')
+    onDone?.()
   }
-  const timer = setTimeout(cleanup, 420)
-  el.addEventListener('animationend', cleanup, { once: true })
+  const animations = typeof finishTarget.getAnimations === 'function' ? finishTarget.getAnimations() : []
+  if (typeof finishTarget.getAnimations === 'function' && animations.length === 0) {
+    cleanup()
+    return
+  }
+  timer = setTimeout(cleanup, 920)
+  if (animations.length > 0) {
+    void Promise.allSettled(animations.map((anim) => anim.finished)).then(cleanup)
+  } else {
+    finishTarget.addEventListener('animationend', cleanup, { once: true })
+  }
 }
 
 let booted = false
@@ -129,9 +146,15 @@ export function boot(preloadedRoute?: PreloadedRoute): void {
 
   const hasBootSplash = document.documentElement.classList.contains('boot-splash-active')
 
-  function scheduleDeferredWarmup() {
+  function scheduleDeferredWarmup(includeRealtimeAndData = false, filteredHistory = false) {
+    if (includeRealtimeAndData && store.authenticated) {
+      store.startRealtime()
+    }
     const run = () => {
       if (store.authenticated) {
+        if (includeRealtimeAndData) {
+          store.prefetchAll(filteredHistory)
+        }
         prefetchWorkspaceViews()
       }
     }
@@ -151,9 +174,11 @@ export function boot(preloadedRoute?: PreloadedRoute): void {
 
   if (hasBootSplash) {
     void (async () => {
+      let filteredHistory = false
       try {
         await Promise.all([router.isReady(), waitForAppStylesheet(), waitForMountTarget()])
         const route = router.currentRoute.value
+        filteredHistory = hasHistoryFilters(route)
         // The pre-paint #boot-splash already covered cold JS/CSS/auth bootstrap from 0ms,
         // so mount behind it and reveal once without flashing a second entry loader.
         if (store.authenticated && !route.meta.public) {
@@ -162,16 +187,20 @@ export function boot(preloadedRoute?: PreloadedRoute): void {
         app.mount('#app')
         await nextTick()
         await waitForRenderedFonts(240)
-        if (typeof requestAnimationFrame === 'function') {
-          requestAnimationFrame(() => dismissBootSplash(true))
-        } else {
-          dismissBootSplash(true)
+        const startReveal = () => {
+          dismissBootSplash(true, () => scheduleDeferredWarmup(true, filteredHistory))
         }
-        scheduleDeferredWarmup()
+        if (typeof requestAnimationFrame === 'function') {
+          // Let Chromium commit and rasterize #app for one full frame behind the opaque splash
+          // before starting the GPU-composited radial dissolve.
+          requestAnimationFrame(() => requestAnimationFrame(startReveal))
+        } else {
+          startReveal()
+        }
       } catch {
         dismissBootSplash(false)
         app.mount('#app')
-        scheduleDeferredWarmup()
+        scheduleDeferredWarmup(true, filteredHistory)
       }
     })()
     return

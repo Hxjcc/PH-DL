@@ -9,9 +9,13 @@ const state = reactive<{ visible: boolean; kind: AuthTransitionKind; phase: Auth
   phase: 'cover',
 })
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
-const COVER_MS = 280
-const ENTRY_HOLD_MS = 120
-const REVEAL_MS = 360
+const waitForPaintFrames = () =>
+  typeof requestAnimationFrame === 'function'
+    ? new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
+    : Promise.resolve()
+const COVER_MS = 260
+const ENTRY_HOLD_MS = 100
+const REVEAL_MS = 780
 
 export function useAuthTransition() {
   async function run(kind: AuthTransitionKind, action?: () => unknown): Promise<void> {
@@ -31,6 +35,7 @@ export function useAuthTransition() {
       await action?.()
     } finally {
       await nextTick()
+      await waitForPaintFrames()
       state.phase = 'reveal'
       await wait(REVEAL_MS)
       state.visible = false

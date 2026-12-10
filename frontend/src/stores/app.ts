@@ -942,7 +942,7 @@ export const useAppStore = defineStore('app', {
       else toast(String(message))
     },
 
-    async checkAuth(initialRouteName: RouteName = null, filteredHistory = false): Promise<boolean> {
+    async checkAuth(initialRouteName: RouteName = null, filteredHistory = false, deferPrefetch = false): Promise<boolean> {
       const epoch = sessionEpoch
       let authenticated = false
       try {
@@ -954,14 +954,14 @@ export const useAppStore = defineStore('app', {
       this.authChecked = true
       this.hydratedFromCache = false
       if (this.authenticated) {
-        this.startRealtime()
+        if (!deferPrefetch) this.startRealtime()
         if (initialRouteName) {
           await this.ensureRouteData(initialRouteName, filteredHistory)
         } else {
           await this.ensureOverview()
         }
         this.persistCache()
-        this.prefetchAll(filteredHistory)
+        if (!deferPrefetch) this.prefetchAll(filteredHistory)
       } else {
         this._resetSessionState()
       }

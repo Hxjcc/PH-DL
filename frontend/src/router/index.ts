@@ -57,7 +57,7 @@ function preloadMatchedComponents(to: RouteLocationNormalized) {
   }
 }
 
-function hasHistoryFilters(route: RouteLocationNormalized) {
+export function hasHistoryFilters(route: RouteLocationNormalized) {
   return route.name === 'history' && !isDefaultHistoryQuery(parseHistoryRouteQuery(route.query))
 }
 
@@ -67,7 +67,9 @@ async function resolveAsyncGuard(
 ): Promise<true | RouteLocationRaw> {
   const filteredHistory = hasHistoryFilters(to)
   if (!store.authChecked) {
-    await store.checkAuth(to.meta.public ? null : to.name, filteredHistory)
+    const deferPrefetch =
+      typeof document !== 'undefined' && document.documentElement.classList.contains('boot-splash-active')
+    await store.checkAuth(to.meta.public ? null : to.name, filteredHistory, deferPrefetch)
   }
   if (!to.meta.public && !store.authenticated) {
     return { name: 'login', query: { next: to.fullPath } }

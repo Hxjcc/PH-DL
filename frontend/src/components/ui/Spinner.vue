@@ -12,10 +12,24 @@
 <style scoped>
 .smooth-spinner {
   display: block;
+  contain: strict;
+  will-change: transform;
+  transform: translate3d(0, 0, 0);
+  backface-visibility: hidden;
   shape-rendering: geometricPrecision;
   transform-origin: center;
-  animation: smooth-spin 900ms linear infinite;
 }
-@keyframes smooth-spin { to { transform: rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) { .smooth-spinner { animation: none; } }
+@media (prefers-reduced-motion: no-preference) {
+  .smooth-spinner {
+    animation: smooth-spin 850ms linear infinite;
+  }
+}
+@keyframes smooth-spin {
+  from {
+    transform: translate3d(0, 0, 0) rotate(0deg);
+  }
+  to {
+    transform: translate3d(0, 0, 0) rotate(360deg);
+  }
+}
 </style>
