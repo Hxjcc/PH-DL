@@ -863,7 +863,9 @@ async function handleClearTemp() {
         <div class="overview-value font-bold tracking-tight text-foreground tabular-nums truncate">
           {{
             store.overview?.schedule?.enabled
-              ? formatDateTime(store.overview?.schedule?.next_run_at).slice(5)
+              ? (store.overview?.schedule?.next_run_at
+                  ? formatDateTime(store.overview.schedule.next_run_at).slice(5)
+                  : '—')
               : '已暂停'
           }}
         </div>

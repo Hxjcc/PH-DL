@@ -1,3 +1,4 @@
+import { nextTick } from 'vue'
 import {
   createRouter,
   createWebHistory,
@@ -156,8 +157,12 @@ export function createAppRouter(preloaded?: PreloadedRoute) {
   })
 
   let watchingLogout = false
+  const routeScrollPositions = new Map<string, number>()
 
-  router.beforeEach((to) => {
+  router.beforeEach((to, from) => {
+    if (typeof window !== 'undefined' && from.name && from.name !== to.name) {
+      routeScrollPositions.set(String(from.name), window.scrollY || 0)
+    }
     preloadMatchedComponents(to)
     const store = useAppStore()
     if (!watchingLogout && typeof window !== 'undefined') {
@@ -189,6 +194,15 @@ export function createAppRouter(preloaded?: PreloadedRoute) {
       return true
     }
     return resolveAsyncGuard(store, to)
+  })
+
+  router.afterEach((to, from) => {
+    if (typeof window === 'undefined' || !to.name || to.name === from.name) return
+    if (to.name === 'jobs' && to.query.job) return
+    const savedTop = routeScrollPositions.get(String(to.name)) ?? 0
+    void nextTick(() => {
+      window.scrollTo({ top: savedTop, behavior: 'instant' as ScrollBehavior })
+    })
   })
 
   return router

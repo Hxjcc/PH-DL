@@ -131,7 +131,7 @@ function handleOptionHover(encoded: string, event: PointerEvent) {
         :body-lock="false"
         :side-offset="5"
         :hide-when-detached="true"
-        :collision-padding="{ top: 64, right: 8, bottom: 8, left: 8 }"
+        :collision-padding="{ top: 64, right: 8, bottom: 72, left: 8 }"
         class="select-content z-[60] max-h-72 min-w-[var(--reka-select-trigger-width)] max-w-[var(--reka-select-content-available-width)] overflow-hidden rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg outline-none data-[state=open]:animate-select-in data-[state=closed]:animate-select-out data-[state=closed]:pointer-events-none"
       >
         <SelectViewport class="overscroll-contain">

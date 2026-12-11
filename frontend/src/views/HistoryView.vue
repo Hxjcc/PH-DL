@@ -1028,7 +1028,7 @@ onViewDeactivated(() => {
     </div>
 
     <!-- Interactive Semantic KPI Cards (inspired by rust-srec Pipeline Statistics) -->
-    <div class="flex overflow-x-auto no-scrollbar -mx-3.5 px-3.5 pb-0.5 sm:mx-0 sm:px-0 sm:pb-0 sm:grid sm:grid-cols-3 lg:grid-cols-5 gap-2 sm:gap-3.5">
+    <div class="flex overflow-x-auto no-scrollbar -mx-3.5 px-3.5 py-1.5 -my-1.5 sm:mx-0 sm:px-0 sm:py-0 sm:my-0 sm:overflow-visible sm:grid sm:grid-cols-3 lg:grid-cols-5 gap-2 sm:gap-3.5">
       <button
         v-for="card in statCards"
         :key="card.id"

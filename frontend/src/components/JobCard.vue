@@ -1167,7 +1167,7 @@ async function downloadExportTxt() {
 
         <div v-else class="space-y-2.5">
           <div v-if="itemFilterPills.length > 1" class="flex flex-wrap items-center justify-between gap-2">
-            <div class="flex items-center gap-1.5 flex-nowrap overflow-x-auto no-scrollbar mobile-scroll-fade-r pr-5 sm:pr-0 max-w-full sm:flex-wrap">
+            <div class="flex items-center gap-1.5 flex-nowrap overflow-x-auto no-scrollbar mobile-scroll-fade-r pr-5 py-0.5 -my-0.5 sm:pr-0 sm:py-0 sm:my-0 sm:overflow-visible max-w-full sm:flex-wrap">
               <button
                 v-for="pill in itemFilterPills"
                 :key="pill.value"

@@ -246,6 +246,7 @@
 .cv-deferred-job-card {
   content-visibility: auto;
   contain-intrinsic-size: auto none auto 168px;
+  overflow-clip-margin: 18px;
 }
 
 .cv-deferred-job-item {
@@ -256,11 +257,13 @@
 .cv-deferred-history-card {
   content-visibility: auto;
   contain-intrinsic-size: auto none auto 112px;
+  overflow-clip-margin: 8px;
 }
 
 .cv-deferred-target-card {
   content-visibility: auto;
   contain-intrinsic-size: auto none auto 176px;
+  overflow-clip-margin: 18px;
 }
 
 .cv-deferred-log-row {

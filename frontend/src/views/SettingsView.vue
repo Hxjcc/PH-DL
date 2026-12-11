@@ -827,7 +827,7 @@ async function handleTestNotify() {
 </script>
 
 <template>
-  <div class="space-y-4 sm:space-y-6">
+  <div :class="['space-y-4 sm:space-y-6', hasUnsavedChanges ? 'pb-16 md:pb-0' : '']">
     <!-- Page Header -->
     <div class="flex flex-wrap items-center justify-between gap-3 sm:gap-4">
       <div class="flex items-start sm:items-center gap-3 sm:gap-3.5 min-w-0">
@@ -861,7 +861,7 @@ async function handleTestNotify() {
     <template v-else>
       <div
         ref="tabsScrollerRef"
-        class="overflow-x-auto no-scrollbar mobile-scroll-fade-r -mx-3.5 px-3.5 pr-6 sm:mx-0 sm:px-0 sm:pr-0 pb-0.5"
+        class="overflow-x-auto no-scrollbar mobile-scroll-fade-r -mx-3.5 px-3.5 pr-6 py-1 -my-1 sm:mx-0 sm:px-0 sm:pr-0 md:overflow-visible md:py-0 md:my-0"
       >
         <Tabs v-model="activeTab" :items="tabs" />
       </div>

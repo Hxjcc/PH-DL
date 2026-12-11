@@ -42,7 +42,7 @@ function handleConfirm() {
         align="end"
         :side-offset="6"
         :hide-when-detached="true"
-        :collision-padding="{ top: 64, right: 12, bottom: 12, left: 12 }"
+        :collision-padding="{ top: 64, right: 12, bottom: 72, left: 12 }"
         class="z-50 w-[min(18rem,calc(100vw-1.5rem))] rounded-xl border border-border bg-popover p-3.5 sm:p-4 text-popover-foreground shadow-md outline-none animate-popover-in"
       >
         <div class="text-xs font-medium text-foreground leading-relaxed">{{ title }}</div>

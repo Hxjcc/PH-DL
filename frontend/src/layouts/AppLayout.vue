@@ -53,6 +53,9 @@ function clearPendingMobileNav() {
 function handleMobileNavClick(name: string, path: string) {
   if (route.name === name) {
     clearPendingMobileNav()
+    if (typeof window !== 'undefined' && window.scrollY > 16) {
+      window.scrollTo({ top: 0, behavior: 'smooth' })
+    }
     return
   }
   // Only paint optimistic pending highlight while the route chunk is still fetching;
