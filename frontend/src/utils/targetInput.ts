@@ -52,7 +52,7 @@ export function extractTargetFromInput(raw: string): TargetInput | null {
       site: 'xhamster',
       target_type: typeMap[section] || 'creator',
       username: slug,
-      shorts_only: Boolean(match[3]),
+      ...(match[3] ? { shorts_only: true } : {}),
     }
   }
 

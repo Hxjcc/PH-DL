@@ -589,6 +589,21 @@ test('xHamster targetInput helpers detect site, extract targets, normalize usern
     target_type: 'creator',
     username: 'luna-star',
   })
+  assert.deepEqual(extractTargetFromInput('https://xhamster.com/creators/miuzxc/shorts'), {
+    site: 'xhamster',
+    target_type: 'creator',
+    username: 'miuzxc',
+    shorts_only: true,
+  })
+  assert.deepEqual(extractTargetFromInput('https://xhamster.com/users/miuzxc_official/shorts'), {
+    site: 'xhamster',
+    target_type: 'users',
+    username: 'miuzxc_official',
+    shorts_only: true,
+  })
+  assert.deepEqual(parseVideoLinks('https://xhamster.com/shorts/wet-fucked-parking-lot-xhWCM4Ob').urls, [
+    'https://xhamster.com/shorts/wet-fucked-parking-lot-xhWCM4Ob',
+  ])
   assert.deepEqual(extractTargetFromInput('https://xhamster.com/pornstars/eva-elfie'), {
     site: 'xhamster',
     target_type: 'pornstar',
