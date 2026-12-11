@@ -173,25 +173,21 @@ function transitionTheme(next: Theme, event?: MouseEvent) {
   }
 
   const root = document.documentElement
-  const { x, y } = resolveOrigin(event)
   const isCoarsePointer = Boolean(window.matchMedia?.('(pointer: coarse)')?.matches)
-  // On mobile browsers (especially Android Chrome with dynamic toolbars), the View Transition
-  // snapshot containing block spans the large viewport (100lvh), which can exceed innerHeight.
-  // Oversize endRadius slightly against the full viewport/screen height so the circle sweeps
-  // cleanly past the far corner without snapping on teardown.
+  const { x, y } = resolveOrigin(event)
   const vw = Math.max(window.innerWidth, root.clientWidth, window.visualViewport?.width || 0)
-  const vh =
-    Math.max(window.innerHeight, root.clientHeight, window.visualViewport?.height || 0) +
-    (isCoarsePointer ? 120 : 0)
+  const vh = Math.max(window.innerHeight, root.clientHeight, window.visualViewport?.height || 0)
   const endRadius = Math.ceil(Math.hypot(Math.max(x, vw - x), Math.max(y, vh - y)) * 1.04)
 
   clearTransitionClassTimer()
-  root.classList.add('theme-view-transition')
   let transition: ViewTransition
   try {
     transition = document.startViewTransition(async () => {
+      // Batch disabling transitions with the theme class toggle inside the callback so
+      // capturing the old snapshot pays zero style recalc and the new snapshot pays only one.
+      root.classList.add('theme-view-transition')
       // Defer updating <meta name="theme-color"> until the View Transition finishes so Android
-      // Chrome's native toolbar repaint never competes with the circular clip-path frames.
+      // Chrome's native toolbar repaint never competes with the transition frames.
       applyTheme(normalized, { syncThemeColor: false })
       await nextTick()
     })
@@ -205,20 +201,35 @@ function transitionTheme(next: Theme, event?: MouseEvent) {
 
   transition.ready
     .then(() => {
-      root.animate(
-        {
-          clipPath: [
-            `circle(0px at ${x}px ${y}px)`,
-            `circle(${endRadius}px at ${x}px ${y}px)`,
-          ],
-        },
-        {
-          duration: isCoarsePointer ? 360 : 420,
-          easing: 'cubic-bezier(0.4, 0, 0.2, 1)',
-          fill: 'forwards',
-          pseudoElement: '::view-transition-new(root)',
-        }
-      )
+      // On mobile GPUs (high DPR), animating `clip-path: circle()` re-rasterizes a full-screen
+      // mask every frame and drops FPS. Use a pure compositor-only `opacity` crossfade on coarse
+      // pointers for locked 60/120fps, while keeping the circular ripple on fine-pointer desktops.
+      if (isCoarsePointer) {
+        root.animate(
+          { opacity: [0, 1] },
+          {
+            duration: 280,
+            easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+            fill: 'forwards',
+            pseudoElement: '::view-transition-new(root)',
+          }
+        )
+      } else {
+        root.animate(
+          {
+            clipPath: [
+              `circle(0px at ${x}px ${y}px)`,
+              `circle(${endRadius}px at ${x}px ${y}px)`,
+            ],
+          },
+          {
+            duration: 420,
+            easing: 'cubic-bezier(0.4, 0, 0.2, 1)',
+            fill: 'forwards',
+            pseudoElement: '::view-transition-new(root)',
+          }
+        )
+      }
     })
     .catch(() => {
       syncThemeColorMeta(normalized)

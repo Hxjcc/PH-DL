@@ -859,11 +859,13 @@ async function handleTestNotify() {
     </div>
 
     <template v-else>
-      <div
-        ref="tabsScrollerRef"
-        class="overflow-x-auto no-scrollbar mobile-scroll-fade-r -mx-3.5 px-3.5 pr-6 py-1 -my-1 sm:mx-0 sm:px-0 sm:pr-0 md:overflow-visible md:py-0 md:my-0"
-      >
-        <Tabs v-model="activeTab" :items="tabs" />
+      <div>
+        <div
+          ref="tabsScrollerRef"
+          class="overflow-x-auto no-scrollbar mobile-scroll-fade-r -mx-3.5 px-3.5 pr-6 py-1 -my-1 sm:mx-0 sm:px-0 sm:pr-0 md:overflow-visible md:py-0 md:my-0"
+        >
+          <Tabs v-model="activeTab" :items="tabs" />
+        </div>
       </div>
 
       <!-- Tab 1: Cookie & Account -->

@@ -1093,7 +1093,7 @@ async function handleDelete(t: TargetRecord) {
     <div class="space-y-3 sm:space-y-4">
       <div class="flex flex-col sm:flex-row sm:flex-wrap sm:items-center sm:justify-between gap-2.5 sm:gap-3">
         <!-- Pill Filter Strip -->
-        <div class="flex items-center gap-1.5 flex-nowrap overflow-x-auto no-scrollbar mobile-scroll-fade-r pr-5 py-0.5 -my-0.5 sm:pr-0 sm:py-0 sm:my-0 sm:overflow-visible max-w-full sm:flex-wrap" role="group" aria-label="按目标状态筛选">
+        <div class="flex items-center gap-1.5 flex-nowrap overflow-x-auto no-scrollbar mobile-scroll-fade-r pr-5 max-sm:py-0.5 max-sm:-my-0.5 sm:pr-0 sm:overflow-visible max-w-full sm:flex-wrap" role="group" aria-label="按目标状态筛选">
           <Button
             v-for="pill in statusPills"
             :key="pill.value"

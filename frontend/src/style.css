@@ -325,6 +325,12 @@
   will-change: clip-path;
 }
 
+@media (pointer: coarse) {
+  ::view-transition-new(root) {
+    will-change: opacity;
+  }
+}
+
 html.theme-view-transition *,
 html.theme-view-transition *::before,
 html.theme-view-transition *::after {

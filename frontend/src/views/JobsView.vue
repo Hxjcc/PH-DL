@@ -324,7 +324,7 @@ onBeforeUnmount(() => {
       <div class="px-3 sm:px-5 py-2.5 sm:py-3.5 border-b border-border bg-surface-subtle rounded-t-[calc(var(--radius-2xl)-1px)] flex flex-col sm:flex-row sm:flex-wrap sm:items-center sm:justify-between gap-2.5 sm:gap-3 min-h-[56px]">
         <div class="flex flex-wrap items-center gap-2 min-w-0">
           <!-- Category Filter Pills -->
-          <div class="flex items-center gap-1.5 flex-nowrap overflow-x-auto no-scrollbar mobile-scroll-fade-r pr-5 py-0.5 -my-0.5 sm:pr-0 sm:py-0 sm:my-0 sm:overflow-visible max-w-full sm:flex-wrap">
+          <div class="flex items-center gap-1.5 flex-nowrap overflow-x-auto no-scrollbar mobile-scroll-fade-r pr-5 max-sm:py-0.5 max-sm:-my-0.5 sm:pr-0 sm:overflow-visible max-w-full sm:flex-wrap">
             <Button
               v-for="pill in categoryPills"
               :key="pill.value"

@@ -202,7 +202,7 @@ async function handleClear() {
     <div class="flex flex-col sm:flex-row sm:flex-wrap sm:items-center sm:justify-between gap-2.5 sm:gap-3">
       <div class="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2 sm:flex-1 min-w-0">
         <div class="flex items-center justify-between gap-2 w-full sm:w-auto">
-          <div class="flex items-center gap-1.5 flex-nowrap overflow-x-auto no-scrollbar py-0.5 -my-0.5 sm:py-0 sm:my-0 sm:overflow-visible max-w-full sm:flex-wrap" role="group" aria-label="按日志级别筛选">
+          <div class="flex items-center gap-1.5 flex-nowrap overflow-x-auto no-scrollbar max-sm:py-0.5 max-sm:-my-0.5 sm:overflow-visible max-w-full sm:flex-wrap" role="group" aria-label="按日志级别筛选">
             <Button
               v-for="pill in levelPills"
               :key="pill.value"

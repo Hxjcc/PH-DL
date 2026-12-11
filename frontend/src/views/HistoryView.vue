@@ -1028,29 +1028,31 @@ onViewDeactivated(() => {
     </div>
 
     <!-- Interactive Semantic KPI Cards (inspired by rust-srec Pipeline Statistics) -->
-    <div class="flex overflow-x-auto no-scrollbar -mx-3.5 px-3.5 py-1.5 -my-1.5 sm:mx-0 sm:px-0 sm:py-0 sm:my-0 sm:overflow-visible sm:grid sm:grid-cols-3 lg:grid-cols-5 gap-2 sm:gap-3.5">
-      <button
-        v-for="card in statCards"
-        :key="card.id"
-        type="button"
-        :class="[
-          'text-left rounded-2xl border bg-card min-w-[106px] shrink-0 sm:min-w-0 p-2.5 sm:p-4 shadow-[var(--card-shadow)] transition-all duration-200 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/30',
-          card.active
-            ? 'border-brand/45 ring-2 ring-brand/12'
-            : 'border-border hover:border-foreground/20',
-        ]"
-        @click="selectStatCard(card)"
-      >
-        <div class="flex items-center justify-between gap-2">
-          <span class="text-[11px] sm:text-xs font-medium text-muted-foreground whitespace-nowrap">{{ card.label }}</span>
-          <span :class="['w-6 h-6 sm:w-8 sm:h-8 rounded-full flex items-center justify-center shrink-0', card.iconBox]">
-            <component :is="card.icon" class="w-3 h-3 sm:w-4 sm:h-4" />
-          </span>
-        </div>
-        <div class="mt-1.5 sm:mt-2.5 text-lg sm:text-2xl font-bold tracking-tight text-foreground tabular-nums">
-          {{ card.value }}
-        </div>
-      </button>
+    <div>
+      <div class="flex overflow-x-auto no-scrollbar -mx-3.5 px-3.5 py-1.5 -my-1.5 sm:mx-0 sm:px-0 sm:py-0 sm:my-0 sm:overflow-visible sm:grid sm:grid-cols-3 lg:grid-cols-5 gap-2 sm:gap-3.5">
+        <button
+          v-for="card in statCards"
+          :key="card.id"
+          type="button"
+          :class="[
+            'text-left rounded-2xl border bg-card min-w-[106px] shrink-0 sm:min-w-0 p-2.5 sm:p-4 shadow-[var(--card-shadow)] transition-all duration-200 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/30',
+            card.active
+              ? 'border-brand/45 ring-2 ring-brand/12'
+              : 'border-border hover:border-foreground/20',
+          ]"
+          @click="selectStatCard(card)"
+        >
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-[11px] sm:text-xs font-medium text-muted-foreground whitespace-nowrap">{{ card.label }}</span>
+            <span :class="['w-6 h-6 sm:w-8 sm:h-8 rounded-full flex items-center justify-center shrink-0', card.iconBox]">
+              <component :is="card.icon" class="w-3 h-3 sm:w-4 sm:h-4" />
+            </span>
+          </div>
+          <div class="mt-1.5 sm:mt-2.5 text-lg sm:text-2xl font-bold tracking-tight text-foreground tabular-nums">
+            {{ card.value }}
+          </div>
+        </button>
+      </div>
     </div>
 
     <!-- Filter Bar + Elevated DataTable / Mobile Card List -->
