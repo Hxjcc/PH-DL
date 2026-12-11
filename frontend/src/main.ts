@@ -6,6 +6,7 @@ import { useAppStore } from './stores/app'
 import { setUnauthorizedHandler } from './api/client'
 import { useAuthTransition } from './composables/useAuthTransition'
 import { isNewBrowserEntry, markBrowserEntry } from './utils/browserEntry'
+import { waitForCalmFrames } from './utils/afterPaint'
 import './style.css'
 
 declare global {
@@ -82,9 +83,16 @@ function dismissBootSplash(animate: boolean, onDone?: () => void) {
   const finishTarget = el.querySelector<HTMLElement>('.boot-splash-mist') || el
   let done = false
   let timer: ReturnType<typeof setTimeout> | null = null
+  const onAnimationEnd = (event: AnimationEvent) => {
+    if (event.target !== finishTarget) return
+    if (event.animationName === 'boot-mist-fade' || event.animationName === 'boot-mist-expand') {
+      cleanup()
+    }
+  }
   const cleanup = () => {
     if (done) return
     done = true
+    finishTarget.removeEventListener('animationend', onAnimationEnd)
     if (timer !== null) {
       clearTimeout(timer)
       timer = null
@@ -93,17 +101,10 @@ function dismissBootSplash(animate: boolean, onDone?: () => void) {
     document.documentElement.classList.remove('boot-splash-active')
     onDone?.()
   }
-  const animations = typeof finishTarget.getAnimations === 'function' ? finishTarget.getAnimations() : []
-  if (typeof finishTarget.getAnimations === 'function' && animations.length === 0) {
-    cleanup()
-    return
-  }
-  timer = setTimeout(cleanup, 920)
-  if (animations.length > 0) {
-    void Promise.allSettled(animations.map((anim) => anim.finished)).then(cleanup)
-  } else {
-    finishTarget.addEventListener('animationend', cleanup, { once: true })
-  }
+  // Avoid calling getAnimations() right after class toggle: it forces a synchronous style flush
+  // on frame 0 of the reveal. Listen to animationend with a safety timer instead.
+  finishTarget.addEventListener('animationend', onAnimationEnd)
+  timer = setTimeout(cleanup, 780)
 }
 
 let booted = false
@@ -170,16 +171,8 @@ export function boot(preloadedRoute?: PreloadedRoute): void {
         }
         app.mount('#app')
         await nextTick()
-        const startReveal = () => {
-          dismissBootSplash(true, () => scheduleDeferredWarmup(true, filteredHistory))
-        }
-        if (typeof requestAnimationFrame === 'function') {
-          // Let Chromium commit and rasterize #app for one full frame behind the opaque splash
-          // before starting the GPU-composited radial dissolve.
-          requestAnimationFrame(() => requestAnimationFrame(startReveal))
-        } else {
-          startReveal()
-        }
+        await waitForCalmFrames({ requiredFrames: 2, minCalmMs: 80, maxFrameMs: 30, maxWaitMs: 360 })
+        dismissBootSplash(true, () => scheduleDeferredWarmup(true, filteredHistory))
       } catch {
         dismissBootSplash(false)
         app.mount('#app')

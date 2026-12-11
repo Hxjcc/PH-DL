@@ -1025,7 +1025,7 @@ async function handleClearTemp() {
                             alt=""
                             aria-hidden="true"
                             class="absolute inset-0 w-full h-full object-cover"
-                            decoding="sync"
+                            decoding="async"
                             referrerpolicy="no-referrer"
                             @error="markRecentAvatarBroken(target.avatar_url)"
                           />
@@ -1346,7 +1346,7 @@ async function handleClearTemp() {
                         :src="entry.visual.avatars[0].avatarUrl"
                         :alt="entry.visual.avatars[0].name"
                         class="absolute inset-0 w-full h-full object-cover"
-                        decoding="sync"
+                        decoding="async"
                         referrerpolicy="no-referrer"
                         @error="markRecentAvatarBroken(entry.visual.avatars[0].avatarUrl)"
                       />
@@ -1674,6 +1674,10 @@ async function handleClearTemp() {
 .quick-edge-hidden {
   opacity: 0;
   pointer-events: none;
+}
+
+.quick-edge-hidden .quick-edge-pill {
+  backdrop-filter: none;
 }
 
 .quick-edge-pill {

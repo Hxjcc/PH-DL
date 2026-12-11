@@ -51,40 +51,35 @@ const message = computed(() => {
 .auth-cover-reveal {
   pointer-events: none;
 }
-.auth-cover-backdrop,
-.auth-cover-mist {
+.auth-cover-backdrop {
   position: absolute;
   inset: 0;
   pointer-events: none;
-}
-.auth-cover-backdrop {
   background: var(--cover-bg);
+  will-change: opacity;
 }
 .auth-cover-mist {
+  position: absolute;
+  inset: -12%;
+  pointer-events: none;
   transform-origin: 50% 50%;
+  transform: translate3d(0, 0, 0);
+  will-change: transform, opacity;
   background: radial-gradient(
     ellipse 50% 50% at 50% 50%,
     transparent 0%,
-    transparent 10%,
-    var(--cover-bg-36) 24%,
-    var(--cover-bg-76) 42%,
-    var(--cover-bg-96) 58%,
-    var(--cover-bg) 72%
+    transparent 16%,
+    var(--cover-bg-36) 30%,
+    var(--cover-bg-76) 48%,
+    var(--cover-bg-96) 64%,
+    var(--cover-bg) 78%
   );
 }
 .auth-cover-inner {
   position: relative;
   z-index: 1;
   transform-origin: 50% 50%;
-}
-.auth-cover-cover .auth-cover-backdrop,
-.auth-cover-reveal .auth-cover-backdrop {
-  will-change: opacity;
-}
-.auth-cover-cover .auth-cover-mist,
-.auth-cover-cover .auth-cover-inner,
-.auth-cover-reveal .auth-cover-mist,
-.auth-cover-reveal .auth-cover-inner {
+  transform: translate3d(0, 0, 0);
   will-change: transform, opacity;
 }
 @media (prefers-reduced-motion: no-preference) {
@@ -98,15 +93,15 @@ const message = computed(() => {
     animation: auth-inner-in 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
   }
   .auth-cover-reveal .auth-cover-backdrop {
-    animation: auth-backdrop-out 280ms cubic-bezier(0.32, 0, 0.2, 1) 40ms both;
+    animation: auth-backdrop-out 300ms cubic-bezier(0.32, 0, 0.2, 1) both;
   }
   .auth-cover-reveal .auth-cover-mist {
     animation:
-      auth-mist-expand 720ms cubic-bezier(0.26, 0.04, 0.16, 1) 60ms both,
-      auth-mist-fade 460ms cubic-bezier(0.4, 0, 0.2, 1) 320ms both;
+      auth-mist-expand 680ms cubic-bezier(0.22, 0.08, 0.16, 1) both,
+      auth-mist-fade 440ms cubic-bezier(0.4, 0, 0.2, 1) 240ms both;
   }
   .auth-cover-reveal .auth-cover-inner {
-    animation: auth-inner-out 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    animation: auth-inner-out 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
   }
 }
 @keyframes auth-backdrop-in {
@@ -114,7 +109,7 @@ const message = computed(() => {
   to { opacity: 1; }
 }
 @keyframes auth-mist-in {
-  from { opacity: 0; transform: scale3d(2.6, 2.6, 1); }
+  from { opacity: 0; transform: scale3d(2.2, 2.2, 1); }
   to { opacity: 1; transform: scale3d(1, 1, 1); }
 }
 @keyframes auth-inner-in {
@@ -127,12 +122,12 @@ const message = computed(() => {
 }
 @keyframes auth-mist-expand {
   from { transform: scale3d(1, 1, 1); }
-  to { transform: scale3d(8.2, 8.2, 1); }
+  to { transform: scale3d(3.6, 3.6, 1); }
 }
 @media (max-width: 767px) {
   @keyframes auth-mist-expand {
     from { transform: scale3d(1, 1, 1); }
-    to { transform: scale3d(4.6, 4.6, 1); }
+    to { transform: scale3d(3.2, 3.2, 1); }
   }
 }
 @keyframes auth-mist-fade {
@@ -141,6 +136,6 @@ const message = computed(() => {
 }
 @keyframes auth-inner-out {
   from { opacity: 1; transform: scale3d(1, 1, 1); }
-  to { opacity: 0; transform: scale3d(1.06, 1.06, 1); }
+  to { opacity: 0; transform: scale3d(0.965, 0.965, 1); }
 }
 </style>

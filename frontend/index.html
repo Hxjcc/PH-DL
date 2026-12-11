@@ -96,27 +96,28 @@
       #boot-splash * {
         box-sizing: border-box;
       }
-      .boot-splash-backdrop,
-      .boot-splash-mist {
+      .boot-splash-backdrop {
         position: absolute;
         inset: 0;
         pointer-events: none;
-      }
-      .boot-splash-backdrop {
         background-color: var(--boot-bg);
+        will-change: opacity;
       }
       .boot-splash-mist {
+        position: absolute;
+        inset: -12%;
+        pointer-events: none;
         transform-origin: 50% 50%;
         transform: translate3d(0, 0, 0);
         will-change: transform, opacity;
         background: radial-gradient(
           ellipse 50% 50% at 50% 50%,
           transparent 0%,
-          transparent 10%,
-          var(--boot-bg-36) 24%,
-          var(--boot-bg-76) 42%,
-          var(--boot-bg-96) 58%,
-          var(--boot-bg) 72%
+          transparent 16%,
+          var(--boot-bg-36) 30%,
+          var(--boot-bg-76) 48%,
+          var(--boot-bg-96) 64%,
+          var(--boot-bg) 78%
         );
       }
       .boot-splash-inner {
@@ -128,6 +129,8 @@
         gap: 1rem;
         text-align: center;
         transform-origin: 50% 50%;
+        transform: translate3d(0, 0, 0);
+        will-change: transform, opacity;
       }
       .boot-splash-mark {
         width: 3.5rem;
@@ -168,27 +171,20 @@
       #boot-splash.boot-splash-reveal {
         pointer-events: none;
       }
-      #boot-splash.boot-splash-reveal .boot-splash-backdrop {
-        will-change: opacity;
-      }
-      #boot-splash.boot-splash-reveal .boot-splash-mist,
-      #boot-splash.boot-splash-reveal .boot-splash-inner {
-        will-change: transform, opacity;
-      }
       @media (prefers-reduced-motion: no-preference) {
         .boot-splash-spinner {
           animation: boot-spin 850ms linear infinite;
         }
         #boot-splash.boot-splash-reveal .boot-splash-backdrop {
-          animation: boot-backdrop-out 280ms cubic-bezier(0.32, 0, 0.2, 1) 40ms both;
+          animation: boot-backdrop-out 300ms cubic-bezier(0.32, 0, 0.2, 1) both;
         }
         #boot-splash.boot-splash-reveal .boot-splash-mist {
           animation:
-            boot-mist-expand 720ms cubic-bezier(0.26, 0.04, 0.16, 1) 60ms both,
-            boot-mist-fade 460ms cubic-bezier(0.4, 0, 0.2, 1) 320ms both;
+            boot-mist-expand 680ms cubic-bezier(0.22, 0.08, 0.16, 1) both,
+            boot-mist-fade 440ms cubic-bezier(0.4, 0, 0.2, 1) 240ms both;
         }
         #boot-splash.boot-splash-reveal .boot-splash-inner {
-          animation: boot-inner-out 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+          animation: boot-inner-out 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
         }
       }
       @keyframes boot-spin {
@@ -212,7 +208,7 @@
           transform: scale3d(1, 1, 1);
         }
         to {
-          transform: scale3d(8.2, 8.2, 1);
+          transform: scale3d(3.6, 3.6, 1);
         }
       }
       @media (max-width: 767px) {
@@ -221,7 +217,7 @@
             transform: scale3d(1, 1, 1);
           }
           to {
-            transform: scale3d(4.6, 4.6, 1);
+            transform: scale3d(3.2, 3.2, 1);
           }
         }
       }
@@ -240,7 +236,7 @@
         }
         to {
           opacity: 0;
-          transform: scale3d(1.06, 1.06, 1);
+          transform: scale3d(0.965, 0.965, 1);
         }
       }
     </style>

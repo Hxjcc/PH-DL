@@ -1,23 +1,22 @@
 <script setup lang="ts">
-// Rendering is handled by the SVG template.
+// Pure CSS border-ring compositor spinner for smooth rotation under main-thread load.
 </script>
 
 <template>
-  <svg class="smooth-spinner" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-    <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.8" opacity="0.16" />
-    <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-dasharray="38 19" />
-  </svg>
+  <span class="smooth-spinner" aria-hidden="true" />
 </template>
 
 <style scoped>
 .smooth-spinner {
-  display: block;
+  display: inline-block;
+  box-sizing: border-box;
+  border-radius: 9999px;
+  border: 2px solid color-mix(in srgb, currentColor 22%, transparent);
+  border-top-color: currentColor;
   contain: strict;
   will-change: transform;
   transform: translate3d(0, 0, 0);
   backface-visibility: hidden;
-  shape-rendering: geometricPrecision;
-  transform-origin: center;
 }
 @media (prefers-reduced-motion: no-preference) {
   .smooth-spinner {

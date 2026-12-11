@@ -1,4 +1,5 @@
 import { nextTick, reactive, readonly } from 'vue'
+import { waitForCalmFrames } from '../utils/afterPaint'
 
 type AuthTransitionKind = 'entry' | 'login' | 'logout'
 type AuthTransitionPhase = 'cover' | 'covered' | 'reveal'
@@ -9,13 +10,9 @@ const state = reactive<{ visible: boolean; kind: AuthTransitionKind; phase: Auth
   phase: 'cover',
 })
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
-const waitForPaintFrames = () =>
-  typeof requestAnimationFrame === 'function'
-    ? new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
-    : Promise.resolve()
 const COVER_MS = 260
 const ENTRY_HOLD_MS = 100
-const REVEAL_MS = 780
+const REVEAL_MS = 700
 
 export function useAuthTransition() {
   async function run(kind: AuthTransitionKind, action?: () => unknown): Promise<void> {
@@ -35,7 +32,7 @@ export function useAuthTransition() {
       await action?.()
     } finally {
       await nextTick()
-      await waitForPaintFrames()
+      await waitForCalmFrames({ requiredFrames: 2, minCalmMs: 80, maxFrameMs: 30, maxWaitMs: 360 })
       state.phase = 'reveal'
       await wait(REVEAL_MS)
       state.visible = false
