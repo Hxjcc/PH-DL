@@ -23,6 +23,7 @@ import ConfirmPopover from '../components/ui/ConfirmPopover.vue'
 import JobCard from '../components/JobCard.vue'
 import Select from '../components/ui/Select.vue'
 import { JOB_LIMITS } from '../utils/listPreferences'
+import { scheduleAfterPaint } from '../utils/afterPaint'
 
 const store = useAppStore()
 const route = useRoute()
@@ -61,10 +62,29 @@ const categoryPills = computed(() => {
   return pills
 })
 
+const INITIAL_RENDER_JOBS = 8
+const renderAllJobs = ref(typeof requestAnimationFrame !== 'function')
+let cancelRenderJobs: (() => void) | null = null
+
+function scheduleFullJobsRender() {
+  if (renderAllJobs.value) return
+  cancelRenderJobs?.()
+  cancelRenderJobs = scheduleAfterPaint(() => {
+    cancelRenderJobs = null
+    renderAllJobs.value = true
+  })
+}
+
 const visibleJobs = computed(() => {
   if (categoryFilter.value === 'all') return allLoadedJobs.value
   return allLoadedJobs.value.filter((job) => resolveJobCategory(job).group === categoryFilter.value)
 })
+
+const renderedJobs = computed(() =>
+  renderAllJobs.value || visibleJobs.value.length <= INITIAL_RENDER_JOBS
+    ? visibleJobs.value
+    : visibleJobs.value.slice(0, INITIAL_RENDER_JOBS)
+)
 
 let suppressQueryScroll = false
 let syncQueryTimer: ReturnType<typeof setTimeout> | null = null
@@ -245,10 +265,12 @@ let activatedOnce = false
 
 onViewActivated(async () => {
   isRouteActive.value = true
+  scheduleFullJobsRender()
+  const staleMs = store.wsConnected ? 30_000 : 5_000
   const tasks = []
   if (activatedOnce || !store.hydratedFromCache) {
     if (store.targetsCache === null) tasks.push(store.ensureTargets())
-    if (!store.hasRouteCache('jobs') || Date.now() - store.jobsLoadedAt > 3000) {
+    if (!store.hasRouteCache('jobs') || Date.now() - store.jobsLoadedAt > staleMs) {
       tasks.push(store.refreshJobs())
     }
   }
@@ -259,10 +281,14 @@ onViewActivated(async () => {
 
 onViewDeactivated(() => {
   isRouteActive.value = false
+  cancelRenderJobs?.()
+  cancelRenderJobs = null
   clearPendingQuerySync()
 })
 
 onBeforeUnmount(() => {
+  cancelRenderJobs?.()
+  cancelRenderJobs = null
   clearPendingQuerySync()
 })
 </script>
@@ -400,10 +426,11 @@ onBeforeUnmount(() => {
 
       <div v-else class="jobs-list p-1.5 sm:p-4 space-y-2 sm:space-y-3 bg-background rounded-b-[calc(var(--radius-2xl)-1px)]">
         <JobCard
-          v-for="job in visibleJobs"
+          v-for="(job, idx) in renderedJobs"
           :id="`job-${job.id}`"
           :key="job.id"
           v-memo="[job, job.id === runningJobId, job.id === focusedJobId, selectedJobIds.has(job.id), isRouteActive]"
+          :class="[idx >= 5 && job.id !== focusedJobId && job.id !== runningJobId && 'cv-deferred-job-card']"
           :job="job"
           :default-expanded="job.id === runningJobId || job.id === focusedJobId"
           :focused="job.id === focusedJobId"

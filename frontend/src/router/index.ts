@@ -15,13 +15,34 @@ export interface PreloadedRoute {
   component: RouteComponent
 }
 
-const loadLoginView = () => import('../views/LoginView.vue')
-const loadDownloadView = () => import('../views/DownloadView.vue')
-const loadJobsView = () => import('../views/JobsView.vue')
-const loadTargetsView = () => import('../views/TargetsView.vue')
-const loadHistoryView = () => import('../views/HistoryView.vue')
-const loadLogsView = () => import('../views/LogsView.vue')
-const loadSettingsView = () => import('../views/SettingsView.vue')
+const loadedRoutePaths = new Set<string>()
+
+function trackRouteLoader<T>(path: string, loader: () => Promise<T>): () => Promise<T> {
+  let inflight: Promise<T> | null = null
+  return () => {
+    if (!inflight) {
+      inflight = loader().then(
+        (mod) => {
+          loadedRoutePaths.add(path)
+          return mod
+        },
+        (err) => {
+          inflight = null
+          throw err
+        },
+      )
+    }
+    return inflight
+  }
+}
+
+const loadLoginView = trackRouteLoader('/login', () => import('../views/LoginView.vue'))
+const loadDownloadView = trackRouteLoader('/', () => import('../views/DownloadView.vue'))
+const loadJobsView = trackRouteLoader('/jobs', () => import('../views/JobsView.vue'))
+const loadTargetsView = trackRouteLoader('/targets', () => import('../views/TargetsView.vue'))
+const loadHistoryView = trackRouteLoader('/history', () => import('../views/HistoryView.vue'))
+const loadLogsView = trackRouteLoader('/logs', () => import('../views/LogsView.vue'))
+const loadSettingsView = trackRouteLoader('/settings', () => import('../views/SettingsView.vue'))
 
 const workspaceViewLoaders = [
   loadDownloadView,
@@ -32,14 +53,42 @@ const workspaceViewLoaders = [
   loadSettingsView,
 ]
 
+const routeLoadersByPath: Record<string, () => Promise<unknown>> = {
+  '/': loadDownloadView,
+  '/jobs': loadJobsView,
+  '/targets': loadTargetsView,
+  '/history': loadHistoryView,
+  '/logs': loadLogsView,
+  '/settings': loadSettingsView,
+}
+
 let workspaceViewsPrefetched = false
+
+export function isRouteLoaded(path: string): boolean {
+  return loadedRoutePaths.has(path)
+}
+
+export function preloadRouteByPath(path: string) {
+  const loader = routeLoadersByPath[path]
+  if (loader) void loader().catch(() => {})
+}
 
 export function prefetchWorkspaceViews() {
   if (workspaceViewsPrefetched) return
   workspaceViewsPrefetched = true
-  for (const loader of workspaceViewLoaders) {
+  let idx = 0
+  const scheduleNext = () => {
+    if (idx >= workspaceViewLoaders.length) return
+    const loader = workspaceViewLoaders[idx++]
     void loader().catch(() => {})
+    if (idx >= workspaceViewLoaders.length) return
+    if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
+      window.requestIdleCallback(scheduleNext, { timeout: 900 })
+    } else {
+      setTimeout(scheduleNext, 120)
+    }
   }
+  scheduleNext()
 }
 
 declare module 'vue-router' {
@@ -84,6 +133,9 @@ async function resolveAsyncGuard(
 }
 
 export function createAppRouter(preloaded?: PreloadedRoute) {
+  if (preloaded?.path) {
+    loadedRoutePaths.add(preloaded.path)
+  }
   const resolveComponent = (path: string, loader: () => Promise<{ default: RouteComponent }>) =>
     preloaded?.path === path ? preloaded.component : loader
 
@@ -130,7 +182,10 @@ export function createAppRouter(preloaded?: PreloadedRoute) {
       })
       return true
     }
-    if (store.authChecked && !to.meta.public && store.authenticated && store.hasRouteCache(to.name)) {
+    if (store.authChecked && !to.meta.public && store.authenticated) {
+      if (!store.hasRouteCache(to.name)) {
+        void store.ensureRouteData(to.name, hasHistoryFilters(to))
+      }
       return true
     }
     return resolveAsyncGuard(store, to)

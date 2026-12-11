@@ -39,6 +39,7 @@ import {
   readListPreference,
   saveListPreference,
 } from '../utils/listPreferences'
+import { scheduleAfterPaint } from '../utils/afterPaint'
 import Card from '../components/ui/Card.vue'
 import Button from '../components/ui/Button.vue'
 import Badge from '../components/ui/Badge.vue'
@@ -460,12 +461,45 @@ const totalPages = computed(() => {
   return Math.max(1, Math.ceil(filteredTargets.value.length / pageSize.value))
 })
 
+const INITIAL_RENDER_TARGETS = 8
+const renderAllTargets = ref(typeof requestAnimationFrame !== 'function')
+let cancelTargetsHydrate: (() => void) | null = null
+const activeDeleteTargetId = ref<number | null>(null)
+const deleteTargetPopoverOpen = ref(false)
+
+function scheduleFullTargetsRender() {
+  if (renderAllTargets.value) return
+  cancelTargetsHydrate?.()
+  cancelTargetsHydrate = scheduleAfterPaint(() => {
+    cancelTargetsHydrate = null
+    renderAllTargets.value = true
+  })
+}
+
+function warmDeleteTargetPopover(id: number) {
+  if (activeDeleteTargetId.value !== id) {
+    deleteTargetPopoverOpen.value = false
+    activeDeleteTargetId.value = id
+  }
+}
+
+function openDeleteTargetPopoverNow(id: number) {
+  activeDeleteTargetId.value = id
+  deleteTargetPopoverOpen.value = true
+}
+
 const pagedTargets = computed(() => {
   if (pageSize.value <= 0) return filteredTargets.value
   const safePage = Math.min(Math.max(1, currentPage.value), totalPages.value)
   const start = (safePage - 1) * pageSize.value
   return filteredTargets.value.slice(start, start + pageSize.value)
 })
+
+const renderedTargets = computed(() =>
+  renderAllTargets.value || pagedTargets.value.length <= INITIAL_RENDER_TARGETS
+    ? pagedTargets.value
+    : pagedTargets.value.slice(0, INITIAL_RENDER_TARGETS)
+)
 
 let applyingRouteQuery = false
 
@@ -606,7 +640,7 @@ function warmTargetPageAvatars(page: number) {
 }
 
 function isDeferredTargetCard(idx: number) {
-  return pagedTargets.value.length > 48 && idx >= 36
+  return idx >= 6
 }
 
 watch(
@@ -614,17 +648,15 @@ watch(
   (list) => {
     cancelAvatarWarmSchedule()
     if (list.length === 0) return
-    // Pin visible page avatars in Blink's in-memory image cache so revisiting pages or toggling
-    // grid/table views renders cached bitmaps synchronously without a 1-frame gray flash.
-    const immediateLimit = Math.min(list.length, 48)
-    for (let i = 0; i < immediateLimit; i++) {
-      if (list[i]?.avatar_url) warmAvatarUrl(list[i].avatar_url)
-    }
-    if (pageSize.value <= 0 || pageSize.value > 48 || totalPages.value <= 1) return
     const page = currentPage.value
     const run = () => {
       avatarWarmHandle = null
       avatarWarmUsesIdle = false
+      const immediateLimit = Math.min(list.length, 48)
+      for (let i = 0; i < immediateLimit; i++) {
+        if (list[i]?.avatar_url) warmAvatarUrl(list[i].avatar_url)
+      }
+      if (pageSize.value <= 0 || pageSize.value > 48 || totalPages.value <= 1) return
       warmTargetPageAvatars(page + 1)
       warmTargetPageAvatars(page - 1)
     }
@@ -633,7 +665,7 @@ watch(
       avatarWarmHandle = window.requestIdleCallback(run, { timeout: 600 })
     } else if (typeof window !== 'undefined') {
       avatarWarmUsesIdle = false
-      avatarWarmHandle = window.setTimeout(run, 120)
+      avatarWarmHandle = window.setTimeout(run, 150)
     }
   },
   { immediate: true },
@@ -691,21 +723,25 @@ watch(
 )
 
 onViewActivated(() => {
+  scheduleFullTargetsRender()
+  const staleMs = store.wsConnected ? 30_000 : 5_000
   if (!activatedOnce) {
     activatedOnce = true
     if (store.hydratedFromCache) return
     if (store.targetsCache === null || store.settingsCache === null) {
       loadData({ silent: false })
-    } else if (Date.now() - Math.min(store.targetsLoadedAt, store.settingsLoadedAt) > 3000) {
+    } else if (Date.now() - Math.min(store.targetsLoadedAt, store.settingsLoadedAt) > staleMs) {
       loadData({ silent: true })
     }
     return
   }
-  if (Date.now() - Math.min(store.targetsLoadedAt, store.settingsLoadedAt) > 3000) loadData({ silent: true })
+  if (Date.now() - Math.min(store.targetsLoadedAt, store.settingsLoadedAt) > staleMs) loadData({ silent: true })
 })
 
 function clearLoadingTimer() {
   if (loadingTimer !== null) clearTimeout(loadingTimer)
+  cancelTargetsHydrate?.()
+  cancelTargetsHydrate = null
   cancelTargetHistoryPrefetchTimer()
   cancelAvatarWarmSchedule()
   loading.value = false
@@ -1238,7 +1274,7 @@ async function handleDelete(t: TargetRecord) {
         class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3 sm:gap-4"
       >
         <Card
-          v-for="(t, idx) in pagedTargets"
+          v-for="(t, idx) in renderedTargets"
           :key="t.id"
           :class="[
             'group p-3.5 sm:p-5 flex flex-col justify-between gap-3 sm:gap-4 transition-all duration-200 hover:border-brand/35',
@@ -1393,9 +1429,12 @@ async function handleDelete(t: TargetRecord) {
                 <ExternalLink class="w-3.5 h-3.5" />
               </a>
               <ConfirmPopover
+                v-if="activeDeleteTargetId === t.id"
                 :title="`移除追更目标 '${targetDisplayName(t)}'？`"
                 description="不会删除已有视频的去重历史记录。"
                 confirm-text="移除"
+                :default-open="deleteTargetPopoverOpen"
+                @open-change="(val) => { if (!val) deleteTargetPopoverOpen = false }"
                 @confirm="handleDelete(t)"
               >
                 <Button
@@ -1407,6 +1446,18 @@ async function handleDelete(t: TargetRecord) {
                   <Trash2 class="w-3.5 h-3.5" />
                 </Button>
               </ConfirmPopover>
+              <Button
+                v-else
+                variant="ghost"
+                size="icon"
+                class="h-8 w-8 sm:h-7 sm:w-7 text-muted-foreground hover:text-red-500 hover:bg-red-500/10"
+                title="移除目标"
+                @pointerenter="warmDeleteTargetPopover(t.id)"
+                @focus="warmDeleteTargetPopover(t.id)"
+                @click="openDeleteTargetPopoverNow(t.id)"
+              >
+                <Trash2 class="w-3.5 h-3.5" />
+              </Button>
             </div>
           </div>
         </Card>
@@ -1417,7 +1468,7 @@ async function handleDelete(t: TargetRecord) {
         <!-- Mobile Dense List (< md) -->
         <div class="md:hidden divide-y divide-border">
           <div
-            v-for="(t, idx) in pagedTargets"
+            v-for="(t, idx) in renderedTargets"
             :key="`m-${t.id}`"
             :class="['px-3 py-2.5 flex items-center gap-2.5', isDeferredTargetCard(idx) && 'cv-deferred-target-card']"
           >
@@ -1624,9 +1675,12 @@ async function handleDelete(t: TargetRecord) {
                       <ExternalLink class="w-3.5 h-3.5" />
                     </a>
                     <ConfirmPopover
+                      v-if="activeDeleteTargetId === t.id"
                       :title="`移除追更目标 '${targetDisplayName(t)}'？`"
                       description="不会删除已有视频的去重历史记录。"
                       confirm-text="移除"
+                      :default-open="deleteTargetPopoverOpen"
+                      @open-change="(val) => { if (!val) deleteTargetPopoverOpen = false }"
                       @confirm="handleDelete(t)"
                     >
                       <Button
@@ -1638,6 +1692,18 @@ async function handleDelete(t: TargetRecord) {
                         <Trash2 class="w-3.5 h-3.5" />
                       </Button>
                     </ConfirmPopover>
+                    <Button
+                      v-else
+                      variant="ghost"
+                      size="icon"
+                      class="h-7 w-7 text-muted-foreground hover:text-red-500 hover:bg-red-500/10"
+                      title="移除目标"
+                      @pointerenter="warmDeleteTargetPopover(t.id)"
+                      @focus="warmDeleteTargetPopover(t.id)"
+                      @click="openDeleteTargetPopoverNow(t.id)"
+                    >
+                      <Trash2 class="w-3.5 h-3.5" />
+                    </Button>
                   </div>
                 </td>
               </tr>
@@ -1681,6 +1747,7 @@ async function handleDelete(t: TargetRecord) {
 
     <!-- Add Target Dialog -->
     <Dialog
+      v-if="addModalOpen"
       :open="addModalOpen"
       title="添加自动追更目标"
       description="添加到监控列表后，每日定时任务将增量检测其新发布视频"
@@ -1762,6 +1829,7 @@ async function handleDelete(t: TargetRecord) {
     </Dialog>
 
     <Dialog
+      v-if="baselineModalOpen"
       :open="baselineModalOpen"
       title="初始化视频基线"
       description="登记已有视频以便后续追更时跳过，不会下载视频文件。"
@@ -1787,6 +1855,7 @@ async function handleDelete(t: TargetRecord) {
     </Dialog>
 
     <Dialog
+      v-if="editModalOpen"
       :open="editModalOpen"
       title="编辑监控目标"
       description="修改用户名、目标类型、显示名称或画质偏好；改名时自动同步历史归属"
@@ -1871,6 +1940,7 @@ async function handleDelete(t: TargetRecord) {
     </Dialog>
 
     <SubsPickerModal
+      v-if="subsModalOpen"
       :open="subsModalOpen"
       confirm-label="批量加入追更"
       :show-baseline-option="true"

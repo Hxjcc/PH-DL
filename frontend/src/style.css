@@ -131,8 +131,10 @@
     text-wrap: balance;
   }
 
-  p {
-    text-wrap: pretty;
+  @media (min-width: 768px) {
+    p {
+      text-wrap: pretty;
+    }
   }
 
   @media (min-width: 768px) {
@@ -155,7 +157,6 @@
     color: var(--foreground);
     font-family: var(--font-sans);
     font-optical-sizing: auto;
-    text-rendering: optimizeLegibility;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
@@ -242,6 +243,11 @@
 }
 
 /* Defer layout/paint for strictly off-screen list items (paired with contain-intrinsic-size to prevent jump) */
+.cv-deferred-job-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 168px;
+}
+
 .cv-deferred-job-item {
   content-visibility: auto;
   contain-intrinsic-size: auto none auto 74px;
@@ -263,6 +269,7 @@
 }
 
 @supports not (content-visibility: auto) {
+  .cv-deferred-job-card,
   .cv-deferred-job-item,
   .cv-deferred-history-card,
   .cv-deferred-target-card,

@@ -15,35 +15,18 @@ declare global {
   }
 }
 
-// On warm F5, smartBootAssets() already injected #app-fonts-stylesheet with blocking="render";
-// on cold open (or dev server), kick off the async fonts chunk immediately in parallel.
-const fontsPromise = document.getElementById('app-fonts-stylesheet')
-  ? Promise.resolve()
-  : import('./fonts').catch(() => {})
+// Skip downloading heavy CJK variable webfonts on coarse-pointer mobile devices where native
+// PingFang SC / Android system CJK fonts are already crisp and zero-latency.
+const preferNativeSystemFonts =
+  typeof window !== 'undefined' &&
+  Boolean(window.matchMedia?.('(pointer: coarse)')?.matches)
 
-async function waitForRenderedFonts(maxWaitMs: number): Promise<void> {
-  const deadline = Date.now() + maxWaitMs
-  const raceWithDeadline = (promise: Promise<unknown>): Promise<void> => {
-    const remaining = deadline - Date.now()
-    if (remaining <= 0) return Promise.resolve()
-    return new Promise((resolve) => {
-      let done = false
-      const finish = () => {
-        if (done) return
-        done = true
-        clearTimeout(timer)
-        resolve()
-      }
-      const timer = setTimeout(finish, remaining)
-      promise.then(finish, finish)
-    })
-  }
-  await raceWithDeadline(fontsPromise)
-  if (typeof document !== 'undefined' && document.fonts?.ready) {
-    // Force style/layout once mounted so Chromium schedules loads for rendered unicode-range subsets.
-    void document.body?.offsetHeight
-    await raceWithDeadline(document.fonts.ready)
-  }
+let webFontsTriggered = Boolean(document.getElementById('app-fonts-stylesheet')) || preferNativeSystemFonts
+
+function loadDeferredWebFonts(): void {
+  if (webFontsTriggered) return
+  webFontsTriggered = true
+  void import('./fonts').catch(() => {})
 }
 
 function waitForSingleStylesheet(link: HTMLLinkElement): Promise<void> {
@@ -151,6 +134,7 @@ export function boot(preloadedRoute?: PreloadedRoute): void {
       store.startRealtime()
     }
     const run = () => {
+      loadDeferredWebFonts()
       if (store.authenticated) {
         if (includeRealtimeAndData) {
           store.prefetchAll(filteredHistory)
@@ -161,7 +145,7 @@ export function boot(preloadedRoute?: PreloadedRoute): void {
     if (typeof window.requestIdleCallback === 'function') {
       window.requestIdleCallback(run, { timeout: 1200 })
     } else {
-      setTimeout(run, 150)
+      setTimeout(run, 180)
     }
   }
 
@@ -186,7 +170,6 @@ export function boot(preloadedRoute?: PreloadedRoute): void {
         }
         app.mount('#app')
         await nextTick()
-        await waitForRenderedFonts(240)
         const startReveal = () => {
           dismissBootSplash(true, () => scheduleDeferredWarmup(true, filteredHistory))
         }

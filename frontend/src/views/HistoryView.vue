@@ -49,6 +49,7 @@ import SiteBadge from '../components/SiteBadge.vue'
 import { HISTORY_PAGE_SIZES } from '../utils/listPreferences'
 import { firstQueryStr, isDefaultHistoryQuery, parseHistoryRouteQuery } from '../utils/historyRoute'
 import { safeExternalVideoUrl } from '../utils/videoLinks'
+import { scheduleAfterPaint } from '../utils/afterPaint'
 
 const store = useAppStore()
 const route = useRoute()
@@ -80,6 +81,24 @@ const deleteLocalBatch = ref(false)
 const activeDeleteKey = ref('')
 const deletePopoverDefaultOpen = ref(false)
 const items = shallowRef(cached && initialIsDefault ? [...cached.items] : [])
+const INITIAL_MOBILE_ITEMS = 6
+const renderAllMobileItems = ref(typeof requestAnimationFrame !== 'function')
+let cancelMobileHydrate: (() => void) | null = null
+
+function scheduleFullMobileItems() {
+  if (renderAllMobileItems.value) return
+  cancelMobileHydrate?.()
+  cancelMobileHydrate = scheduleAfterPaint(() => {
+    cancelMobileHydrate = null
+    renderAllMobileItems.value = true
+  })
+}
+
+const renderedMobileItems = computed(() =>
+  renderAllMobileItems.value || items.value.length <= INITIAL_MOBILE_ITEMS
+    ? items.value
+    : items.value.slice(0, INITIAL_MOBILE_ITEMS)
+)
 const total = ref(cached && initialIsDefault ? cached.total : 0)
 const facets = ref<HistoryFacets>(
   cached
@@ -904,6 +923,8 @@ onViewActivated(() => {
   updateDesktopLayout()
   desktopMedia?.addEventListener('change', updateDesktopLayout)
   routeActive = true
+  scheduleFullMobileItems()
+  const staleMs = store.wsConnected ? 30_000 : 5_000
   const { changed } = applyRouteQueryFilters()
   if (changed) {
     activatedOnce = true
@@ -928,20 +949,22 @@ onViewActivated(() => {
     }
     if (!store.hasRouteCache('history')) {
       loadVideos({ silent: false, includeMeta: true })
-    } else if (Date.now() - store.historyLoadedAt > 3000) {
+    } else if (Date.now() - store.historyLoadedAt > staleMs) {
       loadVideos({ silent: true, includeMeta: true })
     } else {
       scheduleAdjacentPrefetch()
     }
     return
   }
-  if (!store.hasRouteCache('history') || Date.now() - store.historyLoadedAt > 3000) {
+  if (!store.hasRouteCache('history') || Date.now() - store.historyLoadedAt > staleMs) {
     loadVideos({ silent: true, includeMeta: true })
   }
 })
 
 function stopHistoryRequests() {
   desktopMedia?.removeEventListener('change', updateDesktopLayout)
+  cancelMobileHydrate?.()
+  cancelMobileHydrate = null
   routeActive = false
   ++reqSeq
   clearTimeout(debounceTimer ?? undefined)
@@ -1032,9 +1055,9 @@ onViewDeactivated(() => {
 
     <!-- Filter Bar + Elevated DataTable / Mobile Card List -->
     <div class="space-y-3">
-      <div class="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2">
-        <div class="flex items-center gap-2 w-full sm:contents">
-          <div class="relative flex-1 min-w-0 sm:min-w-[200px]">
+      <div class="flex flex-col md:flex-row md:flex-wrap md:items-center gap-2">
+        <div class="flex items-center gap-2 w-full md:contents">
+          <div class="relative flex-1 min-w-0 md:min-w-[200px]">
             <span class="pointer-events-none absolute inset-y-0 left-3 flex items-center">
               <Loader2 v-if="fetching" class="w-3.5 h-3.5 text-brand animate-spin" />
               <Search v-else class="w-3.5 h-3.5 text-muted-foreground" />
@@ -1047,11 +1070,12 @@ onViewDeactivated(() => {
             />
           </div>
           <Button
+            v-if="!isDesktop"
             variant="outline"
             size="sm"
             :aria-expanded="mobileFiltersOpen"
             :class="[
-              'sm:hidden h-10 px-3 shrink-0 gap-1.5',
+              'h-10 px-3 shrink-0 gap-1.5',
               mobileFiltersOpen || activeFilterCount > 0 ? 'border-brand/40 bg-brand/8 text-brand' : '',
             ]"
             @click="mobileFiltersOpen = !mobileFiltersOpen"
@@ -1065,23 +1089,23 @@ onViewDeactivated(() => {
               {{ activeFilterCount }}
             </span>
           </Button>
-          <Button variant="outline" size="icon" class="sm:hidden h-10 w-10 shrink-0" title="刷新" @click="handleRefresh">
+          <Button v-if="!isDesktop" variant="outline" size="icon" class="h-10 w-10 shrink-0" title="刷新" @click="handleRefresh">
             <RefreshCw :class="['w-3.5 h-3.5', refreshing ? 'animate-spin text-brand' : '']" />
           </Button>
         </div>
 
-        <div :class="[mobileFiltersOpen ? 'grid' : 'hidden', 'grid-cols-2 gap-2 sm:contents']">
+        <div v-if="isDesktop || mobileFiltersOpen" class="grid grid-cols-2 gap-2 md:contents">
           <Select
             v-model="filters.site"
             :options="siteOptions"
-            class="w-full sm:w-28"
+            class="w-full md:w-28"
             aria-label="筛选站点"
             @change="changeSiteFilter"
           />
           <Select
             v-model="filters.uploader"
             :options="uploaderOptions"
-            class="w-full sm:w-40"
+            class="w-full md:w-40"
             @change="changeFilter"
             @option-hover="scheduleUploaderPrefetch"
             @open-change="(isOpen) => { if (!isOpen) cancelUploaderPrefetchTimer() }"
@@ -1089,28 +1113,28 @@ onViewDeactivated(() => {
           <Select
             v-model="filters.status"
             :options="statusOptions"
-            class="w-full sm:w-32"
+            class="w-full md:w-32"
             @change="changeFilter"
           />
           <Select
             v-model="filters.time_range"
             :options="timeRangeOptions"
-            class="w-full sm:w-32"
+            class="w-full md:w-32"
             @change="changeTimeRange"
           />
           <Select
             v-model="filters.quality"
             :options="qualityOptions"
-            class="w-full sm:w-28"
+            class="w-full md:w-28"
             @change="changeFilter"
           />
           <Select
             v-model="filters.sort_by"
             :options="sortOptions"
-            class="w-full sm:w-32"
+            class="w-full md:w-32"
             @change="changeSortBy"
           />
-          <div class="col-span-2 flex sm:hidden items-center justify-between gap-2 pt-0.5">
+          <div v-if="!isDesktop" class="col-span-2 flex items-center justify-between gap-2 pt-0.5">
             <label for="history-page-size-mobile" class="inline-flex items-center gap-2 text-xs text-muted-foreground">
               每页
               <Select
@@ -1134,7 +1158,7 @@ onViewDeactivated(() => {
           </div>
         </div>
 
-        <div class="hidden sm:contents">
+        <div v-if="isDesktop" class="contents">
           <label for="history-page-size" class="inline-flex items-center gap-2 text-xs text-muted-foreground">
             每页
             <Select
@@ -1232,9 +1256,9 @@ onViewDeactivated(() => {
             :class="['divide-y divide-border transition-opacity duration-150', fetching ? 'opacity-65' : '']"
           >
             <div
-              v-for="(v, idx) in items"
+              v-for="(v, idx) in renderedMobileItems"
               :key="`m-${v.viewkey}`"
-              :class="['px-3.5 py-3 space-y-2', idx >= 8 && 'cv-deferred-history-card']"
+              :class="['px-3.5 py-3 space-y-2', idx >= 4 && 'cv-deferred-history-card']"
             >
               <div class="flex items-start gap-2.5">
                 <button

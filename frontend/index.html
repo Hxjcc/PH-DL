@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" dir="ltr">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
@@ -68,11 +68,20 @@
         overflow: hidden;
         contain: strict;
         isolation: isolate;
+        font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Segoe UI Variable', 'Segoe UI',
+          'Hiragino Sans GB', 'Microsoft YaHei UI', ui-sans-serif, system-ui, sans-serif;
+        line-height: 1.5;
+        font-optical-sizing: auto;
+        text-rendering: auto;
+        font-feature-settings: normal;
+        -webkit-font-smoothing: antialiased;
         color: #09090b;
         --boot-bg: #f8f8fa;
         --boot-bg-36: rgba(248, 248, 250, 0.36);
         --boot-bg-76: rgba(248, 248, 250, 0.76);
         --boot-bg-96: rgba(248, 248, 250, 0.96);
+        --boot-ring: rgba(113, 113, 122, 0.22);
+        --boot-arc: #71717a;
       }
       html.dark.boot-splash-active #boot-splash {
         color: #fafafa;
@@ -80,6 +89,8 @@
         --boot-bg-36: rgba(9, 9, 11, 0.36);
         --boot-bg-76: rgba(9, 9, 11, 0.76);
         --boot-bg-96: rgba(9, 9, 11, 0.96);
+        --boot-ring: rgba(148, 148, 158, 0.24);
+        --boot-arc: #94949e;
       }
       #boot-splash,
       #boot-splash * {
@@ -96,6 +107,8 @@
       }
       .boot-splash-mist {
         transform-origin: 50% 50%;
+        transform: translate3d(0, 0, 0);
+        will-change: transform, opacity;
         background: radial-gradient(
           ellipse 50% 50% at 50% 50%,
           transparent 0%,
@@ -144,12 +157,13 @@
         height: 1rem;
         flex-shrink: 0;
         display: block;
+        border-radius: 9999px;
+        border: 2px solid var(--boot-ring);
+        border-top-color: var(--boot-arc);
         contain: strict;
         will-change: transform;
         transform: translate3d(0, 0, 0);
         backface-visibility: hidden;
-        shape-rendering: geometricPrecision;
-        transform-origin: center;
       }
       #boot-splash.boot-splash-reveal {
         pointer-events: none;
@@ -201,6 +215,16 @@
           transform: scale3d(8.2, 8.2, 1);
         }
       }
+      @media (max-width: 767px) {
+        @keyframes boot-mist-expand {
+          from {
+            transform: scale3d(1, 1, 1);
+          }
+          to {
+            transform: scale3d(4.6, 4.6, 1);
+          }
+        }
+      }
       @keyframes boot-mist-fade {
         from {
           opacity: 1;
@@ -250,10 +274,7 @@
         </svg>
         <div class="boot-splash-title">PH-DL</div>
         <div class="boot-splash-detail">
-          <svg class="boot-splash-spinner" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.8" opacity="0.16" />
-            <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-dasharray="38 19" />
-          </svg>
+          <span class="boot-splash-spinner" aria-hidden="true"></span>
           <span>正在进入工作台</span>
         </div>
       </div>

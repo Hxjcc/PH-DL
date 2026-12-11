@@ -39,6 +39,7 @@ import { computeJobLiveMetrics, resolveJobVisual } from '../utils/jobMeta'
 import { parseVideoLinks } from '../utils/videoLinks'
 import { extractTargetFromInput, parseTargetUsernames } from '../utils/targetInput'
 import { parseSpecificVideoDraft, serializeSpecificVideoSpecs } from '../utils/specificVideos'
+import { scheduleAfterPaint } from '../utils/afterPaint'
 import Card from '../components/ui/Card.vue'
 import Button from '../components/ui/Button.vue'
 import Badge from '../components/ui/Badge.vue'
@@ -564,14 +565,23 @@ const quickRailMaskClass = computed(() => {
   return ''
 })
 
+let cancelQuickScrollMeasure: (() => void) | null = null
+
+function scheduleQuickScrollMeasure() {
+  cancelQuickScrollMeasure?.()
+  cancelQuickScrollMeasure = scheduleAfterPaint(() => {
+    cancelQuickScrollMeasure = null
+    if (isRouteActive.value) measureQuickScroll()
+  })
+}
+
 watch(
   () => quickTargets.value.length,
-  () => { if (isRouteActive.value) updateQuickScrollState() },
+  () => { if (isRouteActive.value) scheduleQuickScrollMeasure() },
   { flush: 'post' },
 )
 
 onMounted(() => {
-  measureQuickScroll()
   if (typeof ResizeObserver !== 'undefined') {
     quickResizeObserver = new ResizeObserver(() => {
       if (isRouteActive.value) updateQuickScrollState()
@@ -583,17 +593,21 @@ onMounted(() => {
 watch(quickRailRef, (el, prev) => {
   if (prev && quickResizeObserver) quickResizeObserver.unobserve(prev)
   if (el && quickResizeObserver) quickResizeObserver.observe(el)
-  if (isRouteActive.value) measureQuickScroll()
+  if (isRouteActive.value) scheduleQuickScrollMeasure()
 }, { flush: 'post' })
 
 onViewDeactivated(() => {
   isRouteActive.value = false
   subsModalOpen.value = false
+  cancelQuickScrollMeasure?.()
+  cancelQuickScrollMeasure = null
   resetQuickScrollReady()
   stopQuickGlide({ immediate: true })
 })
 
 onBeforeUnmount(() => {
+  cancelQuickScrollMeasure?.()
+  cancelQuickScrollMeasure = null
   resetQuickScrollReady()
   stopQuickGlide({ immediate: true })
   quickResizeObserver?.disconnect()
@@ -604,8 +618,8 @@ let activatedOnce = false
 
 onViewActivated(async () => {
   isRouteActive.value = true
+  scheduleQuickScrollMeasure()
   if (!activatedOnce) {
-    measureQuickScroll()
     activatedOnce = true
     if (store.hydratedFromCache) return
     const tasks = []
@@ -624,15 +638,9 @@ onViewActivated(async () => {
     }
     return
   }
-  if (typeof requestAnimationFrame === 'function') {
-    requestAnimationFrame(() => {
-      if (isRouteActive.value) measureQuickScroll()
-    })
-  } else {
-    measureQuickScroll()
-  }
-  if (Date.now() - store.jobsLoadedAt > 3000) store.refreshJobs()
-  if (Date.now() - store.tempFilesLoadedAt > 3000) store.refreshTempFiles()
+  const staleMs = store.wsConnected ? 30_000 : 5_000
+  if (Date.now() - store.jobsLoadedAt > staleMs) store.refreshJobs()
+  if (Date.now() - store.tempFilesLoadedAt > staleMs) store.refreshTempFiles()
 })
 
 function importTxtFile(file: File | undefined) {
@@ -1422,6 +1430,7 @@ async function handleClearTemp() {
     </div>
 
     <SubsPickerModal
+      v-if="subsModalOpen"
       :open="subsModalOpen"
       :site="form.site"
       confirm-label="填入用户名"

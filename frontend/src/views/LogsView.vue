@@ -10,6 +10,7 @@ import Button from '../components/ui/Button.vue'
 import Badge from '../components/ui/Badge.vue'
 import Input from '../components/ui/Input.vue'
 import Switch from '../components/ui/Switch.vue'
+import { scheduleAfterPaint } from '../utils/afterPaint'
 
 const store = useAppStore()
 const levelFilter = ref('ALL')
@@ -54,12 +55,48 @@ const loopHealth = computed(() => {
   }
 })
 
+const INITIAL_TAIL_LOGS = 60
+const renderAllLogs = ref(typeof requestAnimationFrame !== 'function')
+let cancelLogsHydrate: (() => void) | null = null
+let cancelScrollAfterPaint: (() => void) | null = null
+
+const renderedLogs = computed(() =>
+  renderAllLogs.value || filtered.value.length <= INITIAL_TAIL_LOGS
+    ? filtered.value
+    : filtered.value.slice(-INITIAL_TAIL_LOGS)
+)
+
+function scheduleFullLogsRender() {
+  if (renderAllLogs.value) return
+  cancelLogsHydrate?.()
+  cancelLogsHydrate = scheduleAfterPaint(() => {
+    cancelLogsHydrate = null
+    if (!routeActive) return
+    const prevHeight = boxRef.value?.scrollHeight ?? 0
+    renderAllLogs.value = true
+    void nextTick(() => {
+      if (!routeActive || !boxRef.value) return
+      if (autoScroll.value) {
+        boxRef.value.scrollTop = boxRef.value.scrollHeight
+      } else if (prevHeight > 0) {
+        const delta = boxRef.value.scrollHeight - prevHeight
+        if (delta > 0) boxRef.value.scrollTop += delta
+      }
+    })
+  })
+}
+
 async function scrollToBottom(force = false) {
   if (!routeActive || (!force && !autoScroll.value)) return
   await nextTick()
-  if (routeActive && boxRef.value) {
-    boxRef.value.scrollTop = boxRef.value.scrollHeight
-  }
+  if (!routeActive || !boxRef.value) return
+  cancelScrollAfterPaint?.()
+  cancelScrollAfterPaint = scheduleAfterPaint(() => {
+    cancelScrollAfterPaint = null
+    if (routeActive && boxRef.value) {
+      boxRef.value.scrollTop = boxRef.value.scrollHeight
+    }
+  })
 }
 
 watch(() => filtered.value.at(-1), () => { void scrollToBottom() })
@@ -75,10 +112,15 @@ onViewActivated(() => {
     { immediate: true },
   )
   void scrollToBottom(true)
+  scheduleFullLogsRender()
 })
 
 function freezeLogs() {
   routeActive = false
+  cancelScrollAfterPaint?.()
+  cancelScrollAfterPaint = null
+  cancelLogsHydrate?.()
+  cancelLogsHydrate = null
   stopLiveUpdates?.()
   stopLiveUpdates = undefined
 }
@@ -215,11 +257,11 @@ async function handleClear() {
         </div>
 
         <div
-          v-for="(entry, idx) in filtered"
+          v-for="(entry, idx) in renderedLogs"
           :key="entry.boot_id ? `${entry.boot_id}:${entry.id}` : entry.id"
           :class="[
             'flex flex-col sm:flex-row sm:items-start gap-0.5 sm:gap-2.5 px-2 sm:px-2.5 py-1.5 sm:py-1 rounded-lg hover:bg-card transition-colors',
-            filtered.length > 60 && idx >= 25 && idx < filtered.length - 30 && 'cv-deferred-log-row',
+            renderedLogs.length > 60 && idx >= 25 && idx < renderedLogs.length - 30 && 'cv-deferred-log-row',
           ]"
         >
           <div class="flex items-center gap-1.5 sm:gap-2.5 shrink-0">

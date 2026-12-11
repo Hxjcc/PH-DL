@@ -37,6 +37,7 @@ onBeforeUnmount(() => {
     </AppLayout>
     <AuthTransition />
     <Toaster
+      dir="ltr"
       :position="isMobile ? 'top-center' : 'bottom-right'"
       :offset="isMobile ? 'calc(3.75rem + env(safe-area-inset-top, 0px))' : undefined"
       :theme="theme"

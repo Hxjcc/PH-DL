@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { PopoverRoot, PopoverTrigger, PopoverPortal, PopoverContent } from 'reka-ui'
 import {
@@ -15,6 +15,7 @@ import {
   ChevronRight,
   UserRound,
 } from 'lucide-vue-next'
+import { isRouteLoaded, preloadRouteByPath } from '../router'
 import { useAppStore } from '../stores/app'
 import { useAuthTransition } from '../composables/useAuthTransition'
 import { useCloseOnExternalScroll } from '../composables/useCloseOnExternalScroll'
@@ -35,9 +36,35 @@ const collapsed = ref(false)
 const mobileAccountOpen = ref(false)
 const headerAvatarBroken = ref(false)
 const loggingOut = ref(false)
-useCloseOnExternalScroll(mobileAccountOpen, 16)
+const pendingMobileNav = ref<string | null>(null)
+let pendingNavResetTimer: ReturnType<typeof setTimeout> | null = null
 const navRipples = ref<{ id: number; name: string; x: number; y: number; size: number }[]>([])
 let nextNavRippleId = 0
+useCloseOnExternalScroll(mobileAccountOpen, 16)
+
+function clearPendingMobileNav() {
+  pendingMobileNav.value = null
+  if (pendingNavResetTimer !== null) {
+    clearTimeout(pendingNavResetTimer)
+    pendingNavResetTimer = null
+  }
+}
+
+function handleMobileNavClick(name: string, path: string) {
+  if (route.name === name) {
+    clearPendingMobileNav()
+    return
+  }
+  // Only paint optimistic pending highlight while the route chunk is still fetching;
+  // warm switches resolve in the immediate microtask and skipping an extra DOM mutation
+  // avoids a forced layout read inside vue-router's scroll-position capture.
+  if (isRouteLoaded(path)) return
+  pendingMobileNav.value = name
+  if (pendingNavResetTimer !== null) clearTimeout(pendingNavResetTimer)
+  pendingNavResetTimer = setTimeout(clearPendingMobileNav, 1500)
+}
+
+onBeforeUnmount(clearPendingMobileNav)
 
 function handleNavPointerDown(name: string, event: PointerEvent) {
   if (event.button !== 0) return
@@ -66,6 +93,7 @@ watch(
   () => route.fullPath,
   () => {
     mobileAccountOpen.value = false
+    clearPendingMobileNav()
   }
 )
 
@@ -97,6 +125,7 @@ const mobileNavItems = [
   { name: 'logs', path: '/logs', label: '日志', icon: Terminal },
   { name: 'settings', path: '/settings', label: '设置', icon: Settings },
 ]
+const activeMobileNav = computed(() => pendingMobileNav.value ?? String(route.name || 'download'))
 const currentNav = computed(() => allNavItems.find((n) => n.name === route.name) || allNavItems[0])
 const activeJobCount = computed(
   () => Number(store.overview?.queued_count || 0) + (store.overview?.running ? 1 : 0)
@@ -323,7 +352,7 @@ onMounted(() => {
     <div class="flex-1 flex flex-col min-w-0 bg-background">
       <!-- Top Header Bar -->
       <header
-        class="pt-[env(safe-area-inset-top,0px)] pl-[max(0.75rem,env(safe-area-inset-left,0px))] pr-[max(0.75rem,env(safe-area-inset-right,0px))] sm:px-4 md:px-6 border-b border-border bg-header backdrop-blur-md sticky top-0 z-20"
+        class="pt-[env(safe-area-inset-top,0px)] pl-[max(0.75rem,env(safe-area-inset-left,0px))] pr-[max(0.75rem,env(safe-area-inset-right,0px))] sm:px-4 md:px-6 border-b border-border bg-sidebar/[0.97] md:bg-header md:backdrop-blur-md sticky top-0 z-20"
       >
         <div class="h-14 w-full flex items-center justify-between gap-2 sm:gap-3">
         <div class="flex items-center gap-2 min-w-0">
@@ -511,32 +540,34 @@ onMounted(() => {
     <!-- Mobile Bottom Tab Bar (< md) -->
     <nav
       aria-label="主导航"
-      class="fixed bottom-0 inset-x-0 z-30 md:hidden border-t border-border/85 bg-header/95 backdrop-blur-md pb-[env(safe-area-inset-bottom,0px)] pl-[env(safe-area-inset-left,0px)] pr-[env(safe-area-inset-right,0px)] shadow-[0_-4px_18px_-10px_rgba(9,9,11,0.12)] dark:shadow-[0_-4px_18px_-10px_rgba(0,0,0,0.45)]"
+      class="mobile-bottom-nav fixed bottom-0 inset-x-0 z-30 md:hidden border-t border-border/85 bg-sidebar/[0.98] pb-[env(safe-area-inset-bottom,0px)] pl-[env(safe-area-inset-left,0px)] pr-[env(safe-area-inset-right,0px)] shadow-[0_-2px_12px_-6px_rgba(9,9,11,0.08)] dark:shadow-[0_-2px_12px_-6px_rgba(0,0,0,0.4)]"
     >
       <div class="grid grid-cols-6 h-14 px-1">
         <RouterLink
           v-for="item in mobileNavItems"
           :key="item.name"
           :to="item.path"
-          :aria-current="route.name === item.name ? 'page' : undefined"
+          :aria-current="activeMobileNav === item.name ? 'page' : undefined"
           :class="[
-            'relative flex flex-col items-center justify-center gap-1 rounded-lg text-[10px] leading-none no-underline select-none transition-[color,transform] duration-150 active:scale-95 motion-reduce:active:scale-100',
-            route.name === item.name
+            'relative flex flex-col items-center justify-center gap-1 rounded-lg text-[10px] leading-none no-underline select-none touch-manipulation transition-colors duration-100',
+            activeMobileNav === item.name
               ? 'text-foreground font-semibold'
               : 'text-muted-foreground',
           ]"
+          @pointerdown="preloadRouteByPath(item.path)"
+          @click="handleMobileNavClick(item.name, item.path)"
         >
           <span
             aria-hidden="true"
             :class="[
-              'absolute top-0 left-1/2 -translate-x-1/2 h-[2.5px] w-6 rounded-b-full bg-brand transition-[opacity,transform] duration-150',
-              route.name === item.name ? 'opacity-100 scale-x-100' : 'opacity-0 scale-x-50',
+              'absolute top-0 left-1/2 -translate-x-1/2 h-[2.5px] w-6 rounded-b-full bg-brand transition-opacity duration-100',
+              activeMobileNav === item.name ? 'opacity-100' : 'opacity-0',
             ]"
           />
           <span class="relative inline-flex items-center justify-center">
             <component
               :is="item.icon"
-              :class="['w-[18px] h-[18px] transition-colors duration-150', route.name === item.name ? 'text-brand' : '']"
+              :class="['w-[18px] h-[18px]', activeMobileNav === item.name ? 'text-brand' : '']"
             />
             <span
               v-if="item.name === 'jobs' && activeJobCount > 0"
@@ -555,5 +586,10 @@ onMounted(() => {
 <style scoped>
 .sidebar-rail {
   contain: layout style;
+}
+
+.mobile-bottom-nav {
+  contain: layout style paint;
+  transform: translate3d(0, 0, 0);
 }
 </style>

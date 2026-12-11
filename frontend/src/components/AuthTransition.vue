@@ -129,6 +129,12 @@ const message = computed(() => {
   from { transform: scale3d(1, 1, 1); }
   to { transform: scale3d(8.2, 8.2, 1); }
 }
+@media (max-width: 767px) {
+  @keyframes auth-mist-expand {
+    from { transform: scale3d(1, 1, 1); }
+    to { transform: scale3d(4.6, 4.6, 1); }
+  }
+}
 @keyframes auth-mist-fade {
   from { opacity: 1; }
   to { opacity: 0; }

@@ -255,7 +255,7 @@ watch(() => props.open, (isOpen) => {
   } else {
     cancelSubscriptionRequest()
   }
-})
+}, { immediate: true })
 
 onViewDeactivated(cancelSubscriptionRequest)
 onBeforeUnmount(cancelSubscriptionRequest)

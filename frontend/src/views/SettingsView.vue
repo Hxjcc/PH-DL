@@ -572,17 +572,18 @@ async function saveChanges(includes?: (key: string) => boolean) {
 }
 
 onViewActivated(() => {
+  const staleMs = store.wsConnected ? 30_000 : 5_000
   if (!activatedOnce) {
     activatedOnce = true
     if (store.hydratedFromCache) return
     if (!form.value) {
       loadSettings()
-    } else if (Date.now() - store.settingsLoadedAt > 3000) {
+    } else if (Date.now() - store.settingsLoadedAt > staleMs) {
       loadSettings()
     }
     return
   }
-  if (!form.value || Date.now() - store.settingsLoadedAt > 3000) {
+  if (!form.value || Date.now() - store.settingsLoadedAt > staleMs) {
     loadSettings()
   }
 })

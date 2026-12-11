@@ -140,6 +140,7 @@ interface CachedJobItemPage {
 const inflight = new Map<keyof RequestResults, Promise<RequestResults[keyof RequestResults]>>()
 let sessionEpoch = 0
 let persistTimer: Timer | null = null
+let persistIdleId: number | null = null
 let pendingPersist: AppState | null = null
 let persistWindow: Window | undefined
 let lastSnapshot: string | null = null
@@ -732,6 +733,10 @@ function cancelScheduledPersist() {
     clearTimeout(persistTimer)
     persistTimer = null
   }
+  if (persistIdleId !== null && typeof window !== 'undefined' && typeof window.cancelIdleCallback === 'function') {
+    window.cancelIdleCallback(persistIdleId)
+  }
+  persistIdleId = null
   pendingPersist = null
 }
 
@@ -768,7 +773,19 @@ function schedulePersistSessionCache(store: AppState) {
     persistWindow = window
   }
   pendingPersist = store
-  if (persistTimer === null) persistTimer = setTimeout(flushScheduledPersist, SESSION_PERSIST_MS)
+  if (persistTimer === null && persistIdleId === null) {
+    persistTimer = setTimeout(() => {
+      persistTimer = null
+      if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
+        persistIdleId = window.requestIdleCallback(() => {
+          persistIdleId = null
+          flushScheduledPersist()
+        }, { timeout: 1500 })
+      } else {
+        flushScheduledPersist()
+      }
+    }, SESSION_PERSIST_MS)
+  }
 }
 
 function resetInflight() {
