@@ -35,21 +35,49 @@ function detectInitialTheme(): Theme {
 const theme = ref(detectInitialTheme())
 let activeTransition: ViewTransition | null = null
 let fallbackTimer: ReturnType<typeof setTimeout> | null = null
+let transitionClassTimer: ReturnType<typeof setTimeout> | null = null
 
-function syncThemeDocumentMeta(rendered: Theme, metaScheme: ColorScheme) {
-  if (typeof document === 'undefined') return
-  document.documentElement.classList.toggle('dark', rendered === 'dark')
-  const schemeMeta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]')
-  if (schemeMeta) {
-    schemeMeta.content = metaScheme
+function clearTransitionClassTimer() {
+  if (transitionClassTimer !== null) {
+    clearTimeout(transitionClassTimer)
+    transitionClassTimer = null
   }
+}
+
+function scheduleRemoveTransitionClass(root: HTMLElement) {
+  clearTransitionClassTimer()
+  // Defer removing the global `* { transition: none }` class until slightly after
+  // ViewTransition teardown so the full-document style recalc never causes an
+  // end-of-animation hitch on mobile.
+  transitionClassTimer = setTimeout(() => {
+    transitionClassTimer = null
+    if (!activeTransition) {
+      root.classList.remove('theme-view-transition')
+    }
+  }, 60)
+}
+
+function syncThemeColorMeta(rendered: Theme) {
+  if (typeof document === 'undefined') return
   const themeMeta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')
   if (themeMeta) {
     themeMeta.content = THEME_COLORS[rendered] || THEME_COLORS.light
   }
 }
 
-function applyTheme(next: Theme, { persist = true } = {}) {
+function syncThemeDocumentMeta(rendered: Theme, metaScheme: ColorScheme, { syncThemeColor = true } = {}) {
+  if (typeof document === 'undefined') return
+  document.documentElement.classList.toggle('dark', rendered === 'dark')
+  const schemeMeta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]')
+  if (schemeMeta) {
+    schemeMeta.content = metaScheme
+  }
+  if (syncThemeColor) {
+    syncThemeColorMeta(rendered)
+  }
+}
+
+function applyTheme(next: Theme, { persist = true, syncThemeColor = true } = {}) {
   const normalized = next === 'dark' ? 'dark' : 'light'
   theme.value = normalized
 
@@ -70,7 +98,7 @@ function applyTheme(next: Theme, { persist = true } = {}) {
     metaScheme = readStoredOverride() || 'light dark'
   }
 
-  syncThemeDocumentMeta(normalized, metaScheme)
+  syncThemeDocumentMeta(normalized, metaScheme, { syncThemeColor })
 }
 
 if (typeof window !== 'undefined') {
@@ -146,19 +174,26 @@ function transitionTheme(next: Theme, event?: MouseEvent) {
 
   const root = document.documentElement
   const { x, y } = resolveOrigin(event)
-  const endRadius = Math.hypot(
-    Math.max(x, window.innerWidth - x),
-    Math.max(y, window.innerHeight - y)
-  )
+  const isCoarsePointer = Boolean(window.matchMedia?.('(pointer: coarse)')?.matches)
+  // On mobile browsers (especially Android Chrome with dynamic toolbars), the View Transition
+  // snapshot containing block spans the large viewport (100lvh), which can exceed innerHeight.
+  // Oversize endRadius slightly against the full viewport/screen height so the circle sweeps
+  // cleanly past the far corner without snapping on teardown.
+  const vw = Math.max(window.innerWidth, root.clientWidth, window.visualViewport?.width || 0)
+  const vh =
+    Math.max(window.innerHeight, root.clientHeight, window.visualViewport?.height || 0) +
+    (isCoarsePointer ? 120 : 0)
+  const endRadius = Math.ceil(Math.hypot(Math.max(x, vw - x), Math.max(y, vh - y)) * 1.04)
 
+  clearTransitionClassTimer()
   root.classList.add('theme-view-transition')
-  let transition
+  let transition: ViewTransition
   try {
     transition = document.startViewTransition(async () => {
-      applyTheme(normalized)
+      // Defer updating <meta name="theme-color"> until the View Transition finishes so Android
+      // Chrome's native toolbar repaint never competes with the circular clip-path frames.
+      applyTheme(normalized, { syncThemeColor: false })
       await nextTick()
-      // Flush styles synchronously so the new view-transition snapshot captures final theme tokens.
-      void root.offsetHeight
     })
   } catch {
     root.classList.remove('theme-view-transition')
@@ -170,7 +205,6 @@ function transitionTheme(next: Theme, event?: MouseEvent) {
 
   transition.ready
     .then(() => {
-      root.classList.remove('theme-view-transition')
       root.animate(
         {
           clipPath: [
@@ -179,23 +213,29 @@ function transitionTheme(next: Theme, event?: MouseEvent) {
           ],
         },
         {
-          duration: 460,
-          easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+          duration: isCoarsePointer ? 360 : 420,
+          easing: 'cubic-bezier(0.4, 0, 0.2, 1)',
+          fill: 'forwards',
           pseudoElement: '::view-transition-new(root)',
         }
       )
     })
     .catch(() => {
-      root.classList.remove('theme-view-transition')
+      syncThemeColorMeta(normalized)
+      if (activeTransition === transition) {
+        activeTransition = null
+      }
+      scheduleRemoveTransitionClass(root)
     })
 
   transition.finished
     .catch(() => {})
     .finally(() => {
-      root.classList.remove('theme-view-transition')
+      syncThemeColorMeta(normalized)
       if (activeTransition === transition) {
         activeTransition = null
       }
+      scheduleRemoveTransitionClass(root)
     })
 }
 

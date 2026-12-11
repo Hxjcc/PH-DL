@@ -309,6 +309,7 @@
 }
 
 /* Smooth circular View Transition for Light / Dark theme switching */
+::view-transition-group(root),
 ::view-transition-old(root),
 ::view-transition-new(root) {
   animation: none;
@@ -321,6 +322,7 @@
 
 ::view-transition-new(root) {
   z-index: 9999;
+  will-change: clip-path;
 }
 
 html.theme-view-transition *,
@@ -500,6 +502,11 @@ html.theme-fallback-transition * {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {
+    animation: none !important;
+  }
   .btn-ripple-circle { display: none; }
   .animate-select-in,
   .animate-select-out,
