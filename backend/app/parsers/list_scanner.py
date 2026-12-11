@@ -17,7 +17,7 @@ from ..services.filename import extract_date_from_cdn_url
 from .http_session import TaskHttpContext
 from .target import SubscribeAction, extract_subscribe_action, select_many, select_one
 from .video import parse_duration_seconds, safe_video_page_url
-from .xhamster import build_xhamster_list_url, is_xhamster_url, scan_xhamster_list_pages
+from .xhamster import build_xhamster_list_url, build_xhamster_shorts_list_url, is_xhamster_url, scan_xhamster_list_pages
 
 PH_BASE_URL = "https://www.pornhub.com"
 _MAX_SCOPE = 10_000
@@ -234,8 +234,18 @@ def parse_page_video_specs(spec_str: Optional[str]) -> Optional[Dict[int, Set[in
     return result
 
 
-def build_target_list_url(username: Optional[str], target_type: str, site: str = "pornhub") -> str:
+def build_target_list_url(
+    username: Optional[str],
+    target_type: str,
+    site: str = "pornhub",
+    *,
+    shorts_only: bool = False,
+) -> str:
     if (site or "pornhub").strip().lower() in {"xhamster", "xh"}:
+        if shorts_only:
+            shorts_url = build_xhamster_shorts_list_url(username, target_type, page=1)
+            if shorts_url:
+                return shorts_url
         return build_xhamster_list_url(username, target_type, page=1)
     t = (target_type or "model").strip().lower()
     if t == "liked":
@@ -573,6 +583,7 @@ async def scan_list_pages(
     on_page: Optional[Callable[[List[ListedVideo]], Awaitable[None]]] = None,
     on_page_progress: Optional[Callable[[int, int, int], None]] = None,
     on_error: Optional[Callable[[str], None]] = None,
+    include_shorts: bool = True,
 ) -> List[ListedVideo]:
     """Scan list pages with bounded prefetch, optionally streaming each page to a callback."""
     if is_xhamster_url(initial_url):
@@ -596,6 +607,7 @@ async def scan_list_pages(
             on_page=on_page,
             on_page_progress=on_page_progress,
             on_error=on_error,
+            include_shorts=include_shorts,
         )
     specific_map = {} if catch_up else (parse_page_video_specs(videos_spec) or {})
     if catch_up:

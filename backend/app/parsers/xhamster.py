@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import html as html_lib
 import json
 import os
@@ -10,6 +11,7 @@ import random
 import re
 import urllib.parse
 import uuid
+import weakref
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Dict, Iterator, List, Optional, Set, Tuple
@@ -18,11 +20,29 @@ from ..cancel import StopRequested, until_stopped
 from ..services.filename import normalize_published_date
 from .http_session import TaskHttpContext, parse_cookie_string
 from .target import SubscribeAction, SubscribeResult
-from .urls import is_site_url, is_xhamster_host
+from .urls import is_media_url, is_site_url, is_xhamster_host
 
 XH_ORIGIN = "https://xhamster.com"
 _XH_HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
 _XH_PRINTABLE_RE = re.compile(r"^[\x20-\x7E]+$")
+_XH_SUBDOMAIN_LABEL_RE = re.compile(r"^[a-zA-Z0-9-]+$")
+_XH_XPLAYER_SCRIPT_RE = re.compile(
+    r'<script\b[^>]*\bsrc=["\']([^"\']*xplayer[^"\']*\.js(?:\?[^"\']*)?)["\']',
+    re.IGNORECASE,
+)
+_XH_QUOTED_B64_RE = re.compile(r'["\']([A-Za-z0-9+/=_-]{100,400})["\']')
+_XH_RAW_CFG_JSON_RE = re.compile(r'\{[^{}]*"table"\s*:\s*"[^"]{64}"[^{}]*\}')
+_XH_USER_SHORTS_NAV_RE = re.compile(
+    r'<a\b[^>]*\bhref=["\']([^"\']*/users/[^"\'/]+/shorts)["\'][^>]*>(.*?)</a>',
+    re.IGNORECASE | re.DOTALL,
+)
+_XH_NAV_COUNT_RE = re.compile(
+    r'<span\b[^>]*\bclass=["\'][^"\']*\bvalue\b[^"\']*["\'][^>]*>\s*([^<]+?)\s*</span>',
+    re.IGNORECASE,
+)
+_JS_OBF_B64_LOOKUP = {
+    ch: idx for idx, ch in enumerate("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/=")
+}
 _XH_INITIALS_RE = re.compile(r"window\.initials\s*=\s*\{")
 _XH_RESOLUTION_RE = re.compile(r"RESOLUTION\s*=\s*(\d+)\s*x\s*(\d+)", re.IGNORECASE)
 _XH_BANDWIDTH_RE = re.compile(r"(?:AVERAGE-)?BANDWIDTH\s*=\s*(\d+)", re.IGNORECASE)
@@ -55,7 +75,7 @@ def extract_xhamster_viewkey(url: Optional[str]) -> Optional[str]:
     if len(parts) < 2:
         return None
     head = parts[0].lower()
-    if head in {"videos", "movies"}:
+    if head in {"videos", "movies", "shorts"}:
         slug = parts[1].strip()
         if legacy := re.fullmatch(r"video-([0-9]+)", slug):
             return f"xh_{legacy.group(1)}"
@@ -79,6 +99,44 @@ def build_xhamster_video_page_url(viewkey: str) -> str:
     legacy = re.fullmatch(r"xh_([0-9]+)", viewkey)
     slug = f"video-{legacy.group(1)}" if legacy else urllib.parse.quote(viewkey, safe="")
     return f"{XH_ORIGIN}/videos/{slug}"
+
+
+def build_xhamster_short_page_url(viewkey: str) -> str:
+    if re.fullmatch(r"xh_([0-9]+)", viewkey or ""):
+        return build_xhamster_video_page_url(viewkey)
+    slug = urllib.parse.quote((viewkey or "").strip(), safe="")
+    return f"{XH_ORIGIN}/shorts/{slug}"
+
+
+def is_xhamster_short_url(url: Optional[str]) -> bool:
+    """Return True for a single xHamster Short video page URL (``/shorts/<slug>``)."""
+    raw = (url or "").strip()
+    if not raw or not is_xhamster_url(raw):
+        return False
+    try:
+        parts = [p for p in urllib.parse.urlparse(raw).path.strip("/").split("/") if p]
+    except ValueError:
+        return False
+    return len(parts) >= 2 and parts[0].lower() == "shorts" and extract_xhamster_viewkey(raw) is not None
+
+
+def is_xhamster_shorts_list_url(url: Optional[str]) -> bool:
+    """Return True for an xHamster creator/pornstar/channel/user ``/shorts`` listing URL."""
+    raw = (url or "").strip()
+    if not raw or not is_xhamster_url(raw):
+        return False
+    try:
+        parts = [p for p in urllib.parse.urlparse(raw).path.strip("/").split("/") if p]
+    except ValueError:
+        return False
+    if len(parts) < 3:
+        return False
+    head = parts[0].lower()
+    if head not in {"creators", "pornstars", "channels", "users"}:
+        return False
+    if head == "users" and len(parts) >= 4 and parts[1].lower() == "profiles":
+        return parts[3].lower() == "shorts"
+    return parts[2].lower() == "shorts"
 
 
 def is_xhamster_video_url(url: Optional[str]) -> bool:
@@ -149,7 +207,7 @@ def _prng_bytes(algo: int, seed: int) -> Iterator[int]:
 
 
 def decode_xhamster_hex(encoded: str) -> Optional[str]:
-    """Decode a full hex-obfuscated xHamster string (``oY``). Returns ``None`` if not encoded."""
+    """Decode a full hex-obfuscated xHamster string (legacy ``oY``). Returns ``None`` if not encoded."""
     if not isinstance(encoded, str):
         return None
     length = len(encoded)
@@ -176,11 +234,366 @@ def decode_xhamster_hex(encoded: str) -> Optional[str]:
     return None
 
 
-def decode_xhamster_url(value: str) -> str:
-    """Decode either a full hex-obfuscated URL or an obfuscated first path token (``oV``)."""
+# ---------------------------------------------------------------------------
+# v2 Custom-Base64 + 6-PRNG URL Decryption & xplayerRev Rewriting
+# (exact port of xplayer.js modules 51991 & 17686)
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class XhCipherConfig:
+    config_id: int
+    key: int
+    table: str
+    order: Tuple[int, ...]
+    lookup: Dict[str, int]
+
+
+def _build_xh_v2_config(config_id: int, key: int, table: str, order: Tuple[int, ...]) -> XhCipherConfig:
+    return XhCipherConfig(
+        config_id=int(config_id),
+        key=int(key) & 0xFFFFFFFF,
+        table=table,
+        order=tuple(int(x) for x in order),
+        lookup={ch: idx for idx, ch in enumerate(table)},
+    )
+
+
+_DEFAULT_XH_V2_CONFIG = _build_xh_v2_config(
+    config_id=1,
+    key=1237489019,
+    table="mK5kEwoGMevnTQcqLdYz-jt394J6xy_10hSIPAROBW8lCUrZiHVDp2gNufsbX7aF",
+    order=(4, 5, 1, 0, 2, 3),
+)
+_ACTIVE_XH_V2_CONFIG: XhCipherConfig = _DEFAULT_XH_V2_CONFIG
+_XH_SCRIPT_CONFIG_CACHE: Dict[str, Optional[XhCipherConfig]] = {}
+_XH_SCRIPT_CACHE_MAX = 16
+_XH_REFRESH_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
+
+
+def _rotl32(value: int, shift: int) -> int:
+    n = shift & 31
+    v = value & 0xFFFFFFFF
+    if n == 0:
+        return v
+    return (((v << n) & 0xFFFFFFFF) | (v >> (32 - n))) & 0xFFFFFFFF
+
+
+def _prng_v2_step(algo: int, state: int) -> Tuple[int, int]:
+    t = state & 0xFFFFFFFF
+    if algo == 0:
+        e = (t + 0x8164D35D) & 0xFFFFFFFF
+        n = ((e ^ (e >> 15)) * 0x37C82373) & 0xFFFFFFFF
+        o = ((n ^ (n >> 13)) * 0x0A4955D1) & 0xFFFFFFFF
+        return e, (o ^ (o >> 16)) & 0xFF
+    if algo == 1:
+        e = (((t * 0xC2569A5D) & 0xFFFFFFFF) + 0x0299B133) & 0xFFFFFFFF
+        return e, ((e ^ (e >> 17)) >> (((e >> 28) + 8) & 31)) & 0xFF
+    if algo == 2:
+        e = (t + 0x697D0BB7) & 0xFFFFFFFF
+        n = (e ^ ((e << 7) & 0xFFFFFFFF)) & 0xFFFFFFFF
+        m = ((n ^ (n >> 11)) * 0xFB43A483) & 0xFFFFFFFF
+        return e, (m >> 19) & 0xFF
+    if algo == 3:
+        e = (t + 0xE5939839) & 0xFFFFFFFF
+        n = ((_rotl32(e, 11) ^ e) + 0x2965C351) & 0xFFFFFFFF
+        m = ((n ^ (n >> 12)) * 0x0228CE65) & 0xFFFFFFFF
+        return e, (m >> 21) & 0xFF
+    if algo == 4:
+        e = (((t * 0xAADAD1E9) & 0xFFFFFFFF) + 0xEC5E86A1) & 0xFFFFFFFF
+        return e, _rotl32((e ^ (e >> 13)) & 0xFFFFFFFF, 32 - (e >> 27)) & 0xFF
+    e = (t + 0xA645B893) & 0xFFFFFFFF
+    n = (e * 0x6A077C9D) & 0xFFFFFFFF
+    o = ((n ^ (n >> 16)) * 0xD6EA4269) & 0xFFFFFFFF
+    return e, (((o ^ (o >> 12)) + (e >> 7)) & 0xFFFFFFFF) >> 8 & 0xFF
+
+
+def decode_xhamster_v2(encoded: str, config: Optional[XhCipherConfig] = None) -> Optional[str]:
+    """Decode an xHamster v2 custom-Base64 + 6-PRNG obfuscated string. Returns ``None`` if invalid."""
+    if not isinstance(encoded, str):
+        return None
+    length = len(encoded)
+    if length == 0 or (length & 3) == 1:
+        return None
+    cfg = config or _ACTIVE_XH_V2_CONFIG
+    lookup = cfg.lookup
+    raw = bytearray()
+    for pos in range(0, length, 4):
+        chunk = encoded[pos : pos + 4]
+        chunk_len = len(chunk)
+        acc = 0
+        for j in range(4):
+            if j < chunk_len:
+                idx = lookup.get(chunk[j], -1)
+                if idx < 0:
+                    return None
+            else:
+                idx = 0
+            acc = (acc << 6) | idx
+        for j in range(chunk_len - 1):
+            raw.append((acc >> (16 - 8 * j)) & 0xFF)
+    if len(raw) <= 5:
+        return None
+
+    body_len = len(raw) - 4
+    key = cfg.key
+    footer = raw[body_len] | (raw[body_len + 1] << 8) | (raw[body_len + 2] << 16) | (raw[body_len + 3] << 24)
+    a = (footer ^ key) & 0xFFFFFFFF
+    algo = cfg.order[(((a * 0xE8980BA3) & 0xFFFFFFFF) >> 16) % 6]
+    state = (a + key) & 0xFFFFFFFF
+
+    dec = bytearray(body_len)
+    for idx in range(body_len):
+        state, kb = _prng_v2_step(algo, state)
+        dec[idx] = raw[idx] ^ kb
+
+    payload = dec[:-1]
+    if not payload or not all(32 <= b <= 126 for b in payload):
+        return None
+
+    checksum = key
+    for b in payload:
+        checksum = ((checksum ^ b) * 0x7B18FB91) & 0xFFFFFFFF
+    if (checksum >> 24) != dec[-1]:
+        return None
+    return payload.decode("ascii")
+
+
+def _parse_xh_v2_config_dict(data: Any) -> Optional[XhCipherConfig]:
+    if not isinstance(data, dict):
+        return None
+    key = data.get("key")
+    table = data.get("table")
+    order = data.get("order")
+    cfg_id = data.get("id", 0)
+    if not (isinstance(key, int) and not isinstance(key, bool)):
+        return None
+    if not (isinstance(table, str) and len(table) == 64 and len(set(table)) == 64):
+        return None
+    if not (
+        isinstance(order, list)
+        and len(order) == 6
+        and all(isinstance(x, int) and not isinstance(x, bool) and 0 <= x <= 5 for x in order)
+    ):
+        return None
+    if not (isinstance(cfg_id, int) and not isinstance(cfg_id, bool)):
+        cfg_id = 0
+    return _build_xh_v2_config(cfg_id, key, table, tuple(order))
+
+
+def _decode_js_obfuscator_b64(token: str) -> Optional[str]:
+    out = bytearray()
+    i = 0
+    acc = 0
+    for ch in token:
+        n = _JS_OBF_B64_LOOKUP.get(ch, -1)
+        if n < 0:
+            return None
+        acc = ((acc << 6) | n) if (i & 3) else n
+        if i & 3:
+            out.append((acc >> ((-2 * (i + 1)) & 6)) & 0xFF)
+        i += 1
+    try:
+        return out.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def extract_xhamster_v2_config_from_js(js_text: str) -> Optional[XhCipherConfig]:
+    """Locate the v2 cipher config JSON (``{id, key, table, order}``) inside an ``xplayer.js`` bundle."""
+    if not isinstance(js_text, str) or not js_text:
+        return None
+
+    regions: List[str] = []
+    for marker in ("0xe8980ba3", "0x7b18fb91"):
+        idx = js_text.find(marker)
+        if idx != -1:
+            regions.append(js_text[max(0, idx - 8192) : min(len(js_text), idx + 8192)])
+    regions.append(js_text)
+
+    seen_tokens: Set[str] = set()
+    for region in regions:
+        for raw_m in _XH_RAW_CFG_JSON_RE.finditer(region):
+            try:
+                parsed = json.loads(raw_m.group(0))
+            except (ValueError, TypeError):
+                continue
+            cfg = _parse_xh_v2_config_dict(parsed)
+            if cfg is not None:
+                return cfg
+
+        for m in _XH_QUOTED_B64_RE.finditer(region):
+            token = m.group(1)
+            if token in seen_tokens:
+                continue
+            seen_tokens.add(token)
+
+            candidates: List[str] = []
+            swapped = _decode_js_obfuscator_b64(token)
+            if swapped:
+                candidates.append(swapped)
+            try:
+                padded = token + ("=" * ((4 - len(token) % 4) % 4))
+                std_dec = base64.b64decode(padded, validate=False).decode("utf-8")
+                if std_dec and std_dec != swapped:
+                    candidates.append(std_dec)
+            except Exception:
+                pass
+
+            for dec in candidates:
+                if not dec.startswith("{") or '"table"' not in dec:
+                    continue
+                try:
+                    parsed = json.loads(dec)
+                except (ValueError, TypeError):
+                    continue
+                cfg = _parse_xh_v2_config_dict(parsed)
+                if cfg is not None:
+                    return cfg
+    return None
+
+
+def _extract_xplayer_script_urls(html: str) -> List[str]:
+    if not isinstance(html, str) or not html:
+        return []
+    urls: List[str] = []
+    seen: Set[str] = set()
+    for m in _XH_XPLAYER_SCRIPT_RE.finditer(html):
+        raw = html_lib.unescape(m.group(1)).strip()
+        if not raw:
+            continue
+        if raw.startswith("//"):
+            raw = f"https:{raw}"
+        elif raw.startswith("/"):
+            raw = f"{XH_ORIGIN}{raw}"
+        low = raw.lower()
+        if "/locales/" in low or raw in seen:
+            continue
+        if is_media_url(raw, "xhamster"):
+            seen.add(raw)
+            urls.append(raw)
+    return urls
+
+
+async def _refresh_xhamster_v2_config_from_html(
+    ctx: TaskHttpContext,
+    html: str,
+    referer: str,
+    timeout: float,
+) -> Optional[XhCipherConfig]:
+    global _ACTIVE_XH_V2_CONFIG
+    script_urls = _extract_xplayer_script_urls(html)
+    if not script_urls:
+        return None
+
+    loop = asyncio.get_running_loop()
+    lock = _XH_REFRESH_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _XH_REFRESH_LOCKS[loop] = lock
+
+    async with lock:
+        for script_url in script_urls[:2]:
+            if script_url in _XH_SCRIPT_CONFIG_CACHE:
+                cached = _XH_SCRIPT_CONFIG_CACHE[script_url]
+                if cached is not None:
+                    _ACTIVE_XH_V2_CONFIG = cached
+                    return cached
+                continue
+            res, _ = await ctx.fetch_with_pow(
+                script_url,
+                headers=_xh_headers(referer),
+                timeout=timeout,
+                max_retries=1,
+                log_label="xHamster xplayer.js 密钥配置",
+            )
+            cfg = extract_xhamster_v2_config_from_js(res.text) if (res is not None and res.status_code < 400 and res.text) else None
+            if len(_XH_SCRIPT_CONFIG_CACHE) >= _XH_SCRIPT_CACHE_MAX:
+                _XH_SCRIPT_CONFIG_CACHE.clear()
+            _XH_SCRIPT_CONFIG_CACHE[script_url] = cfg
+            if cfg is not None:
+                _ACTIVE_XH_V2_CONFIG = cfg
+                return cfg
+    return None
+
+
+def decode_xhamster_rev(raw_rev: Any, *, v2_config: Optional[XhCipherConfig] = None) -> Dict[str, str]:
+    """Decode ``window.initials.xplayerRev`` into a ``source_key -> cdn_subdomain`` map."""
+    if isinstance(raw_rev, dict):
+        return {k: v for k, v in raw_rev.items() if isinstance(k, str) and isinstance(v, str)}
+    if not isinstance(raw_rev, str) or not raw_rev.strip():
+        return {}
+    decoded = decode_xhamster_v2(raw_rev.strip(), config=v2_config)
+    if decoded is None:
+        decoded = decode_xhamster_hex(raw_rev.strip())
+    if not decoded:
+        return {}
+    try:
+        parsed = json.loads(decoded)
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    return {k: v for k, v in parsed.items() if isinstance(k, str) and isinstance(v, str)}
+
+
+def _replace_url_subdomain(url: str, subdomain: str) -> str:
+    if not url or not subdomain or not _XH_SUBDOMAIN_LABEL_RE.fullmatch(subdomain):
+        return url
+    proto_rel = url.startswith("//")
+    work = f"https:{url}" if proto_rel else url
+    try:
+        parsed = urllib.parse.urlsplit(work)
+    except ValueError:
+        return url
+    host = (parsed.hostname or "").strip()
+    if not host:
+        return url
+    parts = host.split(".")
+    if len(parts) < 2:
+        return url
+    parts[0] = subdomain
+    netloc = ".".join(parts)
+    if parsed.port is not None:
+        netloc = f"{netloc}:{parsed.port}"
+    rebuilt = urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
+    return rebuilt.removeprefix("https:") if proto_rel else rebuilt
+
+
+def apply_xhamster_rev(sources: Any, rev_map: Optional[Dict[str, str]], _path: Tuple[str, ...] = ()) -> Any:
+    """Apply ``xplayerRev`` CDN subdomain overrides to decoded ``xplayerSettings.sources``."""
+    if not isinstance(sources, (dict, list)) or not isinstance(rev_map, dict) or not rev_map:
+        return sources
+    if isinstance(sources, list):
+        return [apply_xhamster_rev(item, rev_map, _path + (str(idx),)) for idx, item in enumerate(sources)]
+
+    out: Dict[str, Any] = {}
+    for k, v in sources.items():
+        if isinstance(v, (dict, list)):
+            out[k] = apply_xhamster_rev(v, rev_map, _path + (k,))
+        elif k in ("url", "fallback") and isinstance(v, str):
+            rev_key: Optional[str] = None
+            if len(_path) >= 2:
+                section, codec = _path[0], _path[1]
+                if section == "hls":
+                    rev_key = f"hls.{codec}" if k == "url" else f"hls.{codec}.fallback"
+                elif section == "standard":
+                    raw_q = sources.get("quality")
+                    q = raw_q if isinstance(raw_q, str) and raw_q else (_path[2] if len(_path) > 2 else "")
+                    if q:
+                        rev_key = f"standard.{codec}.{q}.{'prime' if k == 'url' else 'fallback'}"
+            sub = rev_map.get(rev_key) if rev_key else None
+            out[k] = _replace_url_subdomain(v, sub) if isinstance(sub, str) and sub else v
+        else:
+            out[k] = v
+    return out
+
+
+def decode_xhamster_url(value: str, *, v2_config: Optional[XhCipherConfig] = None) -> str:
+    """Decode an xHamster obfuscated URL (v2 Base64, legacy full hex, or legacy first path token)."""
     if not isinstance(value, str) or not value:
         return value
-    direct = decode_xhamster_hex(value)
+    direct = decode_xhamster_v2(value, config=v2_config)
+    if direct is None:
+        direct = decode_xhamster_hex(value)
     if direct is not None:
         return f"https:{direct}" if direct.startswith("//") else direct
 
@@ -200,28 +613,57 @@ def decode_xhamster_url(value: str) -> str:
         else:
             end = -1
         if end > start:
-            decoded_seg = decode_xhamster_hex(work[start:end])
+            seg = work[start:end]
+            decoded_seg = decode_xhamster_v2(seg, config=v2_config)
+            if decoded_seg is None:
+                decoded_seg = decode_xhamster_hex(seg)
             if decoded_seg is not None:
                 return work[:start] + decoded_seg + work[end:]
 
     return work
 
 
-def decode_xhamster_sources(obj: Any) -> Any:
+def decode_xhamster_sources(
+    obj: Any,
+    *,
+    rev_map: Optional[Dict[str, str]] = None,
+    v2_config: Optional[XhCipherConfig] = None,
+) -> Any:
     """Recursively decrypt ``url`` and ``fallback`` entries inside ``xplayerSettings.sources``."""
+    def _walk(node: Any) -> Any:
+        if isinstance(node, list):
+            return [_walk(item) for item in node]
+        if isinstance(node, dict):
+            out: Dict[str, Any] = {}
+            for k, v in node.items():
+                if isinstance(v, (dict, list)):
+                    out[k] = _walk(v)
+                elif k in ("url", "fallback") and isinstance(v, str):
+                    out[k] = decode_xhamster_url(v, v2_config=v2_config)
+                else:
+                    out[k] = v
+            return out
+        return node
+
+    decoded = _walk(obj)
+    return apply_xhamster_rev(decoded, rev_map) if rev_map else decoded
+
+
+def _is_http_url(url: str) -> bool:
+    low = url.lower()
+    return low.startswith("https://") or low.startswith("http://")
+
+
+def _has_any_raw_source_url(obj: Any) -> bool:
     if isinstance(obj, list):
-        return [decode_xhamster_sources(item) for item in obj]
+        return any(_has_any_raw_source_url(item) for item in obj)
     if isinstance(obj, dict):
-        out: Dict[str, Any] = {}
         for k, v in obj.items():
-            if isinstance(v, (dict, list)):
-                out[k] = decode_xhamster_sources(v)
-            elif k in ("url", "fallback") and isinstance(v, str):
-                out[k] = decode_xhamster_url(v)
-            else:
-                out[k] = v
-        return out
-    return obj
+            if k in ("url", "fallback") and isinstance(v, str) and v.strip():
+                return True
+            if isinstance(v, (dict, list)) and _has_any_raw_source_url(v):
+                return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -296,6 +738,26 @@ def build_xhamster_list_url(username: Optional[str], target_type: str, page: int
         return f"{XH_ORIGIN}/channels/{quoted}/newest" if p == 1 else f"{XH_ORIGIN}/channels/{quoted}/newest/{p}"
     # Default: creator (including legacy "model" fallback)
     return f"{XH_ORIGIN}/creators/{quoted}/newest" if p == 1 else f"{XH_ORIGIN}/creators/{quoted}/newest/{p}"
+
+
+def build_xhamster_shorts_list_url(username: Optional[str], target_type: str, page: int = 1) -> str:
+    t = (target_type or "creator").strip().lower()
+    if t == "favorites":
+        return ""
+    raw = (username or "").strip()
+    if not raw or raw == "_currentUser_":
+        return ""
+    p = max(1, int(page or 1))
+    quoted = urllib.parse.quote(raw, safe="")
+    if t in {"user", "users"}:
+        base = f"{XH_ORIGIN}/users/{quoted}/shorts"
+    elif t == "pornstar":
+        base = f"{XH_ORIGIN}/pornstars/{quoted}/shorts"
+    elif t == "channel":
+        base = f"{XH_ORIGIN}/channels/{quoted}/shorts"
+    else:
+        base = f"{XH_ORIGIN}/creators/{quoted}/shorts"
+    return base if p == 1 else f"{base}/{p}"
 
 
 def build_xhamster_profile_url(username: Optional[str], target_type: str) -> str:
@@ -793,6 +1255,8 @@ def _extract_profile_meta_from_initials(
 def _extract_video_thumb_list_from_initials(
     initials: Dict[str, Any],
     target_type: Optional[str] = None,
+    *,
+    is_shorts_list: bool = False,
 ) -> Tuple[List[Dict[str, Any]], Optional[int]]:
     """Locate the primary video thumb list and optional max page number in ``window.initials``."""
     norm_type = (target_type or "").strip().lower()
@@ -814,8 +1278,15 @@ def _extract_video_thumb_list_from_initials(
             max_pages = v
             break
     if max_pages is None:
-        for comp_key in ("paginationComponent", "paginationProps", "favoritesVideoPaging"):
-            comp = initials.get(comp_key)
+        moments_comp = initials.get("momentsComponent") if isinstance(initials.get("momentsComponent"), dict) else None
+        pagination_sources: List[Any] = [
+            moments_comp.get("pagination") if (is_shorts_list and moments_comp) else None,
+            initials.get("paginationComponent"),
+            initials.get("paginationProps"),
+            initials.get("pagination"),
+            initials.get("favoritesVideoPaging"),
+        ]
+        for comp in pagination_sources:
             if isinstance(comp, dict):
                 for pkey in ("lastPageNumber", "maxPages", "maxPage", "lastPage"):
                     v = _read_int(comp.get(pkey))
@@ -838,6 +1309,19 @@ def _extract_video_thumb_list_from_initials(
                     if nested:
                         return nested
         return []
+
+    if is_shorts_list:
+        moments_comp = initials.get("momentsComponent")
+        if isinstance(moments_comp, dict):
+            items = _as_thumb_list(moments_comp.get("videoListProps") or moments_comp)
+            if max_pages is None and items and moments_comp.get("pagination") is None:
+                max_pages = 1
+            return items, max_pages
+        for key in ("videoListComponent", "userVideoListComponent", "layoutPage"):
+            items = _as_thumb_list(initials.get(key))
+            if items:
+                return items, max_pages
+        return [], max_pages
 
     if norm_type == "favorites":
         for key in ("favoritesVideoCollection", "favoriteVideos", "videoListComponent", "layoutPage"):
@@ -912,30 +1396,16 @@ def _extract_bound_user_from_initials(initials: Dict[str, Any]) -> Optional[Tupl
     return None
 
 
-def _extract_xhamster_page_data(
-    html: str,
-    target_type: Optional[str] = None,
-) -> Tuple[
-    Optional[List[Tuple[str, str, str, str, int]]],
-    str,
-    str,
-    Optional[int],
-    Optional[Tuple[str, str]],
-    Optional[SubscribeAction],
-]:
-    """Return None for the items when the page's list structure is unrecognized."""
-    initials = extract_xhamster_initials(html)
-    if not initials:
-        return None, "", "", None, None, None
-
-    avatar_url, display_name = _extract_profile_meta_from_initials(initials, target_type=target_type)
-    raw_thumbs, max_pages = _extract_video_thumb_list_from_initials(initials, target_type=target_type)
-    bound_user = _extract_bound_user_from_initials(initials)
-    subscribe_action = extract_xhamster_subscribe_action(initials)
-
+def _parse_xhamster_thumb_items(
+    raw_thumbs: List[Dict[str, Any]],
+    *,
+    is_shorts_list: bool = False,
+) -> List[Tuple[str, str, str, str, int]]:
     results: List[Tuple[str, str, str, str, int]] = []
     seen_vkeys: Set[str] = set()
     for item in raw_thumbs:
+        if not isinstance(item, dict):
+            continue
         page_url = str(item.get("pageURL") or item.get("url") or "").strip()
         if page_url and page_url.startswith("/"):
             try:
@@ -952,23 +1422,128 @@ def _extract_xhamster_page_data(
         if not vkey or vkey in seen_vkeys:
             continue
         if not is_site_url(page_url, "xhamster") or extract_xhamster_viewkey(page_url) != vkey:
-            page_url = build_xhamster_video_page_url(vkey)
+            page_url = build_xhamster_short_page_url(vkey) if is_shorts_list else build_xhamster_video_page_url(vkey)
         title = html_lib.unescape(str(item.get("title") or "").strip()) or f"未知标题_{vkey}"
         published_at = _timestamp_to_ymd(item.get("created"))
         raw_dur = item.get("duration")
         duration_seconds = max(0, int(raw_dur)) if isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool) else 0
         seen_vkeys.add(vkey)
         results.append((vkey, page_url, title, published_at, duration_seconds))
+    return results
 
+
+def _extract_shorts_discovery_from_initials(
+    initials: Dict[str, Any],
+) -> Tuple[Optional[str], List[Tuple[str, str, str, str, int]]]:
+    """Return ``(shorts_listing_url, inline_short_cards)`` from ``momentsListComponent`` if present."""
+    mlc = initials.get("momentsListComponent")
+    if not isinstance(mlc, dict):
+        return None, []
+    raw_listing = str(mlc.get("listingUrl") or "").strip()
+    if raw_listing.startswith("/"):
+        try:
+            raw_listing = urllib.parse.urljoin(XH_ORIGIN, raw_listing)
+        except ValueError:
+            raw_listing = ""
+    listing_url = raw_listing if is_xhamster_shorts_list_url(raw_listing) else None
+    raw_inline = mlc.get("videoThumbProps")
+    inline_cards = (
+        _parse_xhamster_thumb_items(raw_inline, is_shorts_list=True)
+        if isinstance(raw_inline, list) and raw_inline
+        else []
+    )
+    if not listing_url and not inline_cards:
+        return None, []
+    return listing_url, inline_cards
+
+
+def _extract_user_shorts_url_from_html(html: str) -> Optional[str]:
+    """Extract ``/users/<slug>/shorts`` from profile navigation tabs when count > 0."""
+    if not isinstance(html, str) or "/shorts" not in html.lower():
+        return None
+    for m in _XH_USER_SHORTS_NAV_RE.finditer(html):
+        href = html_lib.unescape(m.group(1)).strip()
+        if href.startswith("/"):
+            try:
+                href = urllib.parse.urljoin(XH_ORIGIN, href)
+            except ValueError:
+                continue
+        if not is_xhamster_shorts_list_url(href):
+            continue
+        inner = m.group(2) or ""
+        cnt_m = _XH_NAV_COUNT_RE.search(inner)
+        if cnt_m:
+            raw_cnt = re.sub(r"[\s,]", "", cnt_m.group(1))
+            if raw_cnt == "0":
+                continue
+        return href
+    return None
+
+
+def _extract_xhamster_page_data_full(
+    html: str,
+    target_type: Optional[str] = None,
+    *,
+    is_shorts_list: bool = False,
+) -> Tuple[
+    Optional[List[Tuple[str, str, str, str, int]]],
+    str,
+    str,
+    Optional[int],
+    Optional[Tuple[str, str]],
+    Optional[SubscribeAction],
+    Optional[str],
+    List[Tuple[str, str, str, str, int]],
+]:
+    """Return None for items when the page's list structure is unrecognized."""
+    initials = extract_xhamster_initials(html)
+    if not initials:
+        return None, "", "", None, None, None, None, []
+
+    avatar_url, display_name = _extract_profile_meta_from_initials(initials, target_type=target_type)
+    raw_thumbs, max_pages = _extract_video_thumb_list_from_initials(
+        initials, target_type=target_type, is_shorts_list=is_shorts_list
+    )
+    bound_user = _extract_bound_user_from_initials(initials)
+    subscribe_action = extract_xhamster_subscribe_action(initials)
+    if is_shorts_list:
+        shorts_listing_url, inline_shorts = None, []
+    else:
+        shorts_listing_url, inline_shorts = _extract_shorts_discovery_from_initials(initials)
+        if not shorts_listing_url:
+            shorts_listing_url = _extract_user_shorts_url_from_html(html)
+    results = _parse_xhamster_thumb_items(raw_thumbs, is_shorts_list=is_shorts_list)
+    return results, avatar_url, display_name, max_pages, bound_user, subscribe_action, shorts_listing_url, inline_shorts
+
+
+def _extract_xhamster_page_data(
+    html: str,
+    target_type: Optional[str] = None,
+) -> Tuple[
+    Optional[List[Tuple[str, str, str, str, int]]],
+    str,
+    str,
+    Optional[int],
+    Optional[Tuple[str, str]],
+    Optional[SubscribeAction],
+]:
+    """Return None for the items when the page's list structure is unrecognized."""
+    results, avatar_url, display_name, max_pages, bound_user, subscribe_action, _, _ = _extract_xhamster_page_data_full(
+        html, target_type=target_type, is_shorts_list=False
+    )
     return results, avatar_url, display_name, max_pages, bound_user, subscribe_action
 
 
 def extract_xhamster_video_cards(
     html: str,
     target_type: Optional[str] = None,
+    *,
+    is_shorts_list: bool = False,
 ) -> Tuple[List[Tuple[str, str, str, str, int]], str, str, Optional[int]]:
     """Parse list HTML into ``(items, avatar_url, display_name, max_pages)``."""
-    results, avatar_url, display_name, max_pages, _, _ = _extract_xhamster_page_data(html, target_type=target_type)
+    results, avatar_url, display_name, max_pages, _, _, _, _ = _extract_xhamster_page_data_full(
+        html, target_type=target_type, is_shorts_list=is_shorts_list
+    )
     return results or [], avatar_url, display_name, max_pages
 
 
@@ -982,6 +1557,8 @@ def _is_xhamster_off_target(initial_url: str, final_url: str, target_type: Optio
     norm_type = (target_type or "").strip().lower()
     if norm_type == "favorites":
         return not fin_path.startswith("my/favorites")
+    if is_xhamster_shorts_list_url(initial_url) and not is_xhamster_shorts_list_url(final_url):
+        return True
     parsed = parse_xhamster_target_from_url(final_url)
     if parsed is None:
         return True
@@ -1010,10 +1587,16 @@ async def scan_xhamster_list_pages(
     on_page_progress: Optional[Callable[[int, int, int], None]] = None,
     on_error: Optional[Callable[[str], None]] = None,
     include_bound_user: bool = True,
+    include_shorts: bool = True,
     already_seen_vkeys: Optional[Set[str]] = None,
 ) -> List[Any]:
     """Scan xHamster list pages, returning ``List[ListedVideo]``."""
     from .list_scanner import ListedVideo, parse_page_specs, parse_page_video_specs
+
+    is_shorts_list = is_xhamster_shorts_list_url(initial_url)
+    if is_shorts_list:
+        include_bound_user = False
+        include_shorts = False
 
     specific_map = {} if catch_up else (parse_page_video_specs(videos_spec) or {})
     if catch_up:
@@ -1042,6 +1625,8 @@ async def scan_xhamster_list_pages(
     effective_profile_username = profile_username
     known_max_pages: Optional[int] = None
     bound_user_info: Optional[Tuple[str, str]] = None
+    discovered_shorts_url: Optional[str] = None
+    discovered_inline_shorts: List[Tuple[str, str, str, str, int]] = []
     any_page_succeeded = False
 
     def report_error(page: int, reason: str) -> None:
@@ -1142,17 +1727,39 @@ async def scan_xhamster_list_pages(
                     if user_changed or type_changed:
                         effective_target_type = canon_type
                         effective_profile_username = canon_user
-                        active_list_url = build_xhamster_list_url(canon_user, canon_type, page=1)
+                        active_list_url = (
+                            build_xhamster_shorts_list_url(canon_user, canon_type, page=1)
+                            if is_shorts_list
+                            else build_xhamster_list_url(canon_user, canon_type, page=1)
+                        )
                         if on_canonical_target is not None:
                             await on_canonical_target(canon_type, canon_user)
 
             if len(res.text) >= _OFFLOAD_HTML_THRESHOLD:
-                raw_items, avatar_url, display_name, max_pages, page_bound_user, subscribe_action = await asyncio.to_thread(
-                    _extract_xhamster_page_data, res.text, effective_target_type
+                (
+                    raw_items,
+                    avatar_url,
+                    display_name,
+                    max_pages,
+                    page_bound_user,
+                    subscribe_action,
+                    page_shorts_url,
+                    page_inline_shorts,
+                ) = await asyncio.to_thread(
+                    _extract_xhamster_page_data_full, res.text, effective_target_type, is_shorts_list=is_shorts_list
                 )
             else:
-                raw_items, avatar_url, display_name, max_pages, page_bound_user, subscribe_action = _extract_xhamster_page_data(
-                    res.text, effective_target_type
+                (
+                    raw_items,
+                    avatar_url,
+                    display_name,
+                    max_pages,
+                    page_bound_user,
+                    subscribe_action,
+                    page_shorts_url,
+                    page_inline_shorts,
+                ) = _extract_xhamster_page_data_full(
+                    res.text, effective_target_type, is_shorts_list=is_shorts_list
                 )
             referer = res.final_url or page_url
             res = None
@@ -1166,6 +1773,11 @@ async def scan_xhamster_list_pages(
             any_page_succeeded = True
             if bound_user_info is None and page_bound_user is not None:
                 bound_user_info = page_bound_user
+            if not is_shorts_list:
+                if discovered_shorts_url is None and page_shorts_url:
+                    discovered_shorts_url = page_shorts_url
+                if not discovered_inline_shorts and page_inline_shorts:
+                    discovered_inline_shorts = page_inline_shorts
 
             if max_pages is not None and (known_max_pages is None or max_pages < known_max_pages):
                 known_max_pages = max_pages
@@ -1180,7 +1792,9 @@ async def scan_xhamster_list_pages(
 
             if not raw_items:
                 if is_natural and current_page == 1:
-                    if (effective_target_type or "").lower() == "favorites":
+                    if is_shorts_list:
+                        ctx._emit("INFO", "[xHamster 扫描] 短视频列表首页为空。")
+                    elif (effective_target_type or "").lower() == "favorites":
                         ctx._emit("WARNING", "[xHamster 扫描] Favorites 首页为空，可能无收藏或 Cookie 无权访问。")
                     else:
                         ctx._emit("WARNING", "[xHamster 扫描] 列表首页未找到视频项。")
@@ -1283,8 +1897,10 @@ async def scan_xhamster_list_pages(
             on_page_progress=None,
             on_error=on_error,
             include_bound_user=False,
+            include_shorts=include_shorts,
             already_seen_vkeys=seen_all_vkeys | external_seen,
         )
+        seen_all_vkeys.update(lv.viewkey for lv in extra_videos)
         collected.extend(extra_videos)
         ctx._emit(
             "INFO",
@@ -1330,13 +1946,87 @@ async def scan_xhamster_list_pages(
                 on_page_progress=None,
                 on_error=on_error,
                 include_bound_user=False,
+                include_shorts=include_shorts and not discovered_shorts_url and not discovered_inline_shorts,
                 already_seen_vkeys=seen_all_vkeys | external_seen,
             )
+            seen_all_vkeys.update(lv.viewkey for lv in extra_videos)
             collected.extend(extra_videos)
             ctx._emit(
                 "INFO",
                 f"[xHamster 扫描] 关联创作者主页 {c_slug} 补扫完成，补充 {len(extra_videos)} 个不重复视频。",
             )
+
+    # Union-scan the target's /shorts listing during natural scans when momentsListComponent is present.
+    if (
+        include_shorts
+        and is_natural
+        and any_page_succeeded
+        and not is_shorts_list
+        and (effective_target_type or "").strip().lower() != "favorites"
+        and not ctx.cancel_event.is_set()
+    ):
+        if discovered_shorts_url:
+            ctx._emit(
+                "INFO",
+                f"[xHamster 扫描] 检测到目标包含短视频列表，补充扫描 Shorts: {discovered_shorts_url}",
+            )
+            extra_shorts = await scan_xhamster_list_pages(
+                ctx,
+                discovered_shorts_url,
+                target_type=effective_target_type,
+                catch_up=catch_up,
+                skip_vkeys=skip_set,
+                lookup_skipped=lookup_skipped,
+                delay_min=delay_min,
+                delay_max=delay_max,
+                page_concurrency=page_concurrency,
+                timeout=timeout,
+                profile_username=effective_profile_username,
+                on_page=on_page,
+                on_page_progress=None,
+                on_error=on_error,
+                include_bound_user=False,
+                include_shorts=False,
+                already_seen_vkeys=seen_all_vkeys | external_seen,
+            )
+            seen_all_vkeys.update(lv.viewkey for lv in extra_shorts)
+            collected.extend(extra_shorts)
+            ctx._emit(
+                "INFO",
+                f"[xHamster 扫描] Shorts 补扫完成，补充 {len(extra_shorts)} 个待处理短视频。",
+            )
+        elif discovered_inline_shorts:
+            known_inline = (
+                await lookup_skipped([item[0] for item in discovered_inline_shorts]) if lookup_skipped else set()
+            )
+            inline_videos: List[ListedVideo] = []
+            total_inline = len(discovered_inline_shorts)
+            for idx, (vkey, url, title, published_at, duration_seconds) in enumerate(discovered_inline_shorts, start=1):
+                if vkey in seen_all_vkeys or vkey in external_seen:
+                    continue
+                seen_all_vkeys.add(vkey)
+                if vkey in skip_set or vkey in known_inline:
+                    continue
+                inline_videos.append(
+                    ListedVideo(
+                        viewkey=vkey,
+                        url=url,
+                        title=title,
+                        page_num=1,
+                        item_num=idx,
+                        total_on_page=total_inline,
+                        published_at=published_at,
+                        duration_seconds=duration_seconds,
+                    )
+                )
+            if inline_videos:
+                if on_page:
+                    await on_page(inline_videos)
+                collected.extend(inline_videos)
+                ctx._emit(
+                    "INFO",
+                    f"[xHamster 扫描] 从页面 Shorts 区块补充 {len(inline_videos)} 个待处理短视频。",
+                )
 
     return collected
 
@@ -1436,7 +2126,7 @@ def _extract_standard_mp4_options(sources: Dict[str, Any]) -> List[Dict[str, Any
         if not isinstance(entry, dict):
             continue
         url = str(entry.get("url") or "").strip()
-        if not url or ".m3u8" in url.lower():
+        if not _is_http_url(url) or ".m3u8" in url.lower():
             continue
         q_raw = str(entry.get("quality") or "").strip()
         if q_raw.lower() == "auto":
@@ -1448,10 +2138,12 @@ def _extract_standard_mp4_options(sources: Dict[str, Any]) -> List[Dict[str, Any
             except ValueError:
                 continue
         quality_str = f"{m_num.group(1)}p" if m_num else q_raw
+        raw_fallback = str(entry.get("fallback") or "").strip()
+        fallback_url = raw_fallback if (_is_http_url(raw_fallback) and ".m3u8" not in raw_fallback.lower()) else ""
         options.append(
             {
                 "videoUrl": url,
-                "fallbackUrl": str(entry.get("fallback") or "").strip(),
+                "fallbackUrl": fallback_url,
                 "quality": quality_str,
                 "format": "mp4",
             }
@@ -1470,7 +2162,7 @@ def _extract_hls_master_candidates(sources: Dict[str, Any], preferred_codec: str
 
         def _add(u: Any) -> None:
             s = str(u or "").strip()
-            if s and ".m3u8" in s.lower() and s not in seen:
+            if _is_http_url(s) and ".m3u8" in s.lower() and s not in seen:
                 seen.add(s)
                 urls.append((codec, s))
 
@@ -1698,19 +2390,37 @@ async def fetch_xhamster_video_detail(
             error="未在页面中找到 xHamster 播放数据",
         )
 
-    video_model = initials.get("videoModel") if isinstance(initials.get("videoModel"), dict) else {}
-    if not vkey:
-        vkey = str(video_model.get("idHashSlug") or "").strip() or extract_xhamster_viewkey(final_url) or ""
-        if not vkey and video_model.get("id"):
-            vkey = f"xh_{video_model['id']}"
+    is_short = is_xhamster_short_url(page_url) or is_xhamster_short_url(final_url)
+    effective_qualities = None if is_short else preferred_qualities
 
-    raw_title = str(video_model.get("title") or "").strip()
+    video_model = initials.get("videoModel") if isinstance(initials.get("videoModel"), dict) else {}
+    layout_page = initials.get("layoutPage") if isinstance(initials.get("layoutPage"), dict) else {}
+    moment_props = layout_page.get("momentProps") if isinstance(layout_page.get("momentProps"), dict) else {}
+    meta_model = video_model if video_model else moment_props
+
+    xplayer2 = initials.get("xplayerSettings2") if isinstance(initials.get("xplayerSettings2"), dict) else None
+    if xplayer2 and isinstance(xplayer2.get("sources"), dict):
+        xplayer = xplayer2
+    else:
+        xplayer = initials.get("xplayerSettings") if isinstance(initials.get("xplayerSettings"), dict) else {}
+
+    if not vkey:
+        vkey = (
+            str(meta_model.get("idHashSlug") or "").strip()
+            or extract_xhamster_viewkey(str(meta_model.get("pageURL") or ""))
+            or extract_xhamster_viewkey(final_url)
+            or ""
+        )
+        if not vkey and meta_model.get("id"):
+            vkey = f"xh_{meta_model['id']}"
+
+    raw_title = str(meta_model.get("title") or "").strip()
     title = html_lib.unescape(raw_title) if raw_title else f"未知标题_{vkey or os.path.basename(final_url)}"
-    published_at = _timestamp_to_ymd(video_model.get("created"))
-    raw_dur = video_model.get("duration")
+    published_at = _timestamp_to_ymd(meta_model.get("created"))
+    raw_dur = meta_model.get("duration") if meta_model.get("duration") is not None else xplayer.get("duration")
     duration_seconds = max(0, int(raw_dur)) if isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool) else 0
-    uploader_name, uploader_type = _extract_xhamster_uploader(video_model, uploader_hint)
-    uploader_display_name, uploader_avatar_url = _extract_xhamster_uploader_profile(video_model)
+    uploader_name, uploader_type = _extract_xhamster_uploader(meta_model, uploader_hint)
+    uploader_display_name, uploader_avatar_url = _extract_xhamster_uploader_profile(meta_model)
     subscribe_action = extract_xhamster_subscribe_action(initials)
 
     kw_reason = _matches_keywords(title, include_keywords, exclude_keywords)
@@ -1733,11 +2443,32 @@ async def fetch_xhamster_video_detail(
             subscribe_action=subscribe_action,
         )
 
-    xplayer = initials.get("xplayerSettings") if isinstance(initials.get("xplayerSettings"), dict) else {}
     raw_sources = xplayer.get("sources") if isinstance(xplayer.get("sources"), dict) else {}
-    sources = decode_xhamster_sources(raw_sources) if raw_sources else {}
+    if not _has_any_raw_source_url(raw_sources) and isinstance(moment_props.get("sources"), dict):
+        raw_sources = moment_props.get("sources") or {}
+    raw_rev = initials.get("xplayerRev")
+    had_raw_sources = _has_any_raw_source_url(raw_sources)
+    pref_codec = "av1" if str(preferred_codec or "").strip().lower() == "av1" else "h264"
 
+    active_cfg = _ACTIVE_XH_V2_CONFIG
+    rev_map = decode_xhamster_rev(raw_rev, v2_config=active_cfg)
+    sources = decode_xhamster_sources(raw_sources, rev_map=rev_map, v2_config=active_cfg) if raw_sources else {}
     mp4_options = _extract_standard_mp4_options(sources)
+    hls_candidates = _extract_hls_master_candidates(sources, preferred_codec=pref_codec)
+
+    if had_raw_sources and not hls_candidates and not mp4_options:
+        refreshed_cfg = await _refresh_xhamster_v2_config_from_html(ctx, res.text, final_url, req_timeout)
+        if refreshed_cfg is not None and refreshed_cfg != active_cfg:
+            rev_map = decode_xhamster_rev(raw_rev, v2_config=refreshed_cfg)
+            sources = decode_xhamster_sources(raw_sources, rev_map=rev_map, v2_config=refreshed_cfg)
+            mp4_options = _extract_standard_mp4_options(sources)
+            hls_candidates = _extract_hls_master_candidates(sources, preferred_codec=pref_codec)
+
+    if not hls_candidates and not mp4_options and isinstance(moment_props.get("sources"), dict) and moment_props.get("sources") is not raw_sources:
+        fallback_sources = decode_xhamster_sources(moment_props.get("sources") or {}, rev_map=rev_map, v2_config=_ACTIVE_XH_V2_CONFIG)
+        mp4_options = _extract_standard_mp4_options(fallback_sources)
+        hls_candidates = _extract_hls_master_candidates(fallback_sources, preferred_codec=pref_codec)
+
     mp4_sources_tuple: Tuple[MediaSource, ...] = ()
     if include_mp4_sources and mp4_options:
         def _opt_height(opt: Dict[str, Any]) -> int:
@@ -1749,9 +2480,8 @@ async def fetch_xhamster_video_detail(
             for opt in sorted(mp4_options, key=_opt_height, reverse=True)
         )
 
-    pref_codec = "av1" if str(preferred_codec or "").strip().lower() == "av1" else "h264"
-    hls_candidates = _extract_hls_master_candidates(sources, preferred_codec=pref_codec)
-    del res, initials, video_model, xplayer, raw_sources, sources
+    decode_failed = had_raw_sources and not hls_candidates and not mp4_options
+    del res, initials, video_model, layout_page, moment_props, meta_model, xplayer, xplayer2, raw_sources, raw_rev, rev_map, sources
 
     selected_variant: Optional[HlsVariant] = None
     selected_master_url = ""
@@ -1782,8 +2512,8 @@ async def fetch_xhamster_video_detail(
                 deduped_hls.setdefault(q_label, MediaSource(variant.url, q_label, variant.audio_url, variant.bandwidth))
             hls_sources_tuple = tuple(deduped_hls.values())
         usable = variants
-        if preferred_qualities:
-            filtered = [v for v in variants if str(v.height) in preferred_qualities]
+        if effective_qualities:
+            filtered = [v for v in variants if str(v.height) in effective_qualities]
             if not filtered:
                 # Keep checking other codec only if current codec lacks requested height
                 continue
@@ -1817,7 +2547,7 @@ async def fetch_xhamster_video_detail(
     # Try MP4 even when the HLS master had no variant at the requested height.
     sel_err = None
     if mp4_options:
-        dl_url, quality, sel_err = select_best_mp4_option(mp4_options, preferred_qualities)
+        dl_url, quality, sel_err = select_best_mp4_option(mp4_options, effective_qualities)
         if dl_url and not sel_err:
             return VideoDetail(
                 viewkey=vkey,
@@ -1839,9 +2569,9 @@ async def fetch_xhamster_video_detail(
                 duration_seconds=duration_seconds,
                 subscribe_action=subscribe_action,
             )
-    filtered_out = bool(preferred_qualities and (had_any_variants or mp4_options))
+    filtered_out = bool(effective_qualities and (had_any_variants or mp4_options))
     if filtered_out and not sel_err:
-        q_str = ",".join(sorted(preferred_qualities or (), key=lambda x: int(x) if x.isdigit() else 0, reverse=True))
+        q_str = ",".join(sorted(effective_qualities or (), key=lambda x: int(x) if x.isdigit() else 0, reverse=True))
         sel_err = f"无偏好画质 ({q_str}p)"
     return VideoDetail(
         viewkey=vkey,
@@ -1854,7 +2584,7 @@ async def fetch_xhamster_video_detail(
         uploader_avatar_url=uploader_avatar_url,
         page_num=page_num,
         item_num=item_num,
-        error=sel_err or "无可用 HLS/MP4 媒体源",
+        error=sel_err or ("xHamster 播放地址解密失败（站点加密方式可能已更新）" if decode_failed else "无可用 HLS/MP4 媒体源"),
         filtered_out=filtered_out,
         mp4_sources=mp4_sources_tuple,
         hls_sources=hls_sources_tuple,

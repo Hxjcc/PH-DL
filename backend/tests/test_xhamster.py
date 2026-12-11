@@ -2284,3 +2284,441 @@ async def test_xhamster_http_context_uses_http2_with_http1_retry_fallback(monkey
     res, err = await xh_ctx.fetch_with_pow("https://xhamster.com/creators/yourselena")
     assert err is None and res is not None and res.status_code == 200 and res.retried is True
     assert seen_versions == [http_session._HTTP_V2_TLS, http_session._HTTP_V1_1]
+
+
+def _encode_xhamster_v2(plaintext: str, seed_a: int, config=None) -> str:
+    from app.parsers import xhamster as xh
+
+    cfg = config or xh._DEFAULT_XH_V2_CONFIG
+    payload = plaintext.encode("ascii")
+    checksum = cfg.key
+    for b in payload:
+        checksum = ((checksum ^ b) * 0x7B18FB91) & 0xFFFFFFFF
+    body = payload + bytes([checksum >> 24])
+
+    a = seed_a & 0xFFFFFFFF
+    algo = cfg.order[(((a * 0xE8980BA3) & 0xFFFFFFFF) >> 16) % 6]
+    state = (a + cfg.key) & 0xFFFFFFFF
+    enc = bytearray(len(body))
+    for i, b in enumerate(body):
+        state, kb = xh._prng_v2_step(algo, state)
+        enc[i] = b ^ kb
+    footer = (a ^ cfg.key) & 0xFFFFFFFF
+    raw = bytes(enc) + bytes([footer & 0xFF, (footer >> 8) & 0xFF, (footer >> 16) & 0xFF, (footer >> 24) & 0xFF])
+
+    out = []
+    table = cfg.table
+    for pos in range(0, len(raw), 3):
+        chunk = raw[pos : pos + 3]
+        b0 = chunk[0]
+        b1 = chunk[1] if len(chunk) > 1 else 0
+        b2 = chunk[2] if len(chunk) > 2 else 0
+        acc = (b0 << 16) | (b1 << 8) | b2
+        out.append(table[(acc >> 18) & 63])
+        out.append(table[(acc >> 12) & 63])
+        if len(chunk) > 1:
+            out.append(table[(acc >> 6) & 63])
+        if len(chunk) > 2:
+            out.append(table[acc & 63])
+    return "".join(out)
+
+
+def _encode_js_obf_b64(text: str) -> str:
+    alpha = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/="
+    raw = text.encode("utf-8")
+    out = []
+    for pos in range(0, len(raw), 3):
+        chunk = raw[pos : pos + 3]
+        b0 = chunk[0]
+        b1 = chunk[1] if len(chunk) > 1 else 0
+        b2 = chunk[2] if len(chunk) > 2 else 0
+        acc = (b0 << 16) | (b1 << 8) | b2
+        out.append(alpha[(acc >> 18) & 63])
+        out.append(alpha[(acc >> 12) & 63])
+        if len(chunk) > 1:
+            out.append(alpha[(acc >> 6) & 63])
+        if len(chunk) > 2:
+            out.append(alpha[acc & 63])
+    return "".join(out)
+
+
+def test_xhamster_v2_all_6_prng_algos_and_xplayer_rev():
+    from app.parsers import xhamster as xh
+    from app.parsers.urls import is_cookie_origin, is_media_url
+
+    cfg = xh._DEFAULT_XH_V2_CONFIG
+    seeds_by_algo: Dict[int, int] = {}
+    candidate = 1
+    while len(seeds_by_algo) < 6:
+        algo = cfg.order[(((candidate * 0xE8980BA3) & 0xFFFFFFFF) >> 16) % 6]
+        seeds_by_algo.setdefault(algo, candidate)
+        candidate += 0x10101
+
+    sample_url = "https://video-h.xhcdn.com/key=eF0tZriKk534fiFQOsXCZg,end=1797008400/031/611/706/_TPL_.h264.mp4.m3u8"
+    for algo in range(6):
+        encoded = _encode_xhamster_v2(sample_url, seeds_by_algo[algo], cfg)
+        assert xh.decode_xhamster_v2(encoded, cfg) == sample_url
+        assert xh.decode_xhamster_url(encoded, v2_config=cfg) == sample_url
+        # Tampered checksum byte must fail cleanly instead of returning garbage
+        bad = encoded[:-1] + (cfg.table[0] if encoded[-1] != cfg.table[0] else cfg.table[1])
+        assert xh.decode_xhamster_v2(bad, cfg) is None
+
+    rev_payload = {
+        "hls.h264": "video7",
+        "hls.h264.fallback": "video-nss",
+        "standard.h264.1080p.prime": "video7",
+        "standard.h264.720p.prime": "evil.com/path",  # invalid label must be ignored
+    }
+    encoded_rev = _encode_xhamster_v2(json.dumps(rev_payload), 0x12345678, cfg)
+    rev_map = xh.decode_xhamster_rev(encoded_rev, v2_config=cfg)
+    assert rev_map == rev_payload
+
+    raw_sources = {
+        "hls": {
+            "h264": {
+                "url": _encode_xhamster_v2("https://video-h.xhcdn.com/tok/master.m3u8", 0x1111, cfg),
+                "fallback": _encode_xhamster_v2("https://video-h.xhcdn.com/tok/fb.m3u8", 0x2222, cfg),
+            }
+        },
+        "standard": {
+            "h264": [
+                {
+                    "quality": "1080p",
+                    "url": _encode_xhamster_v2("https://video-h.xhcdn.com/tok/1080p.mp4", 0x3333, cfg),
+                },
+                {
+                    "quality": "720p",
+                    "url": _encode_xhamster_v2("https://video-h.xhcdn.com/tok/720p.mp4", 0x4444, cfg),
+                },
+            ]
+        },
+    }
+    decoded = xh.decode_xhamster_sources(raw_sources, rev_map=rev_map, v2_config=cfg)
+    assert decoded["hls"]["h264"]["url"] == "https://video7.xhcdn.com/tok/master.m3u8"
+    assert decoded["hls"]["h264"]["fallback"] == "https://video-nss.xhcdn.com/tok/fb.m3u8"
+    assert decoded["standard"]["h264"][0]["url"] == "https://video7.xhcdn.com/tok/1080p.mp4"
+    assert decoded["standard"]["h264"][1]["url"] == "https://video-h.xhcdn.com/tok/720p.mp4"
+
+    assert is_media_url("https://ip230613647.ahcdn.com/key=abc/media=hls4/index.m3u8", "xhamster") is True
+    assert is_cookie_origin("https://ip230613647.ahcdn.com/key=abc/media=hls4/index.m3u8", "xhamster") is False
+
+
+async def test_fetch_xhamster_video_detail_v2_auto_refresh_and_undecodable_guard(monkeypatch):
+    from app.parsers import xhamster as xh
+
+    rotated_cfg = xh._build_xh_v2_config(
+        config_id=2,
+        key=0x44556677,
+        table="zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA9876543210_-",
+        order=(2, 0, 5, 3, 1, 4),
+    )
+    rotated_json = json.dumps(
+        {"id": 2, "key": rotated_cfg.key, "table": rotated_cfg.table, "order": list(rotated_cfg.order)},
+        separators=(",", ":"),
+    )
+    fake_xplayer_js = (
+        f'function u(){{return["dummy","{_encode_js_obf_b64(rotated_json)}","0xe8980ba3","0x7b18fb91"]}}'
+    )
+    assert xh.extract_xhamster_v2_config_from_js(fake_xplayer_js) == rotated_cfg
+
+    master_raw = "https://video-h.xhcdn.com/tok/_TPL_.h264.mp4.m3u8"
+    master_rewritten = "https://video7.xhcdn.com/tok/_TPL_.h264.mp4.m3u8"
+    variant_url = "https://ip230613647.ahcdn.com/key=abc/1080p/index.m3u8"
+    script_url = "https://static-ah.xhcdn.com/xh-shared/js/vrotated99.xplayer.js"
+
+    page_html = (
+        f'<script src="{script_url}"></script><script>window.initials='
+        + json.dumps(
+            {
+                "videoModel": {"id": 99, "idHashSlug": "xhRot01", "title": "Rotated V2 Clip", "duration": 120},
+                "xplayerRev": _encode_xhamster_v2(json.dumps({"hls.h264": "video7"}), 0x55AA, rotated_cfg),
+                "xplayerSettings": {
+                    "sources": {
+                        "hls": {"h264": {"url": _encode_xhamster_v2(master_raw, 0x66BB, rotated_cfg)}},
+                        "standard": {
+                            "h264": [
+                                {"quality": "1080p", "url": _encode_xhamster_v2("https://video-h.xhcdn.com/tok/1080p.mp4", 0x77CC, rotated_cfg)}
+                            ]
+                        },
+                    }
+                },
+            }
+        )
+        + ";</script>"
+    )
+    master_m3u8 = (
+        "#EXTM3U\n"
+        '#EXT-X-STREAM-INF:BANDWIDTH=3500000,RESOLUTION=1920x1080,CODECS="avc1.640028,mp4a.40.2"\n'
+        "//ip230613647.ahcdn.com/key=abc/1080p/index.m3u8\n"
+    )
+
+    prev_active = xh._ACTIVE_XH_V2_CONFIG
+    prev_cache = dict(xh._XH_SCRIPT_CONFIG_CACHE)
+    try:
+        xh._ACTIVE_XH_V2_CONFIG = xh._DEFAULT_XH_V2_CONFIG
+        xh._XH_SCRIPT_CONFIG_CACHE.clear()
+
+        async def fake_fetch(url, **_kwargs):
+            if url == "https://xhamster.com/videos/rotated-v2-xhRot01":
+                return PowFetchResult(final_url=url, text=page_html, status_code=200, challenge_solves=0, retried=False), None
+            if url == script_url:
+                return PowFetchResult(final_url=url, text=fake_xplayer_js, status_code=200, challenge_solves=0, retried=False), None
+            if url == master_rewritten:
+                return PowFetchResult(final_url=url, text=master_m3u8, status_code=200, challenge_solves=0, retried=False), None
+            return None, f"unexpected url: {url}"
+
+        ctx = TaskHttpContext(site="xhamster")
+        monkeypatch.setattr(ctx, "fetch_with_pow", fake_fetch)
+        detail = await fetch_xhamster_video_detail(ctx, "https://xhamster.com/videos/rotated-v2-xhRot01")
+        assert detail.error is None
+        assert detail.video_format == "hls"
+        assert detail.quality == "1080p"
+        assert detail.download_url == variant_url
+
+        # Undecodable ciphertext must NEVER leak through as an MP4 download_url
+        broken_html = (
+            "<script>window.initials="
+            + json.dumps(
+                {
+                    "videoModel": {"id": 100, "idHashSlug": "xhBad02", "title": "Broken Cipher"},
+                    "xplayerSettings": {
+                        "sources": {
+                            "standard": {"h264": [{"quality": "1080p", "url": "NOT_A_VALID_URL_CIPHERTEXT_123456"}]}
+                        }
+                    },
+                }
+            )
+            + ";</script>"
+        )
+
+        async def fake_fetch_broken(url, **_kwargs):
+            return PowFetchResult(final_url=url, text=broken_html, status_code=200, challenge_solves=0, retried=False), None
+
+        monkeypatch.setattr(ctx, "fetch_with_pow", fake_fetch_broken)
+        broken = await fetch_xhamster_video_detail(ctx, "https://xhamster.com/videos/broken-xhBad02")
+        assert not broken.download_url
+        assert broken.error and "解密失败" in broken.error
+    finally:
+        xh._ACTIVE_XH_V2_CONFIG = prev_active
+        xh._XH_SCRIPT_CONFIG_CACHE.clear()
+        xh._XH_SCRIPT_CONFIG_CACHE.update(prev_cache)
+
+
+async def test_xhamster_shorts_parsing_union_scan_folder_and_dedup(monkeypatch, tmp_path):
+    from app.engine.task_manager import _target_folder_name, _uploaded_ledger_satisfies_request
+    from app.parsers import xhamster as xh
+    from app.parsers.list_scanner import build_target_list_url
+
+    short_url = "https://xhamster.com/shorts/wet-fucked-parking-lot-xhWCM4Ob"
+    video_url = "https://xhamster.com/videos/full-clip-xhY5dHH"
+    shorts_list_url = "https://xhamster.com/creators/miuzxc/shorts"
+
+    assert xh.is_xhamster_short_url(short_url) is True
+    assert xh.is_xhamster_short_url(video_url) is False
+    assert xh.is_xhamster_shorts_list_url(shorts_list_url) is True
+    assert xh.is_xhamster_shorts_list_url("https://xhamster.com/creators/miuzxc/newest") is False
+    assert extract_xhamster_viewkey(short_url) == "xhWCM4Ob"
+    assert is_video_url(short_url) is True
+    urls, ignored = collect_video_urls([short_url, video_url])
+    assert ignored == 0 and urls == [short_url, video_url]
+
+    assert build_target_list_url("miuzxc", "creator", site="xhamster", shorts_only=True) == shorts_list_url
+    assert build_target_list_url("eva-elfie", "pornstar", site="xhamster", shorts_only=True) == "https://xhamster.com/pornstars/eva-elfie/shorts"
+
+    # Folder routing: regular videos -> miuzxc, shorts -> miuzxc/shorts (local & remote consistent)
+    assert _target_folder_name("miuzxc", "creator", site="xhamster", page_url=video_url) == "miuzxc"
+    assert _target_folder_name("miuzxc", "creator", site="xhamster", page_url=short_url) == "miuzxc/shorts"
+    rt_settings = RuntimeSettings(rclone_remote="pikpak", rclone_xh_remote_base_dir="xHamster")
+    assert build_remote_dir(rt_settings, "miuzxc/shorts", site="xhamster") == "pikpak:xHamster/miuzxc/shorts"
+
+    # Already-uploaded 1080p short must satisfy a 2160p-only target request so auto-track never redownloads it
+    short_ledger = {"status": "uploaded", "quality": "1080p", "video_page_url": short_url}
+    video_ledger = {"status": "uploaded", "quality": "1080p", "video_page_url": video_url}
+    assert _uploaded_ledger_satisfies_request(short_ledger, {"2160"}) is True
+    assert _uploaded_ledger_satisfies_request(video_ledger, {"2160"}) is False
+
+    # Creator scan automatically union-scans /shorts when momentsListComponent is present
+    regular_html = (
+        "<script>window.initials="
+        + json.dumps(
+            {
+                "infoComponent": {"pageTitle": "Miuzxc Porn Videos"},
+                "paginationComponent": {"lastPageNumber": 1},
+                "trendingVideoSectionComponent": {
+                    "videoListProps": {
+                        "videoThumbProps": [
+                            {"id": 1, "title": "Regular Clip", "pageURL": video_url, "duration": 600, "created": 1796900000}
+                        ]
+                    }
+                },
+                "momentsListComponent": {
+                    "listingUrl": shorts_list_url,
+                    "videoThumbProps": [{"id": 2, "title": "Short Clip", "pageURL": short_url}],
+                },
+            }
+        )
+        + ";</script>"
+    )
+    shorts_page_html = (
+        "<script>window.initials="
+        + json.dumps(
+            {
+                "momentsComponent": {
+                    "pagination": None,
+                    "videoListProps": {
+                        "videoThumbProps": [
+                            {"id": 2, "title": "Short Clip", "pageURL": short_url},
+                            {"id": 3, "title": "Second Short", "pageURL": "https://xhamster.com/shorts/second-xhGwqdm"},
+                        ]
+                    },
+                }
+            }
+        )
+        + ";</script>"
+    )
+
+    fetched_pages: List[str] = []
+
+    async def fake_scan_fetch(url, **_kwargs):
+        fetched_pages.append(url)
+        if url == "https://xhamster.com/creators/miuzxc/newest":
+            return PowFetchResult(final_url=url, text=regular_html, status_code=200, challenge_solves=0, retried=False), None
+        if url == shorts_list_url:
+            return PowFetchResult(final_url=url, text=shorts_page_html, status_code=200, challenge_solves=0, retried=False), None
+        return None, f"unexpected {url}"
+
+    ctx = TaskHttpContext(site="xhamster")
+    monkeypatch.setattr(ctx, "fetch_with_pow", fake_scan_fetch)
+    listed = await scan_xhamster_list_pages(ctx, "https://xhamster.com/creators/miuzxc/newest", target_type="creator", delay_min=0, delay_max=0)
+    assert [lv.viewkey for lv in listed] == ["xhY5dHH", "xhWCM4Ob", "xhGwqdm"]
+    assert fetched_pages == ["https://xhamster.com/creators/miuzxc/newest", shorts_list_url]
+
+    # Single /shorts/ detail page: videoModel is null, metadata in layoutPage.momentProps, always picks highest quality (1080p) even if 2160p requested
+    master_url = "https://video-ep.xhcdn.com/tok/_TPL_.h264.mp4.m3u8"
+    short_detail_html = (
+        "<script>window.initials="
+        + json.dumps(
+            {
+                "videoModel": None,
+                "layoutPage": {
+                    "momentProps": {
+                        "id": 31865318,
+                        "title": "Short Vertical Clip",
+                        "pageURL": short_url,
+                        "created": 1796918954,
+                        "landing": {
+                            "name": "Miuzxc",
+                            "logo": "https://ic-tt-nss.xhcdn.com/a/miuzxc/avatar1.png",
+                            "link": shorts_list_url,
+                        },
+                    }
+                },
+                "xplayerSettings": {
+                    "duration": 39,
+                    "sources": {"hls": {"h264": {"url": _encode_xhamster_v2(master_url, 0x1234)}}},
+                },
+            }
+        )
+        + ";</script>"
+    )
+    short_master_m3u8 = (
+        "#EXTM3U\n"
+        '#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=1280x720,CODECS="avc1.4d4015,mp4a.40.2"\n'
+        "720p.h264.mp4.m3u8\n"
+        '#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1920x1080,CODECS="avc1.4d4015,mp4a.40.2"\n'
+        "1080p.h264.mp4.m3u8\n"
+    )
+
+    async def fake_detail_fetch(url, **_kwargs):
+        if url == short_url:
+            return PowFetchResult(final_url=url, text=short_detail_html, status_code=200, challenge_solves=0, retried=False), None
+        if url == master_url:
+            return PowFetchResult(final_url=url, text=short_master_m3u8, status_code=200, challenge_solves=0, retried=False), None
+        return None, f"unexpected {url}"
+
+    monkeypatch.setattr(ctx, "fetch_with_pow", fake_detail_fetch)
+    detail = await fetch_xhamster_video_detail(ctx, short_url, preferred_qualities={"2160"})
+    assert detail.error is None
+    assert detail.filtered_out is False
+    assert detail.viewkey == "xhWCM4Ob"
+    assert detail.title == "Short Vertical Clip"
+    assert detail.duration_seconds == 39
+    assert detail.uploader_username == "miuzxc"
+    assert detail.uploader_type == "creator"
+    assert detail.uploader_display_name == "Miuzxc"
+    assert detail.quality == "1080p"
+    assert detail.download_url == "https://video-ep.xhcdn.com/tok/1080p.h264.mp4.m3u8"
+
+    # Nested temp folder detection for xHamster/<uploader>/shorts/
+    env = EnvSettings(
+        data_dir=tmp_path / "data",
+        downloads_dir=tmp_path / "downloads",
+        temp_dir=tmp_path / "temp",
+        db_path=tmp_path / "data" / "app.db",
+        rclone_config_path=tmp_path / "data" / "rclone.conf",
+    )
+    tm = TaskManager(env, Repository(Database(env.db_path)), EventBus())
+    short_hls_dir = env.temp_dir / "xHamster" / "miuzxc" / "shorts" / "Short [xhWCM4Ob].hls"
+    short_hls_dir.mkdir(parents=True, exist_ok=True)
+    (short_hls_dir / "stream.part").write_bytes(b"12345")
+    tfs = tm.list_temp_files()
+    assert len(tfs) == 1
+    assert tfs[0]["site"] == "xhamster"
+    assert tfs[0]["folder"] == "miuzxc/shorts"
+    assert tfs[0]["viewkey"] == "xhWCM4Ob"
+
+    # /users/<slug>/videos discovers /users/<slug>/shorts from nav tab and parses videoListComponent
+    user_videos_html = (
+        '<a class="followable moments" href="https://xhamster.com/users/miuzxc_official/shorts">Short videos'
+        '<span class="value">2</span></a><script>window.initials='
+        + json.dumps(
+            {
+                "profile": {"name": "miuzxc_official"},
+                "maxVideoPages": 1,
+                "videoListComponent": {
+                    "videoThumbProps": [
+                        {"id": 10, "title": "User Video", "pageURL": "https://xhamster.com/videos/u-vid-xhUser1"}
+                    ]
+                },
+            }
+        )
+        + ";</script>"
+    )
+    user_shorts_html = (
+        "<script>window.initials="
+        + json.dumps(
+            {
+                "profile": {"name": "miuzxc_official"},
+                "maxVideoPages": 1,
+                "videoListComponent": {
+                    "videoThumbProps": [
+                        {"id": 11, "title": "User Short", "pageURL": "https://xhamster.com/shorts/u-short-xhUShrt1"}
+                    ]
+                },
+            }
+        )
+        + ";</script>"
+    )
+    user_zero_shorts_html = (
+        '<a class="followable moments" href="https://xhamster.com/users/zero_user/shorts">Short videos'
+        '<span class="value">0</span></a>'
+    )
+    assert xh._extract_user_shorts_url_from_html(user_zero_shorts_html) is None
+
+    async def fake_user_fetch(url, **_kwargs):
+        if url == "https://xhamster.com/users/miuzxc_official/videos":
+            return PowFetchResult(final_url=url, text=user_videos_html, status_code=200, challenge_solves=0, retried=False), None
+        if url == "https://xhamster.com/users/miuzxc_official/shorts":
+            return PowFetchResult(final_url=url, text=user_shorts_html, status_code=200, challenge_solves=0, retried=False), None
+        return None, f"unexpected {url}"
+
+    monkeypatch.setattr(ctx, "fetch_with_pow", fake_user_fetch)
+    user_listed = await scan_xhamster_list_pages(
+        ctx,
+        "https://xhamster.com/users/miuzxc_official/videos",
+        target_type="users",
+        delay_min=0,
+        delay_max=0,
+        include_bound_user=False,
+    )
+    assert [lv.viewkey for lv in user_listed] == ["xhUser1", "xhUShrt1"]

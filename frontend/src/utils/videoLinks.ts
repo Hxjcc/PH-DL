@@ -10,7 +10,7 @@ function extractXhamsterVideoKey(pathname: string): string {
   if (parts.length < 2) return ''
   const head = parts[0].toLowerCase()
   const slug = parts[1].trim()
-  if (head === 'videos' || head === 'movies') {
+  if (head === 'videos' || head === 'movies' || head === 'shorts') {
     const legacy = slug.match(/^video-([0-9]+)$/)
     if (legacy?.[1]) return `xh_${legacy[1]}`
     const hashMatch = slug.match(/(?:^|-)(xh[a-zA-Z0-9]{4,})$/)

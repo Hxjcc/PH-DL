@@ -42,9 +42,11 @@ from ..parsers.video import (
 )
 from ..parsers.xhamster import (
     build_xhamster_profile_url,
+    build_xhamster_short_page_url,
     check_xhamster_cookie_valid,
     detect_site_from_url,
     extract_xhamster_subscribe_action_from_html,
+    is_xhamster_short_url,
     is_xhamster_url,
     resolve_xhamster_target_with_profile,
 )
@@ -116,11 +118,17 @@ def _ledger_quality_satisfies_request(
     requested: Optional[Set[str]],
     *,
     item_quality: str = "",
+    page_url: Optional[str] = None,
 ) -> bool:
     """Return True if an already-recorded video's quality satisfies ``requested``."""
     if not ledger:
         return False
-    if not requested:
+    is_xh_short = is_xhamster_short_url(page_url) or is_xhamster_short_url(ledger.get("video_page_url"))
+    if not requested or is_xh_short:
+        saved = normalized_quality(ledger.get("quality") or "")
+        norm_item = normalized_quality(item_quality)
+        if is_xh_short and norm_item and saved:
+            return saved == norm_item
         return True
     saved = normalized_quality(ledger.get("quality") or "")
     if not saved:
@@ -140,11 +148,12 @@ def _uploaded_ledger_satisfies_request(
     requested: Optional[Set[str]],
     *,
     item_quality: str = "",
+    page_url: Optional[str] = None,
 ) -> bool:
     return (
         bool(ledger)
         and ledger.get("status") == "uploaded"
-        and _ledger_quality_satisfies_request(ledger, requested, item_quality=item_quality)
+        and _ledger_quality_satisfies_request(ledger, requested, item_quality=item_quality, page_url=page_url)
     )
 
 
@@ -161,17 +170,25 @@ def _item_key(viewkey: str, page_url: str) -> str:
     return viewkey or extract_viewkey_from_url(page_url) or page_url
 
 
-def _target_folder_name(username: Optional[str], target_type: str, site: str = "pornhub") -> str:
+def _target_folder_name(
+    username: Optional[str],
+    target_type: str,
+    site: str = "pornhub",
+    *,
+    page_url: Optional[str] = None,
+) -> str:
     t = (target_type or "model").strip().lower()
     s = normalize_site(site)
     if t == "liked":
-        return "My_Liked_Videos"
-    if s == "xhamster" and t == "favorites":
-        return "My_Favorites"
-    clean = sanitize_filename(username or "Ungrouped")
-    if t == "favorites":
-        return f"{clean}_favorites"
-    return clean
+        base = "My_Liked_Videos"
+    elif s == "xhamster" and t == "favorites":
+        base = "My_Favorites"
+    else:
+        clean = sanitize_filename(username or "Ungrouped")
+        base = f"{clean}_favorites" if t == "favorites" else clean
+    if s == "xhamster" and is_xhamster_short_url(page_url):
+        return f"{base}/shorts"
+    return base
 
 
 @dataclass
@@ -1779,7 +1796,10 @@ class TaskManager:
                     item_site = _item_site(item)
                     site_ctx = self._ctx_for_site(ctx, item_site)
                     site_cookie = settings.xh_cookie if item_site == "xhamster" else settings.ph_cookie
-                    uploader_folder = _target_folder_name(item["uploader"], item["target_type"], site=item_site)
+                    item_is_xh_short = item_site == "xhamster" and is_xhamster_short_url(item.get("page_url"))
+                    uploader_folder = _target_folder_name(
+                        item["uploader"], item["target_type"], site=item_site, page_url=item.get("page_url")
+                    )
                     dl_dir = (
                         (self.env.downloads_dir / "xHamster" / uploader_folder)
                         if item_site == "xhamster"
@@ -1801,7 +1821,7 @@ class TaskManager:
                         await _refresh_job_progress()
                         return
                     will_upload = auto_upload and item.get("upload_requested") != 0
-                    requested = _resolve_item_qualities(item_id)
+                    requested = None if item_is_xh_short else _resolve_item_qualities(item_id)
                     ledger = await self.repo.get_video(vkey) if vkey and not redownload else None
                     if ctx.cancel_event.is_set():
                         return
@@ -2217,7 +2237,9 @@ class TaskManager:
                                             spec_vk = extract_viewkey_from_url(spec.page_url) or ""
                                             if spec_vk:
                                                 live_ledger = await self.repo.get_video(spec_vk)
-                                                if _uploaded_ledger_satisfies_request(live_ledger, _resolve_item_qualities(iid)):
+                                                if _uploaded_ledger_satisfies_request(
+                                                    live_ledger, _resolve_item_qualities(iid), page_url=spec.page_url
+                                                ):
                                                     row_live = await self.repo.get_job_item(iid)
                                                     temp_val = str((row_live or {}).get("temp_path") or "")
                                                     cleaned = False
@@ -2318,7 +2340,9 @@ class TaskManager:
                                                     f"视频解析失败 [{detail.viewkey or spec.page_url}]: {err_msg}",
                                                     job_id=job_id,
                                                 )
-                                                folder = _target_folder_name(spec.default_uploader, spec.default_type, site=spec.site)
+                                                folder = _target_folder_name(
+                                                    spec.default_uploader, spec.default_type, site=spec.site, page_url=spec.page_url
+                                                )
                                                 _record_failed_url(folder, spec.page_url)
                                                 await _refresh_job_progress()
                                                 continue
@@ -2501,6 +2525,7 @@ class TaskManager:
                         row.get("uploader"),
                         row.get("target_type") or "model",
                         site=row_site,
+                        page_url=row.get("page_url"),
                     )
                     _record_failed_url(folder, row["page_url"])
         except BaseException:
@@ -2616,7 +2641,10 @@ class TaskManager:
                 continue
             seen_viewkeys.add(detail.viewkey)
             site = detect_site_from_url(detail.page_url or detail.referer_url)
-            urls.append(build_video_page_url(site, detail.viewkey))
+            if site == "xhamster" and is_xhamster_short_url(detail.page_url):
+                urls.append(safe_video_page_url(detail.page_url, site, detail.viewkey))
+            else:
+                urls.append(build_video_page_url(site, detail.viewkey))
         return urls
 
     @staticmethod
@@ -2873,6 +2901,7 @@ class TaskManager:
         videos_spec = (params.get("videos") or "").strip() or None
         redownload = bool(params.get("redownload", False))
         export_only = bool(params.get("export_only", False))
+        shorts_only = site == "xhamster" and raw_type != "favorites" and bool(params.get("shorts_only", False))
         auto_upload = _effective_auto_upload(params, settings)
         add_to_auto_track = bool(params.get("add_to_auto_track", False))
         subscribe_creator = bool(params.get("subscribe_creator", False))
@@ -3031,7 +3060,12 @@ class TaskManager:
         for target_idx, (uname, utype) in enumerate(targets):
             if ctx.cancel_event.is_set():
                 break
-            list_url = build_target_list_url(uname if uname != "_currentUser_" else None, utype, site=site)
+            list_url = build_target_list_url(
+                uname if uname != "_currentUser_" else None,
+                utype,
+                site=site,
+                shorts_only=shorts_only,
+            )
             if utype == "liked":
                 target_display = "Liked Videos"
             elif site == "xhamster" and utype == "favorites":
@@ -4411,7 +4445,9 @@ class TaskManager:
                         return temp_path, size
         if item["viewkey"]:
             site = _item_site(item)
-            folder = _target_folder_name(item.get("uploader"), item.get("target_type") or "model", site=site)
+            folder = _target_folder_name(
+                item.get("uploader"), item.get("target_type") or "model", site=site, page_url=item.get("page_url")
+            )
             parent = self.env.temp_dir / "xHamster" / folder if site == "xhamster" else self.env.temp_dir / folder
             base_name = video_filename_base(item.get("title") or "", item["viewkey"])
             suffixes = (".hls", ".mp4.tmp") if is_hls_url(item.get("download_url")) else (".mp4.tmp", ".hls")
@@ -4620,14 +4656,23 @@ class TaskManager:
                     original_opt_in = False
             tf_site = normalize_site(prior.get("site") or tf.get("site") or "pornhub")
             folder = tf["folder"]
+            is_temp_xh_short = False
             if tf_site == "xhamster":
-                utype = "favorites" if folder.lower() == "my_favorites" else "creator"
-                uploader = "My_Favorites" if utype == "favorites" else folder
+                base_folder = folder
+                if folder.lower().endswith("/shorts"):
+                    base_folder = folder[:-len("/shorts")]
+                    is_temp_xh_short = True
+                utype = "favorites" if base_folder.lower() == "my_favorites" else "creator"
+                uploader = "My_Favorites" if utype == "favorites" else base_folder
             else:
                 utype = "favorites" if folder.lower().endswith("_favorites") else ("liked" if folder.lower() == "my_liked_videos" else "model")
                 uploader = folder[:-len("_favorites")] if utype == "favorites" else folder
             title = prior.get("title") or tf["name"].rsplit("[", 1)[0].strip() or vkey
-            page_url = safe_video_page_url(prior.get("page_url"), tf_site, vkey)
+            raw_prior_url = prior.get("page_url")
+            if not raw_prior_url and is_temp_xh_short:
+                page_url = build_xhamster_short_page_url(vkey)
+            else:
+                page_url = safe_video_page_url(raw_prior_url, tf_site, vkey)
             quality = tf["quality"] or prior.get("quality") or ""
             row = await self.repo.add_job_item(
                 job_id,
@@ -4677,6 +4722,17 @@ class TaskManager:
         except (OSError, ValueError):
             pass
         return "pornhub"
+
+    def _infer_temp_folder(self, path: Path) -> str:
+        try:
+            rel_parts = list(path.resolve().relative_to(self.env.temp_dir.resolve()).parts[:-1])
+            if rel_parts and rel_parts[0].lower() == "xhamster":
+                rel_parts = rel_parts[1:]
+            if rel_parts:
+                return "/".join(rel_parts)
+        except (OSError, ValueError):
+            pass
+        return path.parent.name
 
     def _iter_temp_artifacts(self) -> Tuple[List[Path], List[Path]]:
         """Scan temp_dir for *.mp4.tmp files and *.hls dirs without descending into *.hls segment folders."""
@@ -4791,7 +4847,7 @@ class TaskManager:
                     {
                         "site": self._infer_temp_site(tmp),
                         "name": tmp.name,
-                        "folder": tmp.parent.name,
+                        "folder": self._infer_temp_folder(tmp),
                         "viewkey": vkey,
                         "size_bytes": saved_size,
                         "path": str(tmp),
@@ -4823,7 +4879,7 @@ class TaskManager:
                     {
                         "site": self._infer_temp_site(hls_dir),
                         "name": hls_dir.name,
-                        "folder": hls_dir.parent.name,
+                        "folder": self._infer_temp_folder(hls_dir),
                         "viewkey": vkey,
                         "size_bytes": total_size,
                         "path": str(hls_dir),

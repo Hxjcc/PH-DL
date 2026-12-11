@@ -474,6 +474,9 @@ export function resolveJobVisual(job: VisualJob | null | undefined, targetsList:
     if (qText) capsules.push({ text: qText, mono: true })
   }
 
+  if (params.shorts_only) {
+    capsules.push({ text: '仅 Shorts', tone: 'brand' })
+  }
   if (params.auto_upload === true && !params.export_only && !['baseline_sync', 'check_updates', 'enrich_metadata'].includes(kind)) {
     capsules.push({ text: '云端上传', tone: 'emerald' })
   }

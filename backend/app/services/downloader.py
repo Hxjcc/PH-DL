@@ -228,11 +228,11 @@ def _media_resource(url: str):
 
 
 def _is_immutable_media_cdn(url: str, site: Optional[str]) -> bool:
-    domain = {"pornhub": "phncdn.com", "xhamster": "xhcdn.com"}.get(site)
-    if not domain:
+    domains = {"pornhub": ("phncdn.com",), "xhamster": ("xhcdn.com", "ahcdn.com")}.get(site)
+    if not domains:
         return False
     host = upstream_host(url)
-    return host == domain or host.endswith(f".{domain}")
+    return any(host == domain or host.endswith(f".{domain}") for domain in domains)
 
 
 def _strong_etag(value: str) -> str:

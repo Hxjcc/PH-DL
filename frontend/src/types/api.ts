@@ -23,6 +23,7 @@ export interface JobParams {
   keywords?: string
   exclude_keywords?: string
   redownload?: boolean
+  shorts_only?: boolean
   auto_upload?: boolean
   export_only?: boolean
   add_to_auto_track?: boolean
@@ -429,7 +430,7 @@ export interface LoginOpStatus {
 
 export interface CreateJobRequest extends Pick<JobParams,
   'site' | 'usernames' | 'target_type' | 'urls' | 'group_by_uploader' | 'batch_name' | 'quality' |
-  'pages' | 'videos' | 'keywords' | 'exclude_keywords' | 'redownload' | 'export_only' | 'add_to_auto_track' | 'subscribe_creator'
+  'pages' | 'videos' | 'keywords' | 'exclude_keywords' | 'redownload' | 'shorts_only' | 'export_only' | 'add_to_auto_track' | 'subscribe_creator'
 > {
   source_mode?: 'target' | 'urls'
   auto_upload?: boolean | null

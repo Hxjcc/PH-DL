@@ -5,6 +5,7 @@ from urllib.parse import urlsplit
 
 _XHAMSTER_HOST = re.compile(r"(?:[a-z0-9-]+\.)*xhamster\d*\.(?:com|desi|one|tv|xxx|live)")
 _PORN_HUB_MEDIA = ("phncdn.com", "phprcdn.com")
+_XHAMSTER_MEDIA = ("xhcdn.com", "ahcdn.com")
 
 
 def _within(host: str, domain: str) -> bool:
@@ -43,5 +44,5 @@ def is_cookie_origin(url: str, site: str) -> bool:
 
 def is_media_url(url: str, site: str) -> bool:
     host = upstream_host(url)
-    cdns = ("xhcdn.com",) if site == "xhamster" else _PORN_HUB_MEDIA
+    cdns = _XHAMSTER_MEDIA if site == "xhamster" else _PORN_HUB_MEDIA
     return is_site_url(url, site) or any(_within(host, domain) for domain in cdns)

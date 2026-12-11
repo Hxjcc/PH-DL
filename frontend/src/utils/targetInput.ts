@@ -4,10 +4,11 @@ interface TargetInput {
   site: SiteKey
   target_type: TargetType
   username: string
+  shorts_only?: boolean
 }
 
 const PH_PROFILE_PATH_RE = /\/(?:model|pornstar|users|user)\/([^/?#]+)/i
-const XH_PROFILE_PATH_RE = /\/(creators|pornstars|users|channels)\/([^/?#]+)/i
+const XH_PROFILE_PATH_RE = /\/(creators|pornstars|users|channels)\/([^/?#]+)(\/shorts(?:\/|$))?/i
 const XH_HOST_RE = /(?:^|\.)xhamster\d*\.(?:com|desi|one|tv|xxx|live)$/i
 const INVALID_USERNAME_RE = /[/\\:?#\s]/
 
@@ -51,6 +52,7 @@ export function extractTargetFromInput(raw: string): TargetInput | null {
       site: 'xhamster',
       target_type: typeMap[section] || 'creator',
       username: slug,
+      shorts_only: Boolean(match[3]),
     }
   }
 

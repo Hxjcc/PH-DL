@@ -33,6 +33,7 @@ class CreateManualDownloadRequest(BaseModel):
     keywords: str = ""
     exclude_keywords: str = ""
     redownload: bool = False
+    shorts_only: bool = False
     auto_upload: Optional[bool] = None
     export_only: bool = False
     add_to_auto_track: bool = False
@@ -131,10 +132,12 @@ async def create_download_job(
         else:
             label_target = ", ".join(clean_users[:3]) + (f" 等 {len(clean_users)} 人" if len(clean_users) > 3 else "")
         site_prefix = "[xHamster] " if norm_site == "xhamster" else ""
+        shorts_only = norm_site == "xhamster" and utype != "favorites" and bool(payload.shorts_only)
+        shorts_suffix = " (Shorts)" if shorts_only else ""
         prefix = "导出页面链接" if payload.export_only else "下载目标"
         job = await container.tasks.enqueue_job(
             kind="manual_target",
-            label=f"{site_prefix}{prefix}: {label_target}",
+            label=f"{site_prefix}{prefix}: {label_target}{shorts_suffix}",
             params={
                 "site": norm_site,
                 "usernames": clean_users,
@@ -145,6 +148,7 @@ async def create_download_job(
                 "keywords": payload.keywords,
                 "exclude_keywords": payload.exclude_keywords,
                 "redownload": payload.redownload,
+                "shorts_only": shorts_only,
                 "auto_upload": auto_upload,
                 "export_only": payload.export_only,
                 "add_to_auto_track": utype not in {"liked", "favorites"} and bool(payload.add_to_auto_track),

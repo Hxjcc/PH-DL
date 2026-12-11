@@ -75,6 +75,7 @@ interface DownloadForm {
   keywords: string[]
   exclude_keywords: string[]
   redownload: boolean
+  shorts_only: boolean
   auto_upload: boolean
   export_only: boolean
   add_to_auto_track: boolean
@@ -228,6 +229,7 @@ const form = reactive<DownloadForm>({
   keywords: [],
   exclude_keywords: [],
   redownload: false,
+  shorts_only: false,
   auto_upload:
     typeof store.overview?.uploader_enabled === 'boolean'
       ? store.overview.uploader_enabled
@@ -262,6 +264,18 @@ watch(
     if (!validValues.has(form.target_type)) {
       form.target_type = 'auto'
     }
+    if (nextSite !== 'xhamster') {
+      form.shorts_only = false
+    }
+  }
+)
+
+watch(
+  () => form.target_type,
+  (nextType) => {
+    if (nextType === 'favorites' || nextType === 'liked') {
+      form.shorts_only = false
+    }
   }
 )
 
@@ -278,8 +292,10 @@ watch(
     if (detected.target_type === 'liked' || (detected.site === 'xhamster' && detected.target_type === 'favorites')) {
       form.target_type = detected.target_type
       form.usernames = ''
+      form.shorts_only = false
     } else if (detected.target_type) {
       form.target_type = detected.target_type
+      form.shorts_only = Boolean(detected.site === 'xhamster' && detected.shorts_only)
     }
   }
 )
@@ -288,6 +304,7 @@ const isPartialDownloadScope = computed(() => {
   if (sourceTab.value === 'urls') return true
   return (
     downloadScope.value !== 'all' ||
+    form.shorts_only ||
     form.keywords.length > 0 ||
     form.exclude_keywords.length > 0
   )
@@ -727,6 +744,9 @@ async function submitDownload() {
       payload.videos = form.videos.trim()
       payload.usernames = isSelfCollectionTarget.value ? [] : parseTargetUsernames(form.usernames)
       payload.target_type = form.target_type
+      if (form.site === 'xhamster' && form.target_type !== 'favorites') {
+        payload.shorts_only = form.shorts_only
+      }
     } else {
       payload.urls = parsedUrls.value
       payload.group_by_uploader = form.group_by_uploader
@@ -1096,7 +1116,7 @@ async function handleClearTemp() {
                       id="download-urls"
                       v-model="form.urlsText"
                       :rows="5"
-                      placeholder="每行粘贴一个视频页链接（支持 PornHub 与 xHamster 混合粘贴）&#10;https://www.pornhub.com/view_video.php?viewkey=...&#10;https://xhamster.com/videos/...-xhOwQIZ"
+                      placeholder="每行粘贴一个视频页链接（支持 PornHub 与 xHamster 长视频 / Shorts 混合粘贴）&#10;https://www.pornhub.com/view_video.php?viewkey=...&#10;https://xhamster.com/videos/...-xhOwQIZ&#10;https://xhamster.com/shorts/...-xhWCM4Ob"
                       class="url-textarea font-mono text-base sm:text-xs"
                     />
                     <Button
@@ -1113,7 +1133,7 @@ async function handleClearTemp() {
                     </Button>
                   </div>
                   <p class="source-note">
-                    {{ ignoredLinksText ? `已忽略 ${ignoredLinksText}。` : '支持 PornHub（view_video/embed/shorties）与 xHamster 视频链接，重复视频自动去重。' }}
+                    {{ ignoredLinksText ? `已忽略 ${ignoredLinksText}。` : '支持 PornHub（view_video/embed/shorties）与 xHamster（videos/shorts）链接，重复视频自动去重。' }}
                   </p>
                   <input ref="txtInputRef" type="file" accept=".txt" class="hidden" @change="handleTxtFileChange" />
                 </div>
@@ -1121,9 +1141,23 @@ async function handleClearTemp() {
             </div>
 
             <div class="download-options">
+              <label
+                v-if="sourceTab === 'target' && form.site === 'xhamster' && form.target_type !== 'favorites'"
+                title="关闭时默认同时扫描正片与短视频；开启后仅扫描该博主的 /shorts 短视频列表"
+              >
+                <Switch v-model="form.shorts_only" />
+                <span>仅扫描短视频 (Shorts)</span>
+              </label>
               <label :class="{ 'download-option-disabled': form.export_only }" :title="form.export_only ? '仅导出链接时不执行下载或上传' : undefined">
                 <Switch v-model="form.auto_upload" :disabled="form.export_only" />
                 <span>自动 rclone 上传并删本地</span>
+              </label>
+              <label
+                v-if="sourceTab === 'target' && form.site === 'xhamster' && form.target_type !== 'favorites'"
+                title="关闭时默认同时扫描正片与短视频；开启后仅扫描该博主的 /shorts 短视频列表"
+              >
+                <Switch v-model="form.shorts_only" />
+                <span>仅扫描短视频 (Shorts)</span>
               </label>
               <label :class="{ 'download-option-disabled': form.export_only }" :title="form.export_only ? '仅导出链接时不执行下载或上传' : undefined">
                 <Switch v-model="form.redownload" :disabled="form.export_only" />
