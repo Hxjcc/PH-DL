@@ -12,7 +12,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     MALLOC_ARENA_MAX=2
 
-# Minimal certs & tzdata; copy static rclone and ffmpeg/ffprobe binaries (used with yt-dlp for HLS remuxing)
+# Minimal certs & tzdata; copy static rclone and ffmpeg/ffprobe binaries (for HLS lossless remuxing)
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
         tzdata \

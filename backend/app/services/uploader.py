@@ -15,7 +15,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 
 from ..cancel import StopRequested, until_stopped
 from ..config import RuntimeSettings
@@ -24,6 +24,7 @@ from .subprocesses import run_bounded_process
 
 FileSnapshot = Tuple[int, int, int, int, int]
 UploadProgressCallback = Callable[[str, int, int, float, str], None]  # (viewkey, bytes_sent, total, speed_bps, phase)
+UploadVerifiedCallback = Callable[[str, FileSnapshot, str, str], Awaitable[None]]  # (viewkey, snapshot, remote_path, remote_dir)
 
 
 _MIB = 1024 * 1024
@@ -1166,6 +1167,7 @@ async def upload_file_batch(
     *,
     session_cache: Optional[UploadSessionCache] = None,
     on_progress: Optional[UploadProgressCallback] = None,
+    on_file_verified: Optional[UploadVerifiedCallback] = None,
     remote_names_by_viewkey: Optional[Dict[str, str]] = None,
     site: str = "pornhub",
 ) -> UploadBatchResult:
@@ -1436,6 +1438,7 @@ async def upload_file_batch(
     partial_batch = False
     copy_opts = build_rclone_copy_opts(settings, remote_type=remote_type, stream_stats=on_progress is not None)
     inline_trust_eligible = _can_trust_rclone_inline_verify(remote_type, settings, copy_opts)
+    verify_sem = asyncio.Semaphore(min(4, max(1, len(entries))))
     prehash_algo = _PREHASH_BACKEND_ALGORITHMS.get((remote_type or "").strip().lower())
     hash_concurrency = 2 if (os.cpu_count() or 2) >= 4 else 1
     if session_cache is not None:
@@ -1580,7 +1583,84 @@ async def upload_file_batch(
             prehash_during_copy=not force,
         )
 
+    async def _verify_entry(
+        vk: str,
+        entry: Tuple[Path, str, str, FileSnapshot],
+        *,
+        transferred_ok: bool,
+        inline_ok: bool,
+        partial_same_name: bool = False,
+    ) -> Tuple[bool, str, str, str]:
+        path, relative, remote_rel, snapshot = entry
+        if cancel_event and cancel_event.is_set():
+            return False, "", "", ""
+        if file_snapshot(path) != snapshot:
+            return False, "", "本地文件在上传期间发生变化，已保留本地文件", ""
+
+        # Fast path: rclone copy exited 0 with --ignore-checksum OFF on a backend that
+        # validates streamed checksums against the remote upload response, and logged
+        # Copied (...) with matching exact byte size.
+        if inline_ok:
+            if file_snapshot(path) == snapshot and not (cancel_event and cancel_event.is_set()):
+                return True, f"{remote_dir}/{remote_rel}", "", ""
+            return False, "", "本地文件在上传期间发生变化，已保留本地文件", ""
+
+        if on_progress is not None:
+            with contextlib.suppress(Exception):
+                on_progress(vk, snapshot[2], snapshot[2], 0.0, "verifying")
+
+        # If we did not prehash during upload (e.g. inline-eligible upload skipped an
+        # already-existing remote file), overlap local hashing with `rclone lsjson`.
+        prehash_pair = _ensure_prehash(vk, entry)
+
+        async def _verify() -> _RemoteVerification:
+            return await _verify_remote_file_detailed(
+                rclone, remote_dir, root, path, relative, snapshot, settings,
+                remote_relative=remote_rel, cancel_event=cancel_event, prehash=prehash_pair,
+            )
+
+        verification = await _verify()
+        transferred = transferred_ok
+        fatal_err = ""
+        unconfirmed_skip = verification.size_only and not transferred and not partial_same_name
+        if (verification.hash_mismatch or unconfirmed_skip) and file_snapshot(path) == snapshot:
+            rc, error, fatal, recopy_transfers = await _copyto(vk, entry, force=True)
+            fatal_err = fatal
+            if rc == 0:
+                transferred = vk in recopy_transfers
+                verification = await _verify()
+            else:
+                verification = _RemoteVerification(False, error or verification.reason)
+        verified = verification.ok and (not verification.size_only or transferred)
+        if verified and file_snapshot(path) == snapshot and not (cancel_event and cancel_event.is_set()):
+            return True, f"{remote_dir}/{remote_rel}", "", fatal_err
+        reason = verification.reason or (
+            "远端仅通过大小校验，未确认本次传输" if verification.size_only and not transferred else ""
+        )
+        return False, "", reason, fatal_err
+
+    async def _verify_and_notify(
+        vk: str,
+        entry: Tuple[Path, str, str, FileSnapshot],
+        *,
+        transferred_ok: bool,
+        inline_ok: bool,
+        partial_same_name: bool = False,
+    ) -> Tuple[bool, str, str, str]:
+        async with verify_sem:
+            ok, remote_path, reason, fatal_err = await _verify_entry(
+                vk,
+                entry,
+                transferred_ok=transferred_ok,
+                inline_ok=inline_ok,
+                partial_same_name=partial_same_name,
+            )
+        if ok and on_file_verified is not None and not (cancel_event and cancel_event.is_set()):
+            await on_file_verified(vk, entry[3], remote_path, remote_dir)
+        return ok, remote_path, reason, fatal_err
+
     try:
+        verify_error = ""
         if same_name_entries:
             with _upload_file_list([entry[1] for entry in same_name_entries.values()]) as list_file:
                 cmd = [
@@ -1606,109 +1686,86 @@ async def upload_file_batch(
                 result.failed_viewkeys.extend(same_name_entries)
                 await _stop_prehashes(list(same_name_entries))
 
+            verify_items = list(verification_entries.items())
+            if len(verify_items) == 1:
+                vk0, entry0 = verify_items[0]
+                outcomes = [
+                    await _verify_and_notify(
+                        vk0,
+                        entry0,
+                        transferred_ok=(vk0 in confirmed_transfers),
+                        inline_ok=(vk0 in inline_verified),
+                        partial_same_name=partial_batch,
+                    )
+                ]
+            elif len(verify_items) > 1:
+                outcomes = await asyncio.gather(
+                    *(
+                        _verify_and_notify(
+                            vk,
+                            entry,
+                            transferred_ok=(vk in confirmed_transfers),
+                            inline_ok=(vk in inline_verified),
+                            partial_same_name=partial_batch,
+                        )
+                        for vk, entry in verify_items
+                    )
+                )
+            else:
+                outcomes = []
+
+            for (vk, entry), (ok, remote_path, reason, fatal_err) in zip(verify_items, outcomes, strict=True):
+                if fatal_err:
+                    result.fatal_limit_error = result.fatal_limit_error or fatal_err
+                if ok:
+                    result.uploaded_viewkeys.append(vk)
+                    result.verified_sources[vk] = entry[3]
+                    result.remote_paths[vk] = remote_path
+                else:
+                    result.failed_viewkeys.append(vk)
+                    verify_error = verify_error or reason
+
         if renamed_entries:
             transfer_sem = asyncio.Semaphore(max(1, int(settings.rclone_transfers)))
 
-            async def _copyto_one(vk: str, entry: Tuple[Path, str, str, FileSnapshot]):
+            async def _copy_and_verify_renamed(
+                vk: str, entry: Tuple[Path, str, str, FileSnapshot],
+            ) -> Tuple[bool, str, str, str]:
                 async with transfer_sem:
-                    return await _copyto(vk, entry)
+                    rc, error, fatal, transferred = await _copyto(vk, entry)
+                if rc != 0:
+                    await _stop_prehashes([vk])
+                    return False, "", error, fatal
+                ok, remote_path, reason, verify_fatal = await _verify_and_notify(
+                    vk,
+                    entry,
+                    transferred_ok=(vk in transferred),
+                    inline_ok=(inline_trust_eligible and vk in transferred),
+                )
+                await _stop_prehashes([vk])
+                return ok, remote_path, reason, (verify_fatal or fatal)
 
-            copyto_results = await asyncio.gather(
-                *(_copyto_one(vk, entry) for vk, entry in renamed_entries.items())
-            )
-            failed_renamed: List[str] = []
-            for (vk, entry), (rc, error, fatal, transferred) in zip(renamed_entries.items(), copyto_results, strict=True):
-                if rc == 0:
-                    verification_entries[vk] = entry
-                    confirmed_transfers.update(transferred)
-                    if inline_trust_eligible:
-                        inline_verified.update(transferred)
-                else:
-                    result.failed_viewkeys.append(vk)
-                    failed_renamed.append(vk)
-                    result.error = result.error or error
-                    result.fatal_limit_error = result.fatal_limit_error or fatal
-            if failed_renamed:
-                await _stop_prehashes(failed_renamed)
-
-        verify_sem = asyncio.Semaphore(min(4, max(1, len(verification_entries))))
-
-        async def _verify_entry(
-            vk: str, entry: Tuple[Path, str, str, FileSnapshot],
-        ) -> Tuple[bool, str, str, str]:
-            path, relative, remote_rel, snapshot = entry
-            if cancel_event and cancel_event.is_set():
-                return False, "", "", ""
-            if file_snapshot(path) != snapshot:
-                return False, "", "本地文件在上传期间发生变化，已保留本地文件", ""
-
-            # Fast path: rclone copy exited 0 with --ignore-checksum OFF on a backend that
-            # validates streamed checksums against the remote upload response, and logged
-            # Copied (...) with matching exact byte size.
-            if vk in inline_verified:
-                if file_snapshot(path) == snapshot and not (cancel_event and cancel_event.is_set()):
-                    return True, f"{remote_dir}/{remote_rel}", "", ""
-                return False, "", "本地文件在上传期间发生变化，已保留本地文件", ""
-
-            if on_progress is not None:
-                with contextlib.suppress(Exception):
-                    on_progress(vk, snapshot[2], snapshot[2], 0.0, "verifying")
-
-            # If we did not prehash during upload (e.g. inline-eligible upload skipped an
-            # already-existing remote file), overlap local hashing with `rclone lsjson`.
-            prehash_pair = _ensure_prehash(vk, entry)
-
-            async def _verify() -> _RemoteVerification:
-                return await _verify_remote_file_detailed(
-                    rclone, remote_dir, root, path, relative, snapshot, settings,
-                    remote_relative=remote_rel, cancel_event=cancel_event, prehash=prehash_pair,
+            renamed_items = list(renamed_entries.items())
+            if len(renamed_items) == 1:
+                renamed_outcomes = [await _copy_and_verify_renamed(*renamed_items[0])]
+            else:
+                renamed_outcomes = await asyncio.gather(
+                    *(_copy_and_verify_renamed(vk, entry) for vk, entry in renamed_items)
                 )
 
-            verification = await _verify()
-            transferred = vk in confirmed_transfers
-            fatal_err = ""
-            unconfirmed_skip = verification.size_only and not transferred and not (partial_batch and vk in same_name_entries)
-            if (verification.hash_mismatch or unconfirmed_skip) and file_snapshot(path) == snapshot:
-                rc, error, fatal, recopy_transfers = await _copyto(vk, entry, force=True)
-                fatal_err = fatal
-                if rc == 0:
-                    transferred = vk in recopy_transfers
-                    verification = await _verify()
+            for (vk, entry), (ok, remote_path, reason, fatal_err) in zip(renamed_items, renamed_outcomes, strict=True):
+                if fatal_err:
+                    result.fatal_limit_error = result.fatal_limit_error or fatal_err
+                if ok:
+                    result.uploaded_viewkeys.append(vk)
+                    result.verified_sources[vk] = entry[3]
+                    result.remote_paths[vk] = remote_path
                 else:
-                    verification = _RemoteVerification(False, error or verification.reason)
-            verified = verification.ok and (not verification.size_only or transferred)
-            if verified and file_snapshot(path) == snapshot and not (cancel_event and cancel_event.is_set()):
-                return True, f"{remote_dir}/{remote_rel}", "", fatal_err
-            reason = verification.reason or (
-                "远端仅通过大小校验，未确认本次传输" if verification.size_only and not transferred else ""
-            )
-            return False, "", reason, fatal_err
+                    result.failed_viewkeys.append(vk)
+                    if reason and not result.error:
+                        result.error = reason
+                    verify_error = verify_error or reason
 
-        async def _verify_entry_bounded(
-            vk: str, entry: Tuple[Path, str, str, FileSnapshot],
-        ) -> Tuple[bool, str, str, str]:
-            async with verify_sem:
-                return await _verify_entry(vk, entry)
-
-        verify_items = list(verification_entries.items())
-        if len(verify_items) == 1:
-            outcomes = [await _verify_entry(*verify_items[0])]
-        elif len(verify_items) > 1:
-            outcomes = await asyncio.gather(*(_verify_entry_bounded(vk, entry) for vk, entry in verify_items))
-        else:
-            outcomes = []
-
-        verify_error = ""
-        for (vk, entry), (ok, remote_path, reason, fatal_err) in zip(verify_items, outcomes, strict=True):
-            if fatal_err:
-                result.fatal_limit_error = result.fatal_limit_error or fatal_err
-            if ok:
-                result.uploaded_viewkeys.append(vk)
-                result.verified_sources[vk] = entry[3]
-                result.remote_paths[vk] = remote_path
-            else:
-                result.failed_viewkeys.append(vk)
-                verify_error = verify_error or reason
         if result.failed_viewkeys and not result.error:
             result.error = verify_error or "无法确认远端文件与本地内容一致，已保留本地文件"
     finally:

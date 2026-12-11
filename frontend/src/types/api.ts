@@ -62,7 +62,7 @@ export interface JobRecord {
 }
 
 export type JobItemStatus =
-  | 'pending' | 'downloading' | 'downloaded' | 'uploading' | 'done' | 'skipped' | 'failed' | 'cancelled'
+  | 'pending' | 'downloading' | 'remuxing' | 'downloaded' | 'uploading' | 'done' | 'skipped' | 'failed' | 'cancelled'
 
 export interface JobItemRecord {
   id: number

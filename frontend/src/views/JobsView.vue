@@ -88,6 +88,7 @@ const renderedJobs = computed(() =>
 
 let suppressQueryScroll = false
 let syncQueryTimer: ReturnType<typeof setTimeout> | null = null
+let lastScrolledFocusId: number | null = null
 
 function clearPendingQuerySync() {
   if (syncQueryTimer) {
@@ -120,7 +121,7 @@ function syncJobQuery(nextId: number | null, { immediate = false } = {}) {
   if (immediate) {
     apply()
   } else {
-    syncQueryTimer = setTimeout(apply, 360)
+    syncQueryTimer = setTimeout(apply, 450)
   }
 }
 
@@ -136,13 +137,21 @@ function handleJobActivate(jobId: number, isExpanded: boolean) {
 }
 
 async function scrollToFocusedJob() {
-  if (!focusedJobId.value) return
-  const targetJob = allLoadedJobs.value.find((j) => j.id === focusedJobId.value)
+  const targetId = focusedJobId.value
+  if (!targetId || lastScrolledFocusId === targetId) return
+  const targetJob = allLoadedJobs.value.find((j) => j.id === targetId)
   if (targetJob && categoryFilter.value !== 'all' && resolveJobCategory(targetJob).group !== categoryFilter.value) {
     categoryFilter.value = 'all'
   }
   await nextTick()
-  document.getElementById(`job-${focusedJobId.value}`)?.scrollIntoView({
+  const el = document.getElementById(`job-${targetId}`)
+  if (!el) return
+  lastScrolledFocusId = targetId
+  const rect = el.getBoundingClientRect()
+  const topSafe = 64
+  const bottomSafe = window.innerHeight - 80
+  if (rect.top >= topSafe && rect.top <= bottomSafe) return
+  el.scrollIntoView({
     behavior: 'smooth',
     block: 'center',
   })
@@ -153,7 +162,7 @@ watch(
   () => route.query.job,
   () => {
     readFocusedJob()
-    if (!suppressQueryScroll) {
+    if (!suppressQueryScroll && isRouteActive.value) {
       scrollToFocusedJob()
     }
   }
@@ -281,6 +290,7 @@ onViewActivated(async () => {
 
 onViewDeactivated(() => {
   isRouteActive.value = false
+  lastScrolledFocusId = null
   cancelRenderJobs?.()
   cancelRenderJobs = null
   clearPendingQuerySync()
@@ -430,7 +440,7 @@ onBeforeUnmount(() => {
           :id="`job-${job.id}`"
           :key="job.id"
           v-memo="[job, job.id === runningJobId, job.id === focusedJobId, selectedJobIds.has(job.id), isRouteActive]"
-          :class="[idx >= 5 && job.id !== focusedJobId && job.id !== runningJobId && 'cv-deferred-job-card']"
+          :class="[idx >= 8 && job.id !== runningJobId && 'cv-deferred-job-card']"
           :job="job"
           :default-expanded="job.id === runningJobId || job.id === focusedJobId"
           :focused="job.id === focusedJobId"

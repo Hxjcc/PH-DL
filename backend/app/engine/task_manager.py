@@ -67,7 +67,7 @@ from ..services.downloader import (
 )
 from ..services.http_proxy import create_aiohttp_connector
 from ..services.hls_downloader import (
-    HLS_JOB_BUFFER_BYTES, HlsMemoryBudget, _read_hls_manifest, download_hls_to_mp4, is_hls_url, ytdlp_hls_dir_in_use,
+    HLS_JOB_BUFFER_BYTES, HlsMemoryBudget, _read_hls_manifest, download_hls_to_mp4, is_hls_url,
 )
 from ..services.filename import (
     format_remote_video_filename,
@@ -123,12 +123,7 @@ def _ledger_quality_satisfies_request(
     """Return True if an already-recorded video's quality satisfies ``requested``."""
     if not ledger:
         return False
-    is_xh_short = is_xhamster_short_url(page_url) or is_xhamster_short_url(ledger.get("video_page_url"))
-    if not requested or is_xh_short:
-        saved = normalized_quality(ledger.get("quality") or "")
-        norm_item = normalized_quality(item_quality)
-        if is_xh_short and norm_item and saved:
-            return saved == norm_item
+    if not requested:
         return True
     saved = normalized_quality(ledger.get("quality") or "")
     if not saved:
@@ -213,6 +208,7 @@ async def _invoke_upload_file_batch(
     cancel_event: Optional[asyncio.Event],
     session_cache: UploadSessionCache,
     on_progress: Optional[Callable[[str, int, int, float, str], None]],
+    on_file_verified: Optional[Callable[[str, Any, str, str], Awaitable[None]]] = None,
     remote_names_by_viewkey: Optional[Dict[str, str]] = None,
     site: str = "pornhub",
 ):
@@ -230,6 +226,8 @@ async def _invoke_upload_file_batch(
         kwargs["session_cache"] = session_cache
     if has_var_kw or "on_progress" in params:
         kwargs["on_progress"] = on_progress
+    if on_file_verified is not None and (has_var_kw or "on_file_verified" in params):
+        kwargs["on_file_verified"] = on_file_verified
     if remote_names_by_viewkey and (has_var_kw or "remote_names_by_viewkey" in params):
         kwargs["remote_names_by_viewkey"] = remote_names_by_viewkey
     if has_var_kw or "site" in params:
@@ -820,7 +818,7 @@ class TaskManager:
             source_items = await self.repo.list_job_items(source_job_id) if source_job_id else []
             retryable = [
                 it for it in source_items
-                if it["status"] in {"failed", "cancelled", "pending", "downloaded", "uploading"}
+                if it["status"] in {"failed", "cancelled", "pending", "downloading", "remuxing", "downloaded", "uploading"}
             ]
             if not retryable:
                 return True, False, False
@@ -1199,7 +1197,6 @@ class TaskManager:
         mp4_range_semaphore = asyncio.Semaphore(total_mp4_range_slots)
         hls_memory_budget = HlsMemoryBudget(HLS_JOB_BUFFER_BYTES, http_slots=total_hls_slots, writers=dl_slots)
         per_video_hls_workers = min(12, total_hls_slots)
-        fallback_hls_workers = min({1: 8, 2: 6}.get(dl_slots, 4), total_hls_slots // dl_slots)
         conn_per_host = max(24, min(64, max(total_hls_slots, total_mp4_range_slots) + dl_slots * 2 + 4))
         conn_total = max(48, conn_per_host * 2)
         upload_worker_count = max(1, int(getattr(settings, "upload_workers", 2))) if auto_upload else 0
@@ -1319,14 +1316,22 @@ class TaskManager:
                     remote_names_map[entry.viewkey] = dated_name
 
             active_upload_started: Optional[float] = None
+            entry_started_at: Dict[str, float] = {}
             upload_active = True
+            commit_lock = asyncio.Lock()
+            committed_vks: Set[str] = set()
+            released_count = 0
+            released_bytes = 0
 
             def _on_upload_progress(vk: str, sent: int, total: int, speed: float, phase: str) -> None:
                 nonlocal active_upload_started
-                if not upload_active or ctx.cancel_event.is_set():
+                if not upload_active or ctx.cancel_event.is_set() or vk in committed_vks:
                     return
-                if phase != "queued" and active_upload_started is None:
-                    active_upload_started = time.monotonic()
+                if phase != "queued":
+                    now_ts = time.monotonic()
+                    if active_upload_started is None:
+                        active_upload_started = now_ts
+                    entry_started_at.setdefault(vk, now_ts)
                 entry = vk_to_entry.get(vk)
                 if entry is not None:
                     self.events.emit_item_progress(
@@ -1409,6 +1414,102 @@ class TaskManager:
 
                     upload_started = time.monotonic()
                     active_upload_started = None
+                    entry_started_at.clear()
+
+                    async def _commit_verified_entry(
+                        entry: UploadQueuedItem,
+                        snapshot: Any,
+                        verified_remote_path: str,
+                        up_remote_dir: str,
+                        *,
+                        streamed: bool = False,
+                        single_in_batch: bool = False,
+                    ) -> bool:
+                        nonlocal released_count, released_bytes
+                        async with commit_lock:
+                            if entry.viewkey in committed_vks:
+                                return True
+                            if (
+                                snapshot is None
+                                or ctx.cancel_event.is_set()
+                                or file_snapshot(entry.local_path) != snapshot
+                                or not await self.repo.record_verified_upload(
+                                    entry.viewkey,
+                                    str(entry.local_path),
+                                    verified_remote_path,
+                                    item_id=entry.item_id,
+                                )
+                            ):
+                                return False
+                            committed_vks.add(entry.viewkey)
+
+                        self.events.stop_item_upload_speed(entry.item_id)
+                        local_path = str(entry.local_path)
+                        removed_local = False
+                        if not ctx.cancel_event.is_set() and await asyncio.to_thread(
+                            delete_verified_source, entry.local_path, snapshot
+                        ):
+                            await self.repo.clear_uploaded_local_path(entry.viewkey, local_path)
+                            removed_local = True
+                        elif not ctx.cancel_event.is_set():
+                            self.events.emit_log(
+                                "WARNING",
+                                f"[上传] 本地副本未移除: {entry.local_path.name}",
+                                job_id=job_id,
+                            )
+                        it = (
+                            await self.repo.update_job_item(entry.item_id, local_path="")
+                            if removed_local else await self.repo.get_job_item(entry.item_id)
+                        )
+                        self.events.clear_item_progress(entry.item_id)
+                        _emit_item_updated(it)
+                        async with commit_lock:
+                            uploaded_by_uploader[uploader_folder] += 1
+                            if streamed:
+                                released_count += 1
+                                released_bytes += entry.file_size
+                        if streamed:
+                            await scheduler.on_upload_item_released(entry.file_size)
+                            if not ctx.cancel_event.is_set():
+                                refreshed_live = await self.repo.recalculate_job_counts(job_id)
+                                if refreshed_live and not ctx.cancel_event.is_set():
+                                    self.events.broadcast("job_updated", refreshed_live)
+                        cleanup_note = "，已删除本地文件" if removed_local else "，保留本地副本"
+                        item_elapsed = max(
+                            0.0,
+                            time.monotonic() - entry_started_at.get(entry.viewkey, active_upload_started or upload_started),
+                        )
+                        speed_note = ""
+                        if item_elapsed > 0.1 and entry.file_size > 0 and (single_in_batch or streamed):
+                            speed_mb_s = (entry.file_size / (1024 * 1024)) / item_elapsed
+                            speed_note = f", {speed_mb_s:.1f} MB/s"
+                        remote_display_name = batch_remote_names.get(entry.viewkey) or entry.local_path.name
+                        self.events.emit_log(
+                            "INFO",
+                            f"[上传成功] {remote_display_name} -> {up_remote_dir} "
+                            f"(耗时 {item_elapsed:.1f}s{speed_note}{cleanup_note})",
+                            job_id=job_id,
+                        )
+                        return True
+
+                    async def _on_file_verified(
+                        vk_done: str,
+                        snapshot_done: Any,
+                        remote_path_done: str,
+                        remote_dir_done: str,
+                    ) -> None:
+                        entry_done = vk_to_entry.get(vk_done)
+                        if entry_done is None:
+                            return
+                        await _commit_verified_entry(
+                            entry_done,
+                            snapshot_done,
+                            remote_path_done,
+                            remote_dir_done,
+                            streamed=True,
+                            single_in_batch=(len(remaining_entries) == 1),
+                        )
+
                     up_res = await _invoke_upload_file_batch(
                         download_dir=download_dir,
                         uploader_folder=uploader_folder,
@@ -1417,18 +1518,21 @@ class TaskManager:
                         cancel_event=ctx.cancel_event,
                         session_cache=upload_session_cache,
                         on_progress=_on_upload_progress,
+                        on_file_verified=_on_file_verified,
                         remote_names_by_viewkey=batch_remote_names or None,
                         site=chunk_site,
                     )
                     if ctx.cancel_event.is_set():
+                        remaining_entries = [e for e in remaining_entries if e.viewkey not in committed_vks]
                         break
                     for entry in remaining_entries:
                         self.events.stop_item_upload_speed(entry.item_id)
-                    elapsed = max(0.0, time.monotonic() - (active_upload_started or upload_started))
                     uploaded_set = set(up_res.uploaded_viewkeys)
                     next_remaining: List[UploadQueuedItem] = []
 
                     for entry in remaining_entries:
+                        if entry.viewkey in committed_vks:
+                            continue
                         snapshot = up_res.verified_sources.get(entry.viewkey)
                         local_rel = entry.local_path.relative_to(download_dir).as_posix()
                         custom_remote_name = batch_remote_names.get(entry.viewkey)
@@ -1445,52 +1549,16 @@ class TaskManager:
                             (getattr(up_res, "remote_paths", None) or {}).get(entry.viewkey)
                             or f"{up_res.remote_dir}/{fallback_remote_rel}"
                         )
-                        if (
-                            entry.viewkey in uploaded_set
-                            and snapshot is not None
-                            and not ctx.cancel_event.is_set()
-                            and file_snapshot(entry.local_path) == snapshot
-                            and await self.repo.record_verified_upload(
-                                entry.viewkey,
-                                str(entry.local_path),
-                                verified_remote_path,
-                                item_id=entry.item_id,
-                            )
+                        if entry.viewkey in uploaded_set and await _commit_verified_entry(
+                            entry,
+                            snapshot,
+                            verified_remote_path,
+                            up_res.remote_dir,
+                            streamed=False,
+                            single_in_batch=(len(remaining_entries) == 1),
                         ):
-                            local_path = str(entry.local_path)
-                            removed_local = False
-                            if not ctx.cancel_event.is_set() and await asyncio.to_thread(
-                                delete_verified_source, entry.local_path, snapshot
-                            ):
-                                await self.repo.clear_uploaded_local_path(entry.viewkey, local_path)
-                                removed_local = True
-                            elif not ctx.cancel_event.is_set():
-                                self.events.emit_log(
-                                    "WARNING",
-                                    f"[上传] 本地副本未移除: {entry.local_path.name}",
-                                    job_id=job_id,
-                                )
-                            it = (
-                                await self.repo.update_job_item(entry.item_id, local_path="")
-                                if removed_local else await self.repo.get_job_item(entry.item_id)
-                            )
-                            self.events.clear_item_progress(entry.item_id)
-                            _emit_item_updated(it)
-                            uploaded_by_uploader[uploader_folder] += 1
-                            cleanup_note = "，已删除本地文件" if removed_local else "，保留本地副本"
-                            speed_note = ""
-                            if elapsed > 0.1 and entry.file_size > 0 and len(remaining_entries) == 1:
-                                speed_mb_s = (entry.file_size / (1024 * 1024)) / elapsed
-                                speed_note = f", {speed_mb_s:.1f} MB/s"
-                            remote_display_name = custom_remote_name or entry.local_path.name
-                            self.events.emit_log(
-                                "INFO",
-                                f"[上传成功] {remote_display_name} -> {up_res.remote_dir} "
-                                f"(耗时 {elapsed:.1f}s{speed_note}{cleanup_note})",
-                                job_id=job_id,
-                            )
-                        else:
-                            next_remaining.append(entry)
+                            continue
+                        next_remaining.append(entry)
 
                     if not next_remaining:
                         remaining_entries = []
@@ -1567,8 +1635,11 @@ class TaskManager:
                 upload_active = False
                 for entry in chunk:
                     self.events.clear_item_progress(entry.item_id)
-                # Release disk backpressure immediately once local files are deleted.
-                await scheduler.on_upload_finished(len(chunk), chunk_bytes)
+                # Release remaining disk backpressure for entries not already streamed out.
+                await scheduler.on_upload_finished(
+                    max(0, len(chunk) - released_count),
+                    max(0, chunk_bytes - released_bytes),
+                )
 
             if not ctx.cancel_event.is_set():
                 refreshed = await self.repo.recalculate_job_counts(job_id)
@@ -1661,7 +1732,7 @@ class TaskManager:
                         partial_path.unlink(missing_ok=True)
                         remove_download_checkpoint(partial_path)
                         return True
-                elif partial_path.name.endswith(".hls") and partial_path.is_dir() and not ytdlp_hls_dir_in_use(partial_path):
+                elif partial_path.name.endswith(".hls") and partial_path.is_dir():
                     with contextlib.suppress(OSError):
                         shutil.rmtree(partial_path, ignore_errors=True)
                         return True
@@ -1796,7 +1867,6 @@ class TaskManager:
                     item_site = _item_site(item)
                     site_ctx = self._ctx_for_site(ctx, item_site)
                     site_cookie = settings.xh_cookie if item_site == "xhamster" else settings.ph_cookie
-                    item_is_xh_short = item_site == "xhamster" and is_xhamster_short_url(item.get("page_url"))
                     uploader_folder = _target_folder_name(
                         item["uploader"], item["target_type"], site=item_site, page_url=item.get("page_url")
                     )
@@ -1821,7 +1891,7 @@ class TaskManager:
                         await _refresh_job_progress()
                         return
                     will_upload = auto_upload and item.get("upload_requested") != 0
-                    requested = None if item_is_xh_short else _resolve_item_qualities(item_id)
+                    requested = _resolve_item_qualities(item_id)
                     ledger = await self.repo.get_video(vkey) if vkey and not redownload else None
                     if ctx.cancel_event.is_set():
                         return
@@ -1951,6 +2021,9 @@ class TaskManager:
                             return
 
                         download_active = True
+                        current_item_status = "downloading"
+                        pending_status_update: Optional[tuple[str, int, int]] = None
+                        status_sync_task: Optional[asyncio.Task] = None
                         try:
                             if ctx.cancel_event.is_set():
                                 return
@@ -1969,12 +2042,30 @@ class TaskManager:
                                 partial_path is not None and partial_path.name.endswith(".hls")
                             )
 
+                            async def _drain_item_status_updates() -> None:
+                                nonlocal pending_status_update
+                                while download_active and not ctx.cancel_event.is_set():
+                                    update = pending_status_update
+                                    if update is None:
+                                        return
+                                    pending_status_update = None
+                                    target_status, dl_b, tot_b = update
+                                    fields: Dict[str, Any] = {"status": target_status}
+                                    if dl_b > 0:
+                                        fields["bytes_downloaded"] = dl_b
+                                    if tot_b > 0:
+                                        fields["bytes_total"] = tot_b
+                                    updated = await self.repo.update_job_item(item_id, **fields)
+                                    if download_active and not ctx.cancel_event.is_set():
+                                        _emit_item_updated(updated)
+
                             def _on_progress(
                                 dl_bytes: int,
                                 tot_bytes: int,
                                 speed_bps: float,
                                 phase: str = "downloading",
                             ) -> None:
+                                nonlocal current_item_status, pending_status_update, status_sync_task
                                 if not download_active or ctx.cancel_event.is_set():
                                     return
                                 norm_phase = (phase or "downloading").strip().lower()
@@ -1987,6 +2078,13 @@ class TaskManager:
                                     phase=norm_phase,
                                     estimated_total=(use_hls and norm_phase == "downloading"),
                                 )
+                                if use_hls:
+                                    target_status = "remuxing" if norm_phase == "remuxing" else "downloading"
+                                    if target_status != current_item_status:
+                                        current_item_status = target_status
+                                        pending_status_update = (target_status, max(0, int(dl_bytes)), max(0, int(tot_bytes)))
+                                        if status_sync_task is None or status_sync_task.done():
+                                            status_sync_task = asyncio.create_task(_drain_item_status_updates())
                                 scheduler.emit_status()
 
                             if use_hls:
@@ -2015,7 +2113,6 @@ class TaskManager:
                                     segment_semaphore=hls_segment_semaphore,
                                     memory_budget=hls_memory_budget,
                                     spill_to_disk=True,
-                                    fallback_segment_concurrency=fallback_hls_workers,
                                     retry_delay_base=settings.retry_delay_base,
                                     retry_delay_max=settings.retry_delay_max,
                                     request_timeout=settings.request_timeout,
@@ -2057,6 +2154,10 @@ class TaskManager:
                                 )
                         finally:
                             download_active = False
+                            pending_status_update = None
+                            if status_sync_task is not None:
+                                with contextlib.suppress(Exception):
+                                    await asyncio.shield(status_sync_task)
                             self.events.clear_item_progress(item_id)
                             if outcome is not None and outcome.success and outcome.local_path is not None and will_upload:
                                 handoff_slot_to_upload = True
@@ -2317,7 +2418,7 @@ class TaskManager:
                                                 it = await self.repo.update_job_item(
                                                     iid,
                                                     status="skipped",
-                                                    error_message="不符合画质或关键词筛选，跳过",
+                                                    error_message=detail.error or "不符合画质或关键词筛选，跳过",
                                                 )
                                                 _emit_item_updated(it)
                                                 await _refresh_job_progress()
@@ -2495,6 +2596,14 @@ class TaskManager:
                         if ctx.cancel_event.is_set():
                             break
                         d = by_url.get(purl)
+                        if d and d.filtered_out:
+                            it = await self.repo.update_job_item(
+                                fid,
+                                status="skipped",
+                                error_message=d.error or "不符合画质或关键词筛选，跳过",
+                            )
+                            _emit_item_updated(it)
+                            continue
                         if d and d.download_url:
                             patch: Dict[str, Any] = {
                                 "download_url": d.download_url,
@@ -3073,12 +3182,15 @@ class TaskManager:
             else:
                 target_display = profile_names.get(uname) or uname
 
+            prior_found = len(scoped_listed)
+
             def _emit_manual_page_progress(
                 page_num: int,
                 _page_total: int,
                 found_count: int,
                 t_idx: int = target_idx,
                 t_name: str = target_display,
+                base_found: int = prior_found,
             ) -> None:
                 self.events.emit_scan_status(
                     job_id,
@@ -3088,11 +3200,11 @@ class TaskManager:
                         "total_targets": len(targets),
                         "current_target": t_name,
                         "page": int(page_num),
-                        "found_videos": int(found_count),
+                        "found_videos": base_found + int(found_count),
                     },
                 )
 
-            _emit_manual_page_progress(1, 0, len(scoped_listed))
+            _emit_manual_page_progress(1, 0, 0)
 
             active_uname = uname
             active_utype = utype
@@ -3403,6 +3515,8 @@ class TaskManager:
 
         async def _handle_url_creator_linkage(detail: VideoDetail) -> None:
             if ctx.cancel_event.is_set():
+                return
+            if not (detail.uploader_username or "").strip() and detail.subscribe_action is None:
                 return
             async with creator_link_lock:
                 detail_site = detect_site_from_url(detail.page_url)
@@ -4319,6 +4433,13 @@ class TaskManager:
                     detail = detail_by_viewkey.get(candidate["viewkey"])
                     if detail is not None and detail.error == "操作已取消":
                         continue
+                    if detail is not None and detail.filtered_out:
+                        await self.repo.update_job_item(
+                            item_ids[candidate["viewkey"]],
+                            status="skipped",
+                            error_message=detail.error or "已跳过",
+                        )
+                        continue
                     if detail is None or not detail.download_url:
                         detail_failures += 1
                         error = detail.error if detail else "详情页未返回结果"
@@ -4585,7 +4706,7 @@ class TaskManager:
         source_items = await self.repo.list_job_items(source_job_id)
         retryable = [
             item for item in source_items
-            if item["status"] in {"failed", "cancelled", "pending", "downloaded", "uploading"}
+            if item["status"] in {"failed", "cancelled", "pending", "downloading", "remuxing", "downloaded", "uploading"}
         ]
         if not retryable:
             self.events.emit_log("INFO", f"源任务 #{source_job_id} 没有可重试/续传的条目。", job_id=job_id)
@@ -4901,7 +5022,7 @@ class TaskManager:
                 remove_download_checkpoint(tmp)
                 removed += 1
         for hls_dir in hls_dirs:
-            if not hls_dir.is_symlink() and hls_dir.is_dir() and not ytdlp_hls_dir_in_use(hls_dir):
+            if not hls_dir.is_symlink() and hls_dir.is_dir():
                 with contextlib.suppress(OSError):
                     shutil.rmtree(hls_dir)
                     removed += 1

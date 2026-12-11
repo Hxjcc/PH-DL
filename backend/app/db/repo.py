@@ -1235,7 +1235,7 @@ class Repository:
             UNION
             SELECT i.viewkey FROM job_items i JOIN jobs j ON j.id = i.job_id
             WHERE i.viewkey IN ({placeholders})
-              AND (i.status IN ('downloading', 'uploading') OR
+              AND (i.status IN ('downloading', 'remuxing', 'uploading') OR
                    (i.status = 'downloaded' AND i.upload_requested = 1 AND i.local_path != ''))
               AND j.status IN ('scanning', 'running')
             """,
@@ -1785,7 +1785,7 @@ class Repository:
                            temp_path = COALESCE(?, temp_path), bytes_downloaded = COALESCE(?, bytes_downloaded),
                            upload_requested = COALESCE(?, upload_requested)
                     WHERE job_id = ? AND id = ?
-                      AND (status IN ('failed', 'cancelled', 'pending', 'downloading', 'uploading')
+                      AND (status IN ('failed', 'cancelled', 'pending', 'downloading', 'remuxing', 'uploading')
                            OR (status = 'downloaded' AND upload_requested IS NOT 0))
                     """,
                     (
@@ -2046,7 +2046,7 @@ class Repository:
         return await self.db.fetch_all(
             """
             SELECT * FROM job_items WHERE job_id = ?
-              AND (status IN ('failed', 'cancelled', 'pending', 'downloading', 'uploading')
+              AND (status IN ('failed', 'cancelled', 'pending', 'downloading', 'remuxing', 'uploading')
                    OR (? AND status = 'downloaded' AND upload_requested IS NOT 0))
             ORDER BY id ASC
             """,
@@ -2278,7 +2278,7 @@ class Repository:
         async with conn.execute(
             """
             UPDATE job_items SET status = ?, error_message = ?, updated_at = ?
-            WHERE job_id = ? AND status IN ('pending', 'downloading', 'uploading')
+            WHERE job_id = ? AND status IN ('pending', 'downloading', 'remuxing', 'uploading')
             """,
             ("cancelled" if cancel_items else "failed", item_message, now, job_id),
         ) as cursor:

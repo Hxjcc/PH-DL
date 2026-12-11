@@ -1,11 +1,10 @@
-"""High-speed async aiohttp HLS downloader with yt-dlp fallback, fragment resume, and lossless MP4 remuxing."""
+"""High-speed async aiohttp HLS downloader with fragment resume and lossless MP4 remuxing."""
 
 from __future__ import annotations
 
 import asyncio
 import collections
 import contextlib
-import gc
 import hashlib
 import inspect
 import json
@@ -13,7 +12,6 @@ import os
 import re
 import shutil
 import stat
-import threading
 import time
 import urllib.parse
 from dataclasses import dataclass
@@ -25,9 +23,8 @@ import aiohttp
 from ..cancel import StopRequested, until_stopped
 from ..config import SelectorSettings
 from ..parsers.http_session import TaskHttpContext
-from ..parsers.urls import is_cookie_origin, is_media_url
 from ..parsers.video import fetch_single_video_detail
-from ..parsers.xhamster import HlsVariant, parse_hls_master_variants
+from ..parsers.xhamster import parse_hls_master_variants
 from .downloader import (
     DOWNLOAD_HEADERS,
     DownloadDiskBudget,
@@ -49,11 +46,7 @@ _EXT_X_MAP_URI_RE = re.compile(r'URI\s*=\s*"([^"]+)"', re.IGNORECASE)
 _EXT_X_MAP_RANGE_RE = re.compile(r"(?:^|,)\s*BYTERANGE\s*=", re.IGNORECASE)
 _EXT_X_KEY_METHOD_RE = re.compile(r"METHOD\s*=\s*([A-Z0-9-]+)", re.IGNORECASE)
 _EXTINF_RE = re.compile(r"#EXTINF:\s*([0-9.]+)", re.IGNORECASE)
-_HTTP_EXPIRED_RE = re.compile(r"(?:HTTP\s+Error|status\s+code)\s*(403|410|472)\b|\b(403|410|472)\b", re.IGNORECASE)
-_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
-_HLS_ENGINE_NAME = "yt-dlp"
-_HLS_MANIFEST_VERSION = 3
 _AIOHTTP_ENGINE_NAME = "aiohttp"
 _AIOHTTP_MANIFEST_VERSION = 5
 _AIOHTTP_CHUNK_BYTES = 256 * 1024
@@ -65,13 +58,6 @@ _MAX_MANIFEST_BYTES = 16_384
 _AIOHTTP_MANIFEST_FLUSH_SEGMENTS = 16
 _AIOHTTP_MANIFEST_FLUSH_SECONDS = 4.0
 _META_FILENAMES = frozenset({"manifest.json", "manifest.json.tmp"})
-_YTDLP_CANCEL_GRACE_SECONDS = 2.0
-_active_ytdlp_workers: Dict[Path, asyncio.Task] = {}
-
-
-def ytdlp_hls_dir_in_use(hls_dir: Path) -> bool:
-    worker = _active_ytdlp_workers.get(hls_dir.resolve())
-    return worker is not None and not worker.done()
 
 
 def _playlist_resource(url: str) -> str:
@@ -92,21 +78,6 @@ def is_hls_url(url: Optional[str]) -> bool:
 
 async def _write_in_thread(func: Callable, *args: Any, **kwargs: Any) -> None:
     await _await_file_io(asyncio.create_task(asyncio.to_thread(func, *args, **kwargs)))
-
-
-@contextlib.asynccontextmanager
-async def _reserve_fallback_connections(semaphore: Optional[asyncio.Semaphore], workers: int):
-    acquired = 0
-    try:
-        if semaphore is not None:
-            for _ in range(workers):
-                await semaphore.acquire()
-                acquired += 1
-        yield
-    finally:
-        if semaphore is not None:
-            for _ in range(acquired):
-                semaphore.release()
 
 
 class HlsMemoryBudget:
@@ -269,73 +240,8 @@ def _callback_accepts_phase(cb: Optional[Callable[..., Any]]) -> bool:
     return positional >= 4
 
 
-class _YtDlpCaptureLogger:
-    """Silent yt-dlp logger that captures warnings/errors for structured retry classification."""
-
-    def __init__(self) -> None:
-        self.warnings: Deque[str] = collections.deque(maxlen=32)
-        self.errors: Deque[str] = collections.deque(maxlen=32)
-        self._lock = threading.Lock()
-
-    @staticmethod
-    def _clean(msg: Any) -> str:
-        text = _ANSI_ESCAPE_RE.sub("", str(msg or "")).replace("\r", " ").strip()
-        return re.sub(r"\s+", " ", text)
-
-    def debug(self, msg: Any) -> None:
-        return
-
-    def info(self, msg: Any) -> None:
-        return
-
-    def warning(self, msg: Any) -> None:
-        cleaned = self._clean(msg)
-        if not cleaned or "Passing cookies as a header" in cleaned:
-            return
-        with self._lock:
-            self.warnings.append(cleaned[:4096])
-
-    def error(self, msg: Any) -> None:
-        cleaned = self._clean(msg)
-        if not cleaned:
-            return
-        with self._lock:
-            self.errors.append(cleaned[:4096])
-
-
-def _classify_ytdlp_error(exc: Optional[BaseException], logger_errors: List[str]) -> Tuple[str, Optional[int], bool]:
-    """Return ``(summary_message, expired_http_code, non_retryable)`` from yt-dlp errors."""
-    candidates: List[str] = []
-    for raw in reversed(logger_errors):
-        cleaned = _YtDlpCaptureLogger._clean(raw)
-        if cleaned:
-            candidates.append(cleaned)
-    if exc is not None:
-        exc_text = _YtDlpCaptureLogger._clean(exc)
-        if exc_text and "write to closed file" not in exc_text.lower():
-            candidates.append(exc_text)
-
-    combined = " | ".join(candidates)
-    if "DRM protected" in combined or "DRM" in combined:
-        return "暂不支持受 DRM 保护的 HLS 流", None, True
-
-    m_http = _HTTP_EXPIRED_RE.search(combined)
-    if m_http:
-        code = int(m_http.group(1) or m_http.group(2))
-        return f"HTTP {code}", code, False
-
-    if candidates:
-        primary = candidates[0]
-        primary = re.sub(r"^ERROR:\s*", "", primary, flags=re.IGNORECASE)
-        primary = re.sub(r"^\[download\]\s*Got error:\s*", "", primary, flags=re.IGNORECASE)
-        if len(primary) > 160:
-            primary = primary[:157] + "..."
-        return f"yt-dlp HLS 下载失败: {primary}", None, False
-    return "yt-dlp HLS 下载失败", None, False
-
-
 def _find_downloaded_stream(hls_dir: Path, prefix: str = "stream") -> Optional[Path]:
-    """Locate the completed stream file produced by yt-dlp inside ``hls_dir``."""
+    """Locate the completed stream file produced inside ``hls_dir``."""
     preferred = hls_dir / f"{prefix}.mp4"
     if preferred.is_file() and preferred.stat().st_size > 0:
         return preferred
@@ -348,8 +254,7 @@ def _find_downloaded_stream(hls_dir: Path, prefix: str = "stream") -> Optional[P
             if (
                 name in _META_FILENAMES
                 or name == "remuxed.mp4"
-                or name.endswith((".part", ".ytdl", ".tmp"))
-                or ".part-Frag" in name
+                or name.endswith((".part", ".tmp"))
             ):
                 continue
             if name.startswith(f"{prefix}.") and entry.stat().st_size > 0:
@@ -388,12 +293,9 @@ async def _remux_stream_to_mp4(
     output_path: Path,
     is_ts: bool,
     cancel_event: asyncio.Event,
-    audio_path: Optional[Path] = None,
 ) -> Tuple[bool, str]:
-    """Losslessly remux yt-dlp's downloaded MPEG-TS or fMP4 HLS stream into a faststart MP4."""
+    """Losslessly remux the downloaded MPEG-TS or fMP4 HLS stream into a faststart MP4."""
     inputs = ["-protocol_whitelist", "file,pipe", "-i", str(input_path)]
-    if audio_path is not None:
-        inputs.extend(["-protocol_whitelist", "file,pipe", "-i", str(audio_path), "-map", "0:v:0", "-map", "1:a:0"])
     cmd = [ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y", *inputs, "-c", "copy"]
     output = ["-movflags", "+faststart", str(output_path)]
     if is_ts:
@@ -410,225 +312,14 @@ async def _remux_stream_to_mp4(
     return False, stderr or f"ffmpeg 封装失败 (exit={rc})"
 
 
-def _run_ytdlp_hls_sync(
-    *,
-    playlist_url: str,
-    hls_dir: Path,
-    referer: str,
-    cookie_str: str,
-    proxy_url: Optional[str],
-    segment_concurrency: int,
-    request_timeout: float,
-    ffmpeg_bin: str,
-    thread_stop: threading.Event,
-    prepare_write: Callable[[int], None],
-    on_tick: Callable[[int, int, float], None],
-    site: Optional[str] = None,
-    audio_playlist_url: str = "",
-) -> Tuple[bool, List[str], Optional[BaseException]]:
-    """Run yt-dlp's native concurrent HLS downloader in a worker thread."""
-    import yt_dlp
-    from yt_dlp.networking.exceptions import RequestError
-    from yt_dlp.utils import DownloadCancelled, DownloadError
-
-    class _YtDlpDiskLimitStop(DownloadCancelled):
-        def __init__(self, disk_error: _DiskSpaceError) -> None:
-            super().__init__(str(disk_error))
-            self.disk_error = disk_error
-
-    capture = _YtDlpCaptureLogger()
-    hook_lock = threading.Lock()
-    best_dl_bytes = _media_dir_size(hls_dir)
-    previous_tracks_bytes = 0
-    accounted_bytes = best_dl_bytes
-    bytes_since_tick = 0
-    started_at = time.monotonic()
-    last_tick = 0.0
-    disk_error_holder: List[_DiskSpaceError] = []
-
-    def _sleep_or_cancel(n: int = 0, **_kwargs: Any) -> float:
-        if thread_stop.is_set():
-            raise DownloadCancelled("已取消")
-        delay = min(1.0 * (2 ** max(0, int(n))), 5.0)
-        if thread_stop.wait(timeout=delay):
-            raise DownloadCancelled("已取消")
-        return 0.0
-
-    def _progress_hook(info: Dict[str, Any]) -> None:
-        nonlocal best_dl_bytes, accounted_bytes, bytes_since_tick, last_tick
-        if thread_stop.is_set():
-            raise DownloadCancelled("已取消")
-
-        status = str(info.get("status") or "").lower()
-        if status == "error":
-            return
-
-        raw_dl = previous_tracks_bytes + int(info.get("downloaded_bytes") or 0)
-        raw_tot = previous_tracks_bytes + int(info.get("total_bytes") or info.get("total_bytes_estimate") or 0)
-        frag_idx = int(info.get("fragment_index") or 0)
-        frag_cnt = int(info.get("fragment_count") or 0)
-        raw_speed = float(info.get("speed") or 0.0)
-
-        with hook_lock:
-            if thread_stop.is_set():
-                raise DownloadCancelled("已取消")
-            if raw_dl > best_dl_bytes:
-                delta = raw_dl - accounted_bytes
-                if delta > 0:
-                    try:
-                        prepare_write(delta)
-                    except _DiskSpaceError as derr:
-                        disk_error_holder.append(derr)
-                        raise _YtDlpDiskLimitStop(derr) from derr
-                    accounted_bytes += delta
-                    bytes_since_tick += delta
-                best_dl_bytes = raw_dl
-
-            if status == "finished":
-                return
-
-            est_total = raw_tot
-            if frag_cnt > 0 and 0 < frag_idx < frag_cnt and best_dl_bytes > 0:
-                frag_est = int((best_dl_bytes / frag_idx) * frag_cnt)
-                est_total = max(best_dl_bytes + 1, est_total if est_total > best_dl_bytes else frag_est)
-            elif est_total <= best_dl_bytes and best_dl_bytes > 0:
-                est_total = best_dl_bytes + 1
-
-            now = time.monotonic()
-            if (last_tick == 0.0 and best_dl_bytes > 0) or (now - last_tick >= 0.35):
-                dt = max(0.05, now - (last_tick or started_at))
-                speed = raw_speed if raw_speed > 0 else (bytes_since_tick / dt)
-                on_tick(best_dl_bytes, max(best_dl_bytes, est_total), speed)
-                last_tick = now
-                bytes_since_tick = 0
-
-    headers: Dict[str, str] = {**DOWNLOAD_HEADERS, "Referer": referer}
-    if cookie_str:
-        headers["Cookie"] = cookie_str
-
-    ydl_opts: Dict[str, Any] = {
-        "outtmpl": str(hls_dir / "stream.%(ext)s"),
-        "format": "best",
-        "concurrent_fragment_downloads": max(1, min(16, int(segment_concurrency))),
-        "buffersize": 256 * 1024,
-        "http_chunk_size": 0,
-        "retries": 4,
-        "fragment_retries": 6,
-        "file_access_retries": 5,
-        "retry_sleep_functions": {
-            "http": _sleep_or_cancel,
-            "fragment": _sleep_or_cancel,
-            "file_access": _sleep_or_cancel,
-        },
-        "skip_unavailable_fragments": False,
-        "continuedl": True,
-        "overwrites": False,
-        "nopart": False,
-        "fixup": "never",
-        "hls_prefer_native": True,
-        "ffmpeg_location": str(Path(ffmpeg_bin).parent),
-        "socket_timeout": min(float(request_timeout), 15.0),
-        "http_headers": headers,
-        "logger": capture,
-        "quiet": True,
-        "no_warnings": True,
-        "noprogress": True,
-        "nocolor": True,
-        "noplaylist": True,
-        "progress_hooks": [_progress_hook],
-    }
-    if proxy_url:
-        ydl_opts["proxy"] = proxy_url
-
-    ydl_class = yt_dlp.YoutubeDL
-    if site is not None:
-        if not is_media_url(playlist_url, site) or (audio_playlist_url and not is_media_url(audio_playlist_url, site)):
-            return False, ["HLS 清单地址不在允许范围内"], None
-        from yt_dlp.networking import Request
-        from yt_dlp.networking._requests import RequestsRH
-
-        class ScopedRequestsRH(RequestsRH):
-            def _create_instance(self, *args, **kwargs):
-                session = super()._create_instance(*args, **kwargs)
-                session.max_redirects = 5
-
-                def check_redirect(response, *args, **kwargs):
-                    if response.is_redirect and not is_media_url(
-                        urllib.parse.urljoin(response.url, response.headers["Location"]), site,
-                    ):
-                        response.close()
-                        raise RequestError("HLS 重定向地址不在允许范围内")
-                    return response
-
-                session.hooks["response"].append(check_redirect)
-                return session
-
-        class ScopedYoutubeDL(yt_dlp.YoutubeDL):
-            def build_request_director(self, handlers, preferences=None):
-                return super().build_request_director([ScopedRequestsRH])
-
-            def urlopen(self, req):
-                if thread_stop.is_set():
-                    raise DownloadCancelled("已取消")
-                req = Request(req) if isinstance(req, str) else req
-                if not is_media_url(req.url, site):
-                    raise RequestError("HLS 媒体地址不在允许范围内")
-                if cookie_str and is_cookie_origin(req.url, site):
-                    req.headers["Cookie"] = cookie_str
-                return super().urlopen(req)
-
-        headers.pop("Cookie", None)
-        ydl_class = ScopedYoutubeDL
-        # FFmpeg's network downloader bypasses the validated request handler.
-        # Native HLS handles its own fetching; the local remux runs separately below.
-        ydl_opts["external_downloader"] = {"m3u8": "native"}
-        ydl_opts["ffmpeg_location"] = str(hls_dir / ".native-hls-only")
-        ydl_opts["external_downloader_args"] = {"ffmpeg_i": ["-protocol_whitelist", "file,pipe"]}
-
-    caught: Optional[BaseException] = None
-    try:
-        with ydl_class(ydl_opts) as ydl:
-            ydl.download([playlist_url])
-        if audio_playlist_url and not _find_downloaded_stream(hls_dir, "audio"):
-            if thread_stop.is_set():
-                raise DownloadCancelled("已取消")
-            video = _find_downloaded_stream(hls_dir)
-            previous_tracks_bytes = video.stat().st_size if video else 0
-            with ydl_class({**ydl_opts, "outtmpl": str(hls_dir / "audio.%(ext)s"), "format": "bestaudio/best"}) as ydl:
-                ydl.download([audio_playlist_url])
-        return True, list(capture.errors), None
-    except _YtDlpDiskLimitStop as exc:
-        caught = exc.disk_error
-        exc.__traceback__ = None
-    except DownloadCancelled as exc:
-        caught = StopRequested()
-        exc.__traceback__ = None
-    except RequestError as exc:
-        capture.error(str(exc))
-        caught = exc
-        exc.__traceback__ = None
-    except (DownloadError, ValueError, OSError) as exc:
-        caught = exc
-        exc.__traceback__ = None
-    finally:
-        if caught is not None:
-            # Release FragmentFD's open dest_stream handle immediately on Windows after abrupt abort.
-            gc.collect()
-
-    if disk_error_holder:
-        return False, list(capture.errors), disk_error_holder[0]
-    return False, list(capture.errors), caught
-
-
 @dataclass(frozen=True)
 class _AiohttpHlsOutcome:
     ok: bool = False
-    fallback_to_ytdlp: bool = False
     cancelled: bool = False
+    non_retryable: bool = False
     expired_code: Optional[int] = None
     error: str = ""
     disk_error: Optional[_DiskSpaceError] = None
-    variant: Optional[HlsVariant] = None
 
 
 def _read_hls_manifest(hls_dir: Path) -> Optional[Dict[str, Any]]:
@@ -728,7 +419,6 @@ async def _download_hls_aiohttp(
     Uses a bounded sliding window to fetch segments concurrently over Keep-Alive connections and
     appends them in order to ``stream.part``. With spill enabled, a segment that cannot fit
     in the shared memory budget is streamed to a temporary file until it can be appended.
-    Falls back cleanly to yt-dlp for encrypted, master, byte-range, or separate-audio playlists.
     """
     headers: Dict[str, str] = {**DOWNLOAD_HEADERS, "Referer": referer}
     _remove_spilled_segments(hls_dir)
@@ -749,62 +439,73 @@ async def _download_hls_aiohttp(
         sock_read=req_timeout,
     )
 
-    # 1. Fetch & parse media playlist
-    try:
-        async def fetch_playlist() -> tuple[int, str, str]:
-            async with open_media_response(
-                session, playlist_url, headers=headers, site=site, proxy=proxy, timeout=playlist_timeout,
-            ) as resp:
-                if resp.status != 200:
+    # 1. Fetch & parse media playlist (follow one single-track master hop if needed)
+    async def _fetch_m3u8(target_url: str) -> tuple[int, str, str]:
+        async with open_media_response(
+            session, target_url, headers=headers, site=site, proxy=proxy, timeout=playlist_timeout,
+        ) as resp:
+            if resp.status != 200:
+                return resp.status, "", ""
+            body = bytearray()
+            async for chunk in resp.content.iter_chunked(_AIOHTTP_CHUNK_BYTES):
+                if len(body) + len(chunk) > _MAX_PLAYLIST_BYTES:
                     return resp.status, "", ""
-                body = bytearray()
-                async for chunk in resp.content.iter_chunked(_AIOHTTP_CHUNK_BYTES):
-                    if len(body) + len(chunk) > _MAX_PLAYLIST_BYTES:
-                        return resp.status, "", ""
-                    body.extend(chunk)
-                return resp.status, body.decode("utf-8", errors="replace"), str(resp.url)
+                body.extend(chunk)
+            return resp.status, body.decode("utf-8", errors="replace"), str(resp.url)
 
-        status, m3u8_text, effective_url = await until_stopped(fetch_playlist(), stop)
-        if status in (403, 410, 472):
-            return _AiohttpHlsOutcome(expired_code=status, error=f"HTTP {status}")
-        if status != 200:
-            return _AiohttpHlsOutcome(error=f"HLS 清单拉取失败 (HTTP {status})")
-        if not effective_url:
-            return _AiohttpHlsOutcome(error="HLS 清单体积超出限制")
-    except StopRequested:
-        return _AiohttpHlsOutcome(cancelled=True)
-    except MediaPolicyError as err:
-        return _AiohttpHlsOutcome(error=f"HLS 清单请求失败: {err}")
-    except ValueError as err:
-        return _AiohttpHlsOutcome(fallback_to_ytdlp=True, error=f"HLS 代理不受当前会话支持: {err}")
-    except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as err:
-        return _AiohttpHlsOutcome(error=f"HLS 清单请求失败: {err}")
+    active_playlist_url = playlist_url
+    playlist: Optional[HlsMediaPlaylist] = None
+    for hop in range(2):
+        try:
+            status, m3u8_text, effective_url = await until_stopped(_fetch_m3u8(active_playlist_url), stop)
+            if status in (403, 410, 472):
+                return _AiohttpHlsOutcome(expired_code=status, error=f"HTTP {status}")
+            if status != 200:
+                return _AiohttpHlsOutcome(error=f"HLS 清单拉取失败 (HTTP {status})")
+            if not effective_url:
+                return _AiohttpHlsOutcome(error="HLS 清单体积超出限制")
+        except StopRequested:
+            return _AiohttpHlsOutcome(cancelled=True)
+        except MediaPolicyError as err:
+            return _AiohttpHlsOutcome(error=f"HLS 清单请求失败: {err}", non_retryable=True)
+        except ValueError as err:
+            return _AiohttpHlsOutcome(error=f"HLS 代理不受当前会话支持: {err}", non_retryable=True)
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as err:
+            return _AiohttpHlsOutcome(error=f"HLS 清单请求失败: {err}")
 
-    upper_m3u8 = (m3u8_text or "").upper()
-    if "#EXTM3U" not in upper_m3u8 and "#EXTINF" not in upper_m3u8:
-        return _AiohttpHlsOutcome(fallback_to_ytdlp=True, error="非标准 HLS 媒体清单")
+        upper_m3u8 = (m3u8_text or "").upper()
+        if "#EXTM3U" not in upper_m3u8 and "#EXTINF" not in upper_m3u8:
+            return _AiohttpHlsOutcome(error="非标准 HLS 媒体清单", non_retryable=True)
 
-    playlist = parse_hls_media_playlist(m3u8_text, effective_url)
-    if playlist.is_master:
-        variants = parse_hls_master_variants(m3u8_text, effective_url)
-        if any(v.has_separate_audio for v in variants):
+        parsed = parse_hls_media_playlist(m3u8_text, effective_url)
+        if parsed.is_master:
+            if hop > 0:
+                return _AiohttpHlsOutcome(error="不支持嵌套 HLS 主清单", non_retryable=True)
+            variants = parse_hls_master_variants(m3u8_text, effective_url)
             requested = normalized_quality(quality)
             chosen = next((v for v in variants if not requested or str(v.height) == requested), None)
             if chosen is None:
-                return _AiohttpHlsOutcome(error="HLS 主清单没有请求的画质")
-            return _AiohttpHlsOutcome(fallback_to_ytdlp=True, variant=chosen)
-        return _AiohttpHlsOutcome(fallback_to_ytdlp=True)
-    del m3u8_text, upper_m3u8
-    if (
-        not playlist.segment_urls
-        or playlist.encrypted_method
-        or playlist.has_byterange
-        or playlist.has_separate_media
-        or playlist.has_multiple_maps
-        or playlist.has_map_byterange
-        or not playlist.is_endlist
-    ):
-        return _AiohttpHlsOutcome(fallback_to_ytdlp=True)
+                return _AiohttpHlsOutcome(error="HLS 主清单没有请求的画质", non_retryable=True)
+            if chosen.has_separate_audio:
+                return _AiohttpHlsOutcome(error="暂不支持音视频分离的 HLS 流", non_retryable=True)
+            active_playlist_url = chosen.url
+            continue
+        playlist = parsed
+        break
+
+    assert playlist is not None
+    if playlist.encrypted_method:
+        return _AiohttpHlsOutcome(error=f"暂不支持加密 HLS 流 ({playlist.encrypted_method})", non_retryable=True)
+    if playlist.has_separate_media:
+        return _AiohttpHlsOutcome(error="暂不支持音视频分离的 HLS 流", non_retryable=True)
+    if playlist.has_byterange or playlist.has_map_byterange:
+        return _AiohttpHlsOutcome(error="暂不支持 BYTERANGE 分片 HLS 流", non_retryable=True)
+    if playlist.has_multiple_maps:
+        return _AiohttpHlsOutcome(error="暂不支持多段初始化头 HLS 流", non_retryable=True)
+    if not playlist.is_endlist:
+        return _AiohttpHlsOutcome(error="暂不支持非点播或缺少结束标记的 HLS 流", non_retryable=True)
+    if not playlist.segment_urls:
+        return _AiohttpHlsOutcome(error="HLS 播放清单中未找到分片地址")
 
     # 2. Initialize or resume single sequential stream.part
     total_segments = len(playlist.segment_urls)
@@ -1333,7 +1034,6 @@ async def download_hls_to_mp4(
     segment_semaphore: Optional[asyncio.Semaphore] = None,
     memory_budget: Optional[HlsMemoryBudget] = None,
     spill_to_disk: bool = False,
-    fallback_segment_concurrency: Optional[int] = None,
     retry_delay_base: float = 2.0,
     retry_delay_max: float = 10.0,
     request_timeout: Optional[float] = None,
@@ -1342,10 +1042,12 @@ async def download_hls_to_mp4(
     on_progress: Optional[ProgressCallback] = None,
     on_log: Optional[LogCallback] = None,
 ) -> DownloadOutcome:
-    """Download an HLS stream via async aiohttp (with yt-dlp fallback), fragment resume, and lossless MP4 remuxing."""
+    """Download an HLS stream via async aiohttp with fragment resume and lossless MP4 remuxing."""
     stop = cancel_event if cancel_event is not None else parse_ctx.cancel_event
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", viewkey or ""):
         return DownloadOutcome(success=False, error="缺少或无效的 viewkey")
+    if session is None:
+        return DownloadOutcome(success=False, error="缺少 HLS 下载会话")
 
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
@@ -1366,9 +1068,6 @@ async def download_hls_to_mp4(
         hls_dir = partial_path
     if hls_dir.is_symlink() or (hls_dir.is_dir() and any(entry.is_symlink() for entry in hls_dir.iterdir())):
         return DownloadOutcome(success=False, error="HLS 工作目录含不受信任的文件路径")
-    worker_key = hls_dir.resolve()
-    if ytdlp_hls_dir_in_use(worker_key):
-        return DownloadOutcome(success=False, temp_path=hls_dir, error="上一次 HLS 下载仍在停止，请稍后重试")
 
     url = (playlist_url or "").strip()
     referer = (referer_url or page_url or "https://xhamster.com/").strip()
@@ -1376,9 +1075,7 @@ async def download_hls_to_mp4(
     site = getattr(parse_ctx, "site", None)
     disk = disk_budget or DownloadDiskBudget(temp_dir, 0)
     req_timeout = max(10.0, float(request_timeout or 30.0))
-    fallback_workers = fallback_segment_concurrency or (1 if segment_semaphore is not None else segment_concurrency)
     accepts_phase = _callback_accepts_phase(on_progress)
-    loop = asyncio.get_running_loop()
 
     def emit(level: str, message: str) -> None:
         if on_log:
@@ -1399,15 +1096,9 @@ async def download_hls_to_mp4(
         else:
             on_progress(dl_bytes, tot_bytes, speed_bps)
 
-    def emit_progress_threadsafe(dl_bytes: int, tot_bytes: int, speed_bps: float, phase: str = "downloading") -> None:
-        if not on_progress or progress_closed:
-            return
-        with contextlib.suppress(RuntimeError):
-            loop.call_soon_threadsafe(emit_progress, dl_bytes, tot_bytes, speed_bps, phase)
-
     def incomplete(error: str, *, cancelled: bool = False, disk_wait_bytes: int = 0) -> DownloadOutcome:
         size = _media_dir_size(hls_dir)
-        if size <= 0 and hls_dir.is_dir() and not ytdlp_hls_dir_in_use(worker_key):
+        if size <= 0 and hls_dir.is_dir():
             with contextlib.suppress(OSError):
                 shutil.rmtree(hls_dir, ignore_errors=True)
         return DownloadOutcome(
@@ -1450,72 +1141,6 @@ async def download_hls_to_mp4(
         current_quality = detail.quality or current_quality
         return True
 
-    def _ytdlp_checkpoint(variant: Optional[HlsVariant] = None) -> Dict[str, Any]:
-        expected_meta = {
-            "engine": _HLS_ENGINE_NAME,
-            "version": _HLS_MANIFEST_VERSION,
-            "viewkey": viewkey,
-            "quality": normalized_quality(current_quality),
-            "playlist_resource": _playlist_resource(url),
-        }
-        if variant:
-            expected_meta["track_resources"] = [_playlist_resource(variant.url), _playlist_resource(variant.audio_url)]
-        return expected_meta
-
-    def _matches_ytdlp_checkpoint(meta: Optional[Dict[str, Any]]) -> bool:
-        # Masters must be fetched again to select the current signed track URLs.
-        return meta is not None and meta == _ytdlp_checkpoint()
-
-    def _prepare_ytdlp_hls_dir(variant: Optional[HlsVariant]) -> None:
-        expected_meta = _ytdlp_checkpoint(variant)
-        if hls_dir.is_dir() and _read_hls_manifest(hls_dir) != expected_meta:
-            shutil.rmtree(hls_dir, ignore_errors=True)
-        hls_dir.mkdir(parents=True, exist_ok=True)
-        _write_hls_manifest_atomic(hls_dir, expected_meta)
-
-    async def _download_with_ytdlp(variant: Optional[HlsVariant]):
-        thread_stop = threading.Event()
-
-        async def _run_worker():
-            async with _reserve_fallback_connections(segment_semaphore, fallback_workers):
-                if thread_stop.is_set():
-                    raise StopRequested
-                with disk.reserve(0) as prepare_write:
-                    return await asyncio.to_thread(
-                        _run_ytdlp_hls_sync,
-                        playlist_url=variant.url if variant else url,
-                        hls_dir=hls_dir,
-                        referer=referer,
-                        cookie_str=cookie_str,
-                        proxy_url=proxy_url,
-                        segment_concurrency=fallback_workers,
-                        request_timeout=req_timeout,
-                        ffmpeg_bin=ffmpeg_bin,
-                        thread_stop=thread_stop,
-                        prepare_write=prepare_write,
-                        on_tick=lambda d, t, s: emit_progress_threadsafe(d, t, s, "downloading"),
-                        **({"site": site} if site else {}),
-                        **({"audio_playlist_url": variant.audio_url} if variant and variant.audio_url else {}),
-                    )
-
-        def _worker_finished(worker: asyncio.Task) -> None:
-            if _active_ytdlp_workers.get(worker_key) is worker:
-                _active_ytdlp_workers.pop(worker_key)
-            if not worker.cancelled():
-                worker.exception()
-
-        worker = asyncio.create_task(_run_worker())
-        _active_ytdlp_workers[worker_key] = worker
-        worker.add_done_callback(_worker_finished)
-        try:
-            return await until_stopped(asyncio.shield(worker), stop)
-        except (StopRequested, asyncio.CancelledError):
-            thread_stop.set()
-            # A blocked socket can outlast the job. Keep its directory and slots reserved
-            # until the worker actually exits so a retry cannot touch its checkpoint.
-            await asyncio.wait({worker}, timeout=_YTDLP_CANCEL_GRACE_SECONDS)
-            raise
-
     attempts = max(1, int(max_attempts))
     last_error = "HLS 下载失败"
 
@@ -1531,113 +1156,59 @@ async def download_hls_to_mp4(
                 raise StopRequested
             should_retry = False
             try:
+                raw_stream: Optional[Path] = None
                 if not url and not await until_stopped(refresh_playlist_url(), stop):
                     last_error = "无法解析 HLS 播放清单"
                     should_retry = True
                 else:
-                    matching_ytdlp = _matches_ytdlp_checkpoint(_read_hls_manifest(hls_dir))
-                    raw_stream = _find_downloaded_stream(hls_dir) if matching_ytdlp else None
-                    audio_stream = None
-                    variant = None
-
-                    if raw_stream is None:
-                        use_ytdlp = session is None or (matching_ytdlp and any(hls_dir.glob("stream.*.ytdl")))
-
-                        if not use_ytdlp and session is not None:
-                            with disk.reserve(0) as prepare_write:
-                                aio_res = await _download_hls_aiohttp(
-                                    session=session,
-                                    playlist_url=url,
-                                    hls_dir=hls_dir,
-                                    viewkey=viewkey,
-                                    quality=current_quality,
-                                    referer=referer,
-                                    cookie_str=cookie_str,
-                                    proxy_url=proxy_url,
-                                    segment_concurrency=segment_concurrency,
-                                    max_buffer_bytes=max_buffer_bytes,
-                                    segment_semaphore=segment_semaphore,
-                                    memory_budget=memory_budget,
-                                    spill_to_disk=spill_to_disk,
-                                    site=site,
-                                    request_timeout=req_timeout,
-                                    stop=stop,
-                                    prepare_write=prepare_write,
-                                    on_tick=lambda d, t, s: emit_progress(d, t, s, "downloading"),
-                                )
-                            if aio_res.cancelled or stop.is_set():
-                                raise StopRequested
-                            if aio_res.disk_error is not None:
-                                raise aio_res.disk_error
-                            if aio_res.fallback_to_ytdlp:
-                                use_ytdlp = True
-                                variant = aio_res.variant
-                            elif aio_res.ok:
-                                raw_stream = _find_downloaded_stream(hls_dir)
-                                if raw_stream is None:
-                                    last_error = "HLS 下载完成后未找到视频流文件"
-                                    should_retry = True
-                            else:
-                                last_error = aio_res.error or "HLS 分片下载失败"
-                                if aio_res.expired_code is not None and attempt < attempts - 1:
-                                    emit(
-                                        "INFO",
-                                        f"{title}: HLS 签名链接疑似过期（HTTP {aio_res.expired_code}），"
-                                        "重新解析链接并续传剩余分片",
-                                    )
-                                    await until_stopped(refresh_playlist_url(), stop)
-                                should_retry = True
-
-                        if use_ytdlp and not should_retry and raw_stream is None:
-                            if ytdlp_hls_dir_in_use(worker_key):
-                                return incomplete("上一次 HLS 下载仍在停止，请稍后重试")
-                            _prepare_ytdlp_hls_dir(variant)
-                            separate_audio = bool(variant and variant.has_separate_audio)
-                            raw_stream = _find_downloaded_stream(hls_dir)
-                            if separate_audio:
-                                audio_stream = _find_downloaded_stream(hls_dir, "audio")
-
-                            if raw_stream is None or (separate_audio and audio_stream is None):
-                                initial_bytes = _media_dir_size(hls_dir)
-                                if initial_bytes > 0:
-                                    emit_progress(initial_bytes, initial_bytes + 1, 0.0, "downloading")
-
-                                ok_dl, ydl_errors, ydl_exc = await _download_with_ytdlp(variant)
-
-                                if stop.is_set() or isinstance(ydl_exc, StopRequested):
-                                    raise StopRequested
-                                if isinstance(ydl_exc, _DiskSpaceError):
-                                    raise ydl_exc
-                                if not ok_dl:
-                                    err_summary, expired_code, non_retryable = _classify_ytdlp_error(
-                                        ydl_exc, ydl_errors
-                                    )
-                                    last_error = err_summary
-                                    if non_retryable:
-                                        return incomplete(last_error)
-                                    if expired_code is not None and attempt < attempts - 1:
-                                        emit(
-                                            "INFO",
-                                            f"{title}: HLS 签名链接疑似过期（HTTP {expired_code}），"
-                                            "重新解析链接并续传剩余分片",
-                                        )
-                                        await until_stopped(refresh_playlist_url(), stop)
-                                    should_retry = True
-                                else:
-                                    raw_stream = _find_downloaded_stream(hls_dir)
-                                    if separate_audio:
-                                        audio_stream = _find_downloaded_stream(hls_dir, "audio")
-                                    if raw_stream is None or (separate_audio and audio_stream is None):
-                                        last_error = "yt-dlp 下载完成后未找到视频流文件"
-                                        should_retry = True
+                    with disk.reserve(0) as prepare_write:
+                        aio_res = await _download_hls_aiohttp(
+                            session=session,
+                            playlist_url=url,
+                            hls_dir=hls_dir,
+                            viewkey=viewkey,
+                            quality=current_quality,
+                            referer=referer,
+                            cookie_str=cookie_str,
+                            proxy_url=proxy_url,
+                            segment_concurrency=segment_concurrency,
+                            max_buffer_bytes=max_buffer_bytes,
+                            segment_semaphore=segment_semaphore,
+                            memory_budget=memory_budget,
+                            spill_to_disk=spill_to_disk,
+                            site=site,
+                            request_timeout=req_timeout,
+                            stop=stop,
+                            prepare_write=prepare_write,
+                            on_tick=lambda d, t, s: emit_progress(d, t, s, "downloading"),
+                        )
+                    if aio_res.cancelled or stop.is_set():
+                        raise StopRequested
+                    if aio_res.disk_error is not None:
+                        raise aio_res.disk_error
+                    if aio_res.ok:
+                        raw_stream = _find_downloaded_stream(hls_dir)
+                        if raw_stream is None:
+                            last_error = "HLS 下载完成后未找到视频流文件"
+                            should_retry = True
+                    else:
+                        last_error = aio_res.error or "HLS 分片下载失败"
+                        if aio_res.non_retryable:
+                            return incomplete(last_error)
+                        if aio_res.expired_code is not None and attempt < attempts - 1:
+                            emit(
+                                "INFO",
+                                f"{title}: HLS 签名链接疑似过期（HTTP {aio_res.expired_code}），"
+                                "重新解析链接并续传剩余分片",
+                            )
+                            await until_stopped(refresh_playlist_url(), stop)
+                        should_retry = True
 
                 if not should_retry and raw_stream is not None:
                     if stop.is_set():
                         raise StopRequested
 
                     raw_size = raw_stream.stat().st_size
-                    if audio_stream is not None:
-                        raw_size += audio_stream.stat().st_size
                     emit_progress(raw_size, raw_size, 0.0, "remuxing")
 
                     remuxed_mp4 = hls_dir / "remuxed.mp4"
@@ -1652,7 +1223,6 @@ async def download_hls_to_mp4(
                                 output_path=remuxed_mp4,
                                 is_ts=is_ts,
                                 cancel_event=stop,
-                                **({"audio_path": audio_stream} if audio_stream is not None else {}),
                             )
                             if stop.is_set():
                                 raise StopRequested

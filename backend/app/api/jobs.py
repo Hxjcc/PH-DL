@@ -212,7 +212,7 @@ async def batch_delete_jobs(
     }
 
 
-_ACTIVE_ITEM_STATUSES = frozenset({"downloading", "uploading"})
+_ACTIVE_ITEM_STATUSES = frozenset({"downloading", "remuxing", "uploading"})
 
 
 def _public_job_items_with_live(items: List[dict], live: Dict[int, dict]) -> List[dict]:
@@ -220,7 +220,7 @@ def _public_job_items_with_live(items: List[dict], live: Dict[int, dict]) -> Lis
     for it in items:
         prog = live.get(int(it["id"])) if it.get("status") in _ACTIVE_ITEM_STATUSES else None
         if prog:
-            phase = prog.get("phase", "downloading")
+            phase = prog.get("phase") or ("remuxing" if it.get("status") == "remuxing" else "downloading")
             it["progress_phase"] = phase
             it["speed_bps"] = prog["speed_bps"]
             if phase in {"uploading", "verifying", "queued"}:

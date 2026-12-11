@@ -155,7 +155,7 @@ class _DiskWriteGuard:
     writing: Callable[[int], contextlib.AbstractContextManager[None]]
 
     def __call__(self, size: int) -> None:
-        # Legacy observers such as yt-dlp report the bytes after their own write.
+        # Compatibility hook for callers that report bytes after writing.
         with self.writing(size):
             pass
 

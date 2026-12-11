@@ -579,6 +579,8 @@ export function computeJobLiveMetrics(
       } else if (it.status === 'downloaded' || it.status === 'uploading') {
         iDone += 1
         if (it.status === 'uploading') uploadingCount += 1
+      } else if (it.status === 'remuxing') {
+        remuxingCount += 1
       } else if (it.status === 'downloading') {
         const livePhase = String(liveProgressMap?.[it.id]?.phase || it.progress_phase || 'downloading').toLowerCase()
         if (livePhase === 'remuxing') {
@@ -606,6 +608,7 @@ export function computeJobLiveMetrics(
       const cDone = Math.max(0, Number(jobItemsOrCounts.done || 0))
       const cDownloaded = Math.max(0, Number(jobItemsOrCounts.downloaded || 0))
       const cUploading = Math.max(0, Number(jobItemsOrCounts.uploading || 0))
+      const cRemuxing = Math.max(0, Number(jobItemsOrCounts.remuxing || 0))
       const cDownloading = Math.max(0, Number(jobItemsOrCounts.downloading || 0))
       const cSkipped = Math.max(0, Number(jobItemsOrCounts.skipped || 0))
       const cFailed = Math.max(0, Number(jobItemsOrCounts.failed || 0))
@@ -615,7 +618,8 @@ export function computeJobLiveMetrics(
       skipped = Math.max(skipped, cSkipped)
       failed = Math.max(failed, cFailed)
       uploadingCount = cUploading
-      downloadingCount = Math.max(0, cDownloading - liveRemuxCount)
+      remuxingCount = cRemuxing
+      downloadingCount = cRemuxing > 0 ? cDownloading : Math.max(0, cDownloading - liveRemuxCount)
     }
   }
 
@@ -750,6 +754,7 @@ export function computeJobLiveMetrics(
 
 const ITEM_STATUS_ORDER = [
   'downloading',
+  'remuxing',
   'uploading',
   'downloaded',
   'pending',
@@ -761,6 +766,7 @@ const ITEM_STATUS_ORDER = [
 
 const ITEM_STATUS_PILL_META: Partial<Record<string, { label: string; dot: string }>> = {
   downloading: { label: '下载中', dot: 'bg-brand' },
+  remuxing: { label: '封装中', dot: 'bg-violet-500' },
   uploading: { label: '上传中', dot: 'bg-amber-500' },
   downloaded: { label: '已落盘', dot: 'bg-sky-500' },
   pending: { label: '等待中', dot: 'bg-zinc-400' },

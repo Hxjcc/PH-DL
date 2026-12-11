@@ -306,6 +306,15 @@ class AdaptiveDiskScheduler:
             self.active_uploads += 1
         self.emit_status()
 
+    async def on_upload_item_released(self, size_bytes: int) -> None:
+        """Release one already-uploaded item's pending count/bytes while its batch is still running."""
+        size = max(0, int(size_bytes))
+        async with self._cond:
+            self.pending_upload_count = max(0, self.pending_upload_count - 1)
+            self.pending_upload_bytes = max(0, self.pending_upload_bytes - size)
+            self._cond.notify_all()
+        self.emit_status(force=True)
+
     async def on_upload_finished(self, count: int, total_bytes: int) -> None:
         async with self._cond:
             self.active_uploads = max(0, self.active_uploads - 1)

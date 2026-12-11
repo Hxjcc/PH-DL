@@ -39,7 +39,7 @@ async def test_native_hls_rejects_playlists_it_cannot_assemble(tmp_path, attribu
     app.router.add_get("/{path:.*}", serve)
     async with TestServer(app) as server, aiohttp.ClientSession() as session:
         outcome = await hls._download_hls_aiohttp(**hls_args(server, session, tmp_path))
-    assert outcome.fallback_to_ytdlp and requests == ["/video/index.m3u8"]
+    assert not outcome.ok and outcome.non_retryable and outcome.error and requests == ["/video/index.m3u8"]
 
 
 @pytest.mark.parametrize("changed", ["signature", "init_query", "segment_query"])
@@ -81,7 +81,7 @@ async def test_native_hls_resumes_only_matching_resource_query_parameters(tmp_pa
     assert set(hits) == ({"seg1.m4s"} if same_identity else {"init.mp4", "seg0.m4s", "seg1.m4s"})
 
 
-def fallback_args(tmp_path, **kwargs):
+def hls_download_args(tmp_path, **kwargs):
     url = "https://media.xhcdn.com/stream.m3u8"
     return dict(
         session=None, parse_ctx=TaskHttpContext(), selectors=SelectorSettings(), viewkey="xhFixture1",
@@ -93,23 +93,18 @@ def fallback_args(tmp_path, **kwargs):
 @pytest.mark.parametrize("cancelled", [False, True])
 async def test_hls_removes_unpublished_remux_before_reservation_and_after_failure(tmp_path, monkeypatch, cancelled):
     stop = asyncio.Event()
-    args = fallback_args(tmp_path, cancel_event=stop)
-    folder = args["temp_dir"] / "Fixture [xhFixture1].hls"
-    folder.mkdir(parents=True)
-    original = folder / "stream.mp4"
-    original.write_bytes(mp4_payload())
-    draft = folder / "remuxed.mp4"
-    draft.write_bytes(b"previous remux draft")
-    manifest = {"engine": "yt-dlp", "version": hls._HLS_MANIFEST_VERSION, "viewkey": "xhFixture1",
-                "quality": "720", "playlist_resource": "/stream.m3u8"}
-    hls._write_hls_manifest_atomic(folder, manifest)
+    body = "#EXTM3U\n#EXTINF:4,\nseg0.ts\n#EXT-X-ENDLIST\n"
 
-    class Budget:
-        @contextmanager
-        def reserve(self, size):
-            assert size == original.stat().st_size
-            assert not draft.exists()
-            yield
+    async def serve(request):
+        if request.path.endswith(".m3u8"):
+            return web.Response(text=body)
+        return web.Response(body=mp4_payload())
+
+    app = web.Application()
+    app.router.add_get("/{path:.*}", serve)
+
+    folder = tmp_path / "temp" / "Fixture [xhFixture1].hls"
+    draft = folder / "remuxed.mp4"
 
     async def failed_remux(**kwargs):
         kwargs["output_path"].write_bytes(b"new remux draft")
@@ -119,97 +114,88 @@ async def test_hls_removes_unpublished_remux_before_reservation_and_after_failur
 
     monkeypatch.setattr(hls, "_remux_stream_to_mp4", failed_remux)
     monkeypatch.setattr(hls.shutil, "which", lambda _: "ffmpeg")
-    result = await hls.download_hls_to_mp4(**args, disk_budget=Budget())
+
+    async with TestServer(app) as server, aiohttp.ClientSession() as session:
+        playlist_url = str(server.make_url("/stream.m3u8"))
+        # First complete aiohttp segment download to produce stream.mp4 + valid aiohttp manifest
+        pre = await hls._download_hls_aiohttp(**hls_args(server, session, folder, playlist_url=playlist_url, viewkey="xhFixture1", quality="720p"))
+        assert pre.ok
+        original = folder / "stream.mp4"
+        manifest = hls._read_hls_manifest(folder)
+        draft.write_bytes(b"previous remux draft")
+
+        class Budget:
+            @contextmanager
+            def reserve(self, size):
+                if size > 0:
+                    assert size == original.stat().st_size
+                    assert not draft.exists()
+                yield
+
+        result = await hls.download_hls_to_mp4(
+            **hls_download_args(tmp_path, session=session, playlist_url=playlist_url, cancel_event=stop),
+            disk_budget=Budget(),
+        )
     assert not result.success and result.cancelled == cancelled
     assert not draft.exists() and original.read_bytes() == mp4_payload()
     assert hls._read_hls_manifest(folder) == manifest
 
 
-@pytest.mark.parametrize("track", [1, 2])
-async def test_ytdlp_checkpoint_matches_normalized_playlist_resource(tmp_path, monkeypatch, track):
-    args = fallback_args(tmp_path, playlist_url=f"https://new.xhcdn.com/stream.m3u8?token=new&track={track}")
-    folder = args["temp_dir"] / "Fixture [xhFixture1].hls"
-    folder.mkdir(parents=True)
-    checkpoint = folder / "stream.mp4.ytdl"
-    checkpoint.write_text("checkpoint", encoding="utf-8")
-    (folder / "stream.mp4.part").write_bytes(b"old media")
-    hls._write_hls_manifest_atomic(folder, {
-        "engine": "yt-dlp", "version": hls._HLS_MANIFEST_VERSION,
-        "viewkey": "xhFixture1", "quality": "720", "playlist_resource": "/stream.m3u8?track=1",
-    })
+async def test_native_hls_follows_single_track_master_playlist(tmp_path, monkeypatch):
+    master = (
+        "#EXTM3U\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1280x720\n720p.m3u8\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1920x1080\n1080p.m3u8\n"
+    )
+    media = "#EXTM3U\n#EXTINF:4,\nseg0.ts\n#EXT-X-ENDLIST\n"
+    hits = []
 
-    def worker(**kwargs):
-        assert checkpoint.exists() == (track == 1)
-        assert hls._read_hls_manifest(folder)["playlist_resource"] == f"/stream.m3u8?track={track}"
-        return False, ["fixture"], None
+    async def serve(request):
+        hits.append(request.path)
+        if request.path == "/master.m3u8":
+            return web.Response(text=master)
+        if request.path == "/720p.m3u8":
+            return web.Response(text=media)
+        return web.Response(body=bytes([0x47]) + bytes(187))
 
-    monkeypatch.setattr(hls, "_run_ytdlp_hls_sync", worker)
+    app = web.Application()
+    app.router.add_get("/{path:.*}", serve)
     monkeypatch.setattr(hls.shutil, "which", lambda _: "ffmpeg")
-    assert not (await hls.download_hls_to_mp4(**args)).success
+
+    async def remux(command, **kwargs):
+        Path(command[-1]).write_bytes(mp4_payload())
+        return 0, ""
+
+    monkeypatch.setattr(hls, "_run_ffmpeg", remux)
+    async with TestServer(app) as server, aiohttp.ClientSession() as session:
+        result = await hls.download_hls_to_mp4(**hls_download_args(
+            tmp_path, session=session, playlist_url=str(server.make_url("/master.m3u8")),
+        ))
+    assert result.success and result.quality == "720p"
+    assert hits == ["/master.m3u8", "/720p.m3u8", "/seg0.ts"]
 
 
-async def test_ytdlp_cancel_wait_is_bounded_and_checkpoint_is_held_until_worker_stops(tmp_path, monkeypatch):
-    release = threading.Event()
-    entered = threading.Event()
-    stop = asyncio.Event()
-    args = fallback_args(tmp_path, cancel_event=stop)
-    folder = args["temp_dir"] / "Fixture [xhFixture1].hls"
-
-    def worker(thread_stop, **kwargs):
-        (folder / "stream.mp4.part").write_bytes(b"checkpoint")
-        entered.set()
-        assert release.wait(5) and thread_stop.is_set()
-        return False, [], None
-
-    monkeypatch.setattr(hls, "_run_ytdlp_hls_sync", worker)
-    monkeypatch.setattr(hls, "_YTDLP_CANCEL_GRACE_SECONDS", 0.03)
-    monkeypatch.setattr(hls.shutil, "which", lambda _: "ffmpeg")
-    task = asyncio.create_task(hls.download_hls_to_mp4(**args))
-    try:
-        await wait_for(entered.is_set)
-        stop.set()
-        cancelled = await asyncio.wait_for(task, 1)
-        assert cancelled.cancelled and cancelled.temp_path == folder and hls.ytdlp_hls_dir_in_use(folder)
-        retry = await hls.download_hls_to_mp4(**(args | {"cancel_event": asyncio.Event()}))
-        assert not retry.success and "仍在停止" in retry.error
-        assert (folder / "stream.mp4.part").read_bytes() == b"checkpoint"
-    finally:
-        release.set()
-        await wait_for(lambda: not hls.ytdlp_hls_dir_in_use(folder))
-
-
-async def test_separate_hls_audio_uses_the_requested_variant_and_is_mapped_into_mp4(tmp_path, monkeypatch):
+async def test_separate_hls_audio_returns_clear_non_retryable_error(tmp_path, monkeypatch):
     master = (
         '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Default",DEFAULT=YES,URI="audio.m3u8"\n'
         '#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1280x720,AUDIO="a"\n720p.m3u8\n'
         '#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1920x1080,AUDIO="a"\n1080p.m3u8\n'
     )
-    async def serve_master(_request):
+    hits = []
+
+    async def serve_master(request):
+        hits.append(request.path)
         return web.Response(text=master)
 
     app = web.Application()
     app.router.add_get("/master.m3u8", serve_master)
     monkeypatch.setattr(hls.shutil, "which", lambda _: "ffmpeg")
-
-    def worker(playlist_url, audio_playlist_url, hls_dir, **kwargs):
-        assert playlist_url.endswith("/720p.m3u8") and audio_playlist_url.endswith("/audio.m3u8")
-        (hls_dir / "stream.mp4").write_bytes(mp4_payload())
-        (hls_dir / "audio.m4a").write_bytes(b"audio track")
-        return True, [], None
-
-    async def remux(command, **kwargs):
-        assert "0:v:0" in command and "1:a:0" in command
-        assert any(arg.endswith("audio.m4a") for arg in command)
-        Path(command[-1]).write_bytes(mp4_payload())
-        return 0, ""
-
-    monkeypatch.setattr(hls, "_run_ytdlp_hls_sync", worker)
-    monkeypatch.setattr(hls, "_run_ffmpeg", remux)
     async with TestServer(app) as server, aiohttp.ClientSession() as session:
-        result = await hls.download_hls_to_mp4(**fallback_args(
-            tmp_path, session=session, playlist_url=str(server.make_url("/master.m3u8")),
+        result = await hls.download_hls_to_mp4(**hls_download_args(
+            tmp_path, session=session, playlist_url=str(server.make_url("/master.m3u8")), max_attempts=3,
         ))
-    assert result.success and result.quality == "720p"
+    assert not result.success and "音视频分离" in result.error
+    assert hits == ["/master.m3u8"]
 
 
 async def test_playback_rewrites_chosen_video_and_audio_to_authenticated_nested_playlists(tmp_path, monkeypatch):

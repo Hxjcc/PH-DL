@@ -530,258 +530,8 @@ def test_parse_hls_media_playlist_ts_and_fmp4():
     assert pl_av1.segment_urls == ("https://video-nss.xhcdn.com/a/2160p.av1.mp4/seg-1-v1-a1.m4s",)
 
 
-async def test_download_hls_to_mp4_ytdlp_cancel_resume_remux_and_403_refresh(tmp_path: Path, monkeypatch):
-    import http.server
-    import socketserver
-    import threading
-    import time
-
-    from app.parsers.video import VideoDetail
-    from app.services.downloader import DownloadDiskBudget
-
-    # Build deterministic valid MPEG-TS packets (188-byte sync 0x47 frames) & fMP4 bytes
-    ts_packet = bytes([0x47]) + bytes(187)
-    ts_seg_bytes = ts_packet * 16  # 3008 bytes per segment, passes _looks_like_ts
-    fmp4_init = mp4_payload(b"init")[:64]
-    fmp4_seg = b"moof" + bytes(2044)
-
-    srv_dir = tmp_path / "hls_srv"
-    srv_dir.mkdir()
-    for idx in range(4):
-        (srv_dir / f"seg{idx}.ts").write_bytes(ts_seg_bytes)
-    ts_playlist = (
-        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n"
-        + "".join(f"#EXTINF:4.000,\nseg{idx}.ts\n" for idx in range(4))
-        + "#EXT-X-ENDLIST\n"
-    )
-    (srv_dir / "v1.m3u8").write_text(ts_playlist, encoding="utf-8")
-    (srv_dir / "v2.m3u8").write_text(ts_playlist, encoding="utf-8")
-
-    (srv_dir / "init.mp4").write_bytes(fmp4_init)
-    (srv_dir / "av1_0.m4s").write_bytes(fmp4_seg)
-    (srv_dir / "av1.m3u8").write_text(
-        '#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:4\n#EXT-X-MAP:URI="init.mp4"\n'
-        "#EXTINF:4.000,\nav1_0.m4s\n#EXT-X-ENDLIST\n",
-        encoding="utf-8",
-    )
-
-    hits: List[str] = []
-    loop = asyncio.get_running_loop()
-    state: Dict[str, Any] = {"fail_403_v1_seg2": False, "cancel_on_seg2": None}
-
-    class Handler(http.server.SimpleHTTPRequestHandler):
-        def __init__(self, *a, **kw):
-            super().__init__(*a, directory=str(srv_dir), **kw)
-
-        def do_GET(self):
-            hits.append(self.path)
-            if state["fail_403_v1_seg2"] and self.path == "/seg2.ts":
-                self.send_error(403, "Expired signed URL")
-                return
-            if state["cancel_on_seg2"] is not None and self.path == "/seg2.ts":
-                ev = state["cancel_on_seg2"]
-                loop.call_soon_threadsafe(ev.set)
-                time.sleep(0.08)
-            return super().do_GET()
-
-        def log_message(self, *a):
-            pass
-
-    class ThreadedServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
-        daemon_threads = True
-
-    httpd = ThreadedServer(("127.0.0.1", 0), Handler)
-    port = httpd.server_address[1]
-    srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-    srv_thread.start()
-
-    monkeypatch.setattr(hls_mod.shutil, "which", lambda name: "/usr/local/bin/ffmpeg")
-    remux_calls: List[List[str]] = []
-
-    async def fake_run_ffmpeg(cmd: List[str], *, cancel_event: asyncio.Event, timeout: float = 600.0):
-        remux_calls.append(cmd)
-        out_path = Path(cmd[-1])
-        out_path.write_bytes(mp4_payload())
-        return 0, ""
-
-    monkeypatch.setattr(hls_mod, "_run_ffmpeg", fake_run_ffmpeg)
-
-    try:
-        dl_dir = tmp_path / "downloads" / "xHamster" / "creator1"
-        tmp_dir = tmp_path / "temp" / "xHamster" / "creator1"
-        hls_dir = tmp_dir / "Demo Clip [xhOwQIZ].hls"
-        ctx = TaskHttpContext(concurrency=1)
-
-        # 1. Cancel mid-download via cancel_event on seg2 -> preserves .hls dir with yt-dlp manifest & .ytdl
-        cancel_ev = asyncio.Event()
-        state["cancel_on_seg2"] = cancel_ev
-        phases_run1: List[str] = []
-
-        cancelled = await hls_mod.download_hls_to_mp4(
-            session=None,  # type: ignore[arg-type]
-            parse_ctx=ctx,
-            selectors=SelectorSettings(),
-            viewkey="xhOwQIZ",
-            title="Demo Clip",
-            playlist_url=f"http://127.0.0.1:{port}/v1.m3u8",
-            page_url="https://xhamster.com/videos/demo-clip-xhOwQIZ",
-            referer_url="https://xhamster.com/videos/demo-clip-xhOwQIZ",
-            quality="2160p",
-            download_dir=dl_dir,
-            temp_dir=tmp_dir,
-            segment_concurrency=1,
-            min_file_size_bytes=16,
-            cancel_event=cancel_ev,
-            on_progress=lambda dl, tot, spd, phase="downloading": phases_run1.append(phase),
-        )
-        assert cancelled.cancelled is True
-        assert cancelled.success is False
-        assert cancelled.temp_path == hls_dir
-        assert hls_dir.is_dir()
-        manifest = json.loads((hls_dir / "manifest.json").read_text(encoding="utf-8"))
-        assert manifest["engine"] == "yt-dlp" and manifest["viewkey"] == "xhOwQIZ"
-        assert (hls_dir / "stream.mp4.ytdl").is_file()
-
-        # 2. A new signature on the same resource preserves the fragment checkpoint.
-        hits.clear()
-        state["cancel_on_seg2"] = None
-        phases_run2: List[str] = []
-        outcome = await hls_mod.download_hls_to_mp4(
-            session=None,  # type: ignore[arg-type]
-            parse_ctx=ctx,
-            selectors=SelectorSettings(),
-            viewkey="xhOwQIZ",
-            title="Demo Clip",
-            playlist_url=f"http://127.0.0.1:{port}/v1.m3u8?token=renewed",
-            page_url="https://xhamster.com/videos/demo-clip-xhOwQIZ",
-            referer_url="https://xhamster.com/videos/demo-clip-xhOwQIZ",
-            quality="2160p",
-            download_dir=dl_dir,
-            temp_dir=tmp_dir,
-            partial_path=hls_dir,
-            segment_concurrency=2,
-            min_file_size_bytes=16,
-            on_progress=lambda dl, tot, spd, phase="downloading": phases_run2.append(phase),
-        )
-        assert outcome.success is True
-        assert outcome.local_path is not None and outcome.local_path.is_file()
-        assert not hls_dir.exists()
-        assert "/seg0.ts" not in hits  # resumed past already appended first fragment!
-        assert "remuxing" in phases_run2
-        assert len(remux_calls) == 1
-        assert "-bsf:a" in remux_calls[0] and "aac_adtstoasc" in remux_calls[0]
-        assert "-movflags" in remux_calls[0] and "+faststart" in remux_calls[0]
-
-        # 3. HTTP 403 on expired URL refreshes playlist URL and recovers seamlessly
-        hits.clear()
-        remux_calls.clear()
-        state["fail_403_v1_seg2"] = True
-        refresh_calls = 0
-
-        async def fake_fetch_single(*args, **kwargs):
-            nonlocal refresh_calls
-            refresh_calls += 1
-            state["fail_403_v1_seg2"] = False
-            return VideoDetail(
-                viewkey="xh403ok",
-                title="Refresh Clip",
-                page_url="https://xhamster.com/videos/refresh-clip-xh403ok",
-                referer_url="https://xhamster.com/videos/refresh-clip-xh403ok",
-                download_url=f"http://127.0.0.1:{port}/v2.m3u8",
-                quality="1080p",
-                video_format="hls",
-            )
-
-        monkeypatch.setattr(hls_mod, "fetch_single_video_detail", fake_fetch_single)
-        outcome_403 = await hls_mod.download_hls_to_mp4(
-            session=None,  # type: ignore[arg-type]
-            parse_ctx=ctx,
-            selectors=SelectorSettings(),
-            viewkey="xh403ok",
-            title="Refresh Clip",
-            playlist_url=f"http://127.0.0.1:{port}/v1.m3u8",
-            page_url="https://xhamster.com/videos/refresh-clip-xh403ok",
-            referer_url="https://xhamster.com/videos/refresh-clip-xh403ok",
-            quality="1080p",
-            download_dir=dl_dir,
-            temp_dir=tmp_dir,
-            max_attempts=2,
-            segment_concurrency=2,
-            retry_delay_base=0.0,
-            retry_delay_max=0.0,
-            min_file_size_bytes=16,
-        )
-        assert outcome_403.success is True
-        assert refresh_calls == 1
-        assert outcome_403.download_url.endswith("/v2.m3u8")
-
-        # 4. fMP4/AV1 stream remuxes with +faststart without aac_adtstoasc, and low disk pauses before remux without losing stream.mp4
-        remux_calls.clear()
-        orig_disk_usage = hls_mod.shutil.disk_usage
-        from app.services import downloader as dl_mod
-
-        fake_free = [500]  # too small for remux reservation when keep_free_bytes=400 and raw_size ~2100
-        monkeypatch.setattr(dl_mod.shutil, "disk_usage", lambda _p: SimpleNamespace(free=fake_free[0]))
-        budget = DownloadDiskBudget(tmp_dir, keep_free_bytes=400)
-        # Allow download (keep_free checked at 4MB or near 64MB -> let's test pre-remux reservation directly by
-        # keeping free > 400 + 2100 during download, then tightening right before remux, OR simply pre-seeding stream.mp4!)
-        fmp4_hls_dir = tmp_dir / "AV1 Clip [xhAv100].hls"
-        fmp4_hls_dir.mkdir(parents=True)
-        (fmp4_hls_dir / "manifest.json").write_text(
-            json.dumps({
-                "engine": "yt-dlp", "version": hls_mod._HLS_MANIFEST_VERSION,
-                "viewkey": "xhAv100", "quality": "2160", "playlist_resource": "/av1.m3u8",
-            }),
-            encoding="utf-8",
-        )
-        (fmp4_hls_dir / "stream.mp4").write_bytes(fmp4_init + fmp4_seg)
-        paused = await hls_mod.download_hls_to_mp4(
-            session=None,  # type: ignore[arg-type]
-            parse_ctx=ctx,
-            selectors=SelectorSettings(),
-            viewkey="xhAv100",
-            title="AV1 Clip",
-            playlist_url=f"http://127.0.0.1:{port}/av1.m3u8",
-            page_url="https://xhamster.com/videos/av1-clip-xhAv100",
-            referer_url="https://xhamster.com/videos/av1-clip-xhAv100",
-            quality="2160p",
-            download_dir=dl_dir,
-            temp_dir=tmp_dir,
-            disk_budget=budget,
-            min_file_size_bytes=16,
-        )
-        assert paused.success is False
-        assert paused.disk_wait_bytes == len(fmp4_init + fmp4_seg)
-        assert (fmp4_hls_dir / "stream.mp4").is_file()
-
-        # Once space is freed, retry skips re-downloading av1.m3u8 and remuxes fMP4 cleanly!
-        hits.clear()
-        monkeypatch.setattr(dl_mod.shutil, "disk_usage", orig_disk_usage)
-        finished_av1 = await hls_mod.download_hls_to_mp4(
-            session=None,  # type: ignore[arg-type]
-            parse_ctx=ctx,
-            selectors=SelectorSettings(),
-            viewkey="xhAv100",
-            title="AV1 Clip",
-            playlist_url=f"http://127.0.0.1:{port}/av1.m3u8",
-            page_url="https://xhamster.com/videos/av1-clip-xhAv100",
-            referer_url="https://xhamster.com/videos/av1-clip-xhAv100",
-            quality="2160p",
-            download_dir=dl_dir,
-            temp_dir=tmp_dir,
-            min_file_size_bytes=16,
-        )
-        assert finished_av1.success is True
-        assert hits == []  # did NOT re-download a single byte!
-        assert len(remux_calls) == 1
-        assert "-bsf:a" not in remux_calls[0]
-        assert "-movflags" in remux_calls[0] and "+faststart" in remux_calls[0]
-    finally:
-        httpd.shutdown()
-
-
-async def test_download_hls_to_mp4_aiohttp_fast_path_resume_403_and_ytdlp_fallback(tmp_path: Path, monkeypatch):
-    """Verify the async aiohttp HLS engine: concurrent ordered assembly, cancel+resume, 403 refresh, fMP4 init, and encrypted yt-dlp fallback."""
+async def test_download_hls_to_mp4_aiohttp_fast_path_resume_403_and_unsupported_error(tmp_path: Path, monkeypatch):
+    """Verify the async aiohttp HLS engine: concurrent ordered assembly, cancel+resume, 403 refresh, fMP4 init, low-disk pause, and encrypted error."""
     import http.server
     import socketserver
     import threading
@@ -995,15 +745,8 @@ async def test_download_hls_to_mp4_aiohttp_fast_path_resume_403_and_ytdlp_fallba
             assert hits.count("/seg0.ts") == 1 and hits.count("/seg1.ts") == 1 and hits.count("/seg2.ts") == 1
             assert captured_inputs[-1] == b"".join(ts_segs)
 
-            # 5. Encrypted HLS playlist seamlessly falls back to yt-dlp engine
-            fallback_called: List[str] = []
-
-            def fake_ytdlp_sync(**kwargs):
-                fallback_called.append(kwargs["playlist_url"])
-                (kwargs["hls_dir"] / "stream.mp4").write_bytes(b"".join(ts_segs))
-                return True, [], None
-
-            monkeypatch.setattr(hls_mod, "_run_ytdlp_hls_sync", fake_ytdlp_sync)
+            # 5. Encrypted HLS playlist fails cleanly without retrying (no yt-dlp fallback)
+            hits.clear()
             enc_res = await hls_mod.download_hls_to_mp4(
                 session=session,
                 parse_ctx=ctx,
@@ -1016,12 +759,163 @@ async def test_download_hls_to_mp4_aiohttp_fast_path_resume_403_and_ytdlp_fallba
                 quality="1080p",
                 download_dir=dl_dir,
                 temp_dir=tmp_dir,
+                max_attempts=3,
                 min_file_size_bytes=16,
             )
-            assert enc_res.success is True
-            assert fallback_called == [f"http://127.0.0.1:{port}/enc.m3u8"]
+            assert enc_res.success is False
+            assert "加密 HLS" in enc_res.error
+            assert hits == ["/enc.m3u8"]
+
+            # 6. Low disk pauses cleanly before remux without losing stream.mp4, then remuxes on resume without re-downloading
+            from app.services import downloader as dl_mod
+            from app.services.downloader import DownloadDiskBudget
+
+            orig_disk_usage = dl_mod.shutil.disk_usage
+            fmp4_hls_dir = tmp_dir / "LowDisk fMP4 [xhDisk1].hls"
+            pre = await hls_mod._download_hls_aiohttp(
+                session=session,
+                playlist_url=f"http://127.0.0.1:{port}/fmp4.m3u8",
+                hls_dir=fmp4_hls_dir,
+                viewkey="xhDisk1",
+                quality="2160p",
+                referer="https://xhamster.com/videos/lowdisk-xhDisk1",
+                cookie_str="",
+                proxy_url=None,
+                segment_concurrency=2,
+                request_timeout=10.0,
+                stop=asyncio.Event(),
+                prepare_write=lambda _n: None,
+                on_tick=lambda _d, _t, _s: None,
+            )
+            assert pre.ok
+            raw_expected = len(fmp4_init) + sum(len(s) for s in fmp4_segs)
+            monkeypatch.setattr(dl_mod.shutil, "disk_usage", lambda _p: SimpleNamespace(free=500))
+            paused = await hls_mod.download_hls_to_mp4(
+                session=session,
+                parse_ctx=ctx,
+                selectors=SelectorSettings(),
+                viewkey="xhDisk1",
+                title="LowDisk fMP4",
+                playlist_url=f"http://127.0.0.1:{port}/fmp4.m3u8",
+                page_url="https://xhamster.com/videos/lowdisk-xhDisk1",
+                referer_url="https://xhamster.com/videos/lowdisk-xhDisk1",
+                quality="2160p",
+                download_dir=dl_dir,
+                temp_dir=tmp_dir,
+                disk_budget=DownloadDiskBudget(tmp_dir, keep_free_bytes=400),
+                min_file_size_bytes=16,
+            )
+            assert paused.success is False
+            assert paused.disk_wait_bytes == raw_expected
+            assert (fmp4_hls_dir / "stream.mp4").is_file()
+
+            hits.clear()
+            monkeypatch.setattr(dl_mod.shutil, "disk_usage", orig_disk_usage)
+            finished_lowdisk = await hls_mod.download_hls_to_mp4(
+                session=session,
+                parse_ctx=ctx,
+                selectors=SelectorSettings(),
+                viewkey="xhDisk1",
+                title="LowDisk fMP4",
+                playlist_url=f"http://127.0.0.1:{port}/fmp4.m3u8",
+                page_url="https://xhamster.com/videos/lowdisk-xhDisk1",
+                referer_url="https://xhamster.com/videos/lowdisk-xhDisk1",
+                quality="2160p",
+                download_dir=dl_dir,
+                temp_dir=tmp_dir,
+                min_file_size_bytes=16,
+            )
+            assert finished_lowdisk.success is True
+            assert hits == ["/fmp4.m3u8"]  # verified manifest & skipped re-downloading segments!
     finally:
         httpd.shutdown()
+
+
+async def test_remuxing_status_persists_filters_and_cancels_cleanly(tmp_path: Path, monkeypatch):
+    """Verify remuxing is tracked as a first-class job_item status across repo, API pagination, and task_manager."""
+    from app.api.jobs import _ACTIVE_ITEM_STATUSES
+    from app.config import EnvSettings
+    from app.db.database import Database
+    from app.db.repo import Repository
+    from app.engine.events import EventBus
+    from app.engine.task_manager import TaskManager
+    from app.services.downloader import DownloadOutcome
+    from app.engine import task_manager as tm_mod
+
+    assert "remuxing" in _ACTIVE_ITEM_STATUSES
+    env = EnvSettings(data_dir=tmp_path)
+    db = Database(env.db_path)
+    await db.connect()
+    try:
+        repo = Repository(db)
+        job = await repo.create_job(kind="manual_urls", label="Remux status test", params={"auto_upload": False})
+        jid = job["id"]
+        [item] = await repo.add_job_items_batch(jid, [{
+            "site": "xhamster",
+            "viewkey": "xhRemux1",
+            "title": "Remux Clip",
+            "uploader": "creator1",
+            "target_type": "creator",
+            "page_url": "https://xhamster.com/videos/remux-xhRemux1",
+            "download_url": "https://cdn.xhcdn.com/video/1080p.m3u8",
+            "referer_url": "https://xhamster.com/",
+            "quality": "1080p",
+            "status": "pending",
+        }])
+        item_id = item["id"]
+
+        # 1. Repo status_counts, paginated filter, retryable query, and finish_job all recognize 'remuxing'
+        await repo.update_job_item(item_id, status="remuxing", bytes_downloaded=1024, bytes_total=1024)
+        page = await repo.get_job_detail_page(jid, page=1, page_size=50, status="remuxing")
+        assert page is not None
+        assert page["status_counts"].get("remuxing") == 1
+        assert page["total"] == 1 and len(page["items"]) == 1 and page["items"][0]["status"] == "remuxing"
+        retryable = await repo.list_retryable_job_items(jid, auto_upload=False)
+        assert [it["id"] for it in retryable] == [item_id]
+
+        # 2. TaskManager transitions job_item status downloading -> remuxing -> downloaded cleanly without race
+        await repo.update_job_item(item_id, status="pending")
+        events = EventBus()
+        tm = TaskManager(env, repo, events)
+        observed_statuses: List[str] = []
+        orig_broadcast = events.broadcast
+
+        def spy_broadcast(event_type: str, data: Any) -> None:
+            if event_type == "item_updated" and isinstance(data, dict) and data.get("id") == item_id:
+                observed_statuses.append(str(data.get("status")))
+            orig_broadcast(event_type, data)
+
+        events.broadcast = spy_broadcast  # type: ignore[method-assign]
+
+        async def fake_download_hls(**kwargs):
+            on_progress = kwargs["on_progress"]
+            on_progress(512, 1024, 256.0, "downloading")
+            on_progress(1024, 1024, 0.0, "remuxing")
+            await asyncio.sleep(0.05)
+            # Confirm DB actually reached 'remuxing' before download finishes
+            row = await repo.get_job_item(item_id)
+            assert row is not None and row["status"] == "remuxing"
+            out = kwargs["download_dir"] / "Remux Clip [xhRemux1].mp4"
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(mp4_payload())
+            return DownloadOutcome(success=True, local_path=out, file_size=out.stat().st_size, quality="1080p", download_url=kwargs["playlist_url"])
+
+        monkeypatch.setattr(tm_mod, "download_hls_to_mp4", fake_download_hls)
+        settings = await repo.get_settings()
+        async with TaskHttpContext(concurrency=2) as ctx:
+            await tm._run_download_upload_pipeline(
+                job_id=jid,
+                item_ids=[item_id],
+                settings=settings,
+                ctx=ctx,
+                auto_upload=False,
+                redownload=False,
+            )
+        final_row = await repo.get_job_item(item_id)
+        assert final_row is not None and final_row["status"] == "downloaded"
+        assert observed_statuses == ["downloading", "remuxing", "downloaded"]
+    finally:
+        await db.close()
 
 
 # ---------------------------------------------------------------------------
@@ -1830,8 +1724,9 @@ async def test_xhamster_subscribe_action_extraction_and_xapi_execution(monkeypat
     assert user_action.entity_model == "userModel"
     assert user_action.entity_id == 78837540
 
-    # 1. Missing cookie cleanly returns login_required without hitting network
+    # 1. Missing configured cookie cleanly returns login_required without hitting network
     ctx_anon = TaskHttpContext(cookie_str="", concurrency=1)
+    ctx_anon.session_cookies["prs"] = "guest-session-cookie"
     res_anon = await subscribe_from_action(ctx_anon, creator_action)
     assert res_anon.ok is False and res_anon.status == "login_required"
 
@@ -1839,20 +1734,13 @@ async def test_xhamster_subscribe_action_extraction_and_xapi_execution(monkeypat
     res_already = await subscribe_from_action(ctx_anon, channel_action)
     assert res_already.ok is True and res_already.status == "already_subscribed"
 
-    # 3. Authenticated context invokes POST /x-api with entitySubscriptionModelSync
+    # 3. Authenticated context invokes POST /api/front/subscribe/entity with double-submit X-CSRF-Token
     ctx_auth = TaskHttpContext(cookie_str="UID=411169334; _id=tok", concurrency=1)
     captured: List[Dict[str, Any]] = []
 
     async def fake_post(url: str, **kwargs):
-        captured.append({"url": url, **kwargs})
-        body = json.dumps(
-            [
-                {
-                    "name": "entitySubscriptionModelSync",
-                    "extras": {"result": True, "message": "Subscribed!", "userId": 411169334, "userType": "user"},
-                }
-            ]
-        )
+        captured.append({"url": url, "cookie": ctx_auth.cookie_string(), **kwargs})
+        body = json.dumps({"message": "Subscribed! All updates will appear in My Subscriptions section."})
         return PowFetchResult(body, url, 200, 0, False), None
 
     monkeypatch.setattr(ctx_auth, "fetch_with_pow", fake_post)
@@ -1864,13 +1752,20 @@ async def test_xhamster_subscribe_action_extraction_and_xapi_execution(monkeypat
     )
     assert res_ok.ok is True and res_ok.status == "subscribed"
     assert len(captured) == 1
-    assert captured[0]["url"] == "https://xhamster.com/x-api"
+    assert captured[0]["url"] == "https://xhamster.com/api/front/subscribe/entity"
     assert captured[0]["method"] == "POST"
+    assert captured[0]["headers"]["X-CSRF-Token"] == "1"
+    assert "x_csrf_token=1" in captured[0]["cookie"]
     sent_payload = json.loads(captured[0]["data"])
-    assert sent_payload[0]["name"] == "entitySubscriptionModelSync"
-    assert sent_payload[0]["requestData"]["model"]["entityModel"] == "pornstarModel"
-    assert sent_payload[0]["requestData"]["model"]["entityID"] == 227768
-    assert sent_payload[0]["requestData"]["model"]["state"] is True
+    assert sent_payload == {"entityModel": "pornstarModel", "entityID": 227768, "state": True}
+
+    # 4. 403 with showCaptcha reports captcha failure instead of login_required
+    async def fake_captcha(url: str, **kwargs):
+        return PowFetchResult(json.dumps({"extras": {"showCaptcha": True}}), url, 403, 0, False), None
+
+    monkeypatch.setattr(ctx_auth, "fetch_with_pow", fake_captcha)
+    res_cap = await subscribe_from_action(ctx_auth, creator_action)
+    assert res_cap.ok is False and res_cap.status == "failed" and "人机验证" in res_cap.message
 
 
 @pytest.mark.asyncio
@@ -1960,16 +1855,15 @@ async def test_task_manager_xhamster_auto_subscribe_in_target_and_url_modes(tmp_
     subscribe_calls: List[Dict[str, Any]] = []
 
     async def fake_fetch(self_ctx: TaskHttpContext, url: str, **kwargs):
-        if url == "https://xhamster.com/x-api":
-            subscribe_calls.append({"cookie": self_ctx.cookie_string(), "data": json.loads(kwargs["data"])})
-            body = json.dumps(
-                [
-                    {
-                        "name": "entitySubscriptionModelSync",
-                        "extras": {"result": True, "message": "Subscribed!", "userId": 411169334, "userType": "user"},
-                    }
-                ]
+        if url == "https://xhamster.com/api/front/subscribe/entity":
+            subscribe_calls.append(
+                {
+                    "cookie": self_ctx.cookie_string(),
+                    "headers": dict(kwargs.get("headers") or {}),
+                    "data": json.loads(kwargs["data"]),
+                }
             )
+            body = json.dumps({"message": "Subscribed! All updates will appear in My Subscriptions section."})
             return PowFetchResult(body, url, 200, 0, False), None
         if "/creators/sweetgirl69/newest" in url:
             return PowFetchResult(list_html, url, 200, 0, False), None
@@ -1997,8 +1891,10 @@ async def test_task_manager_xhamster_auto_subscribe_in_target_and_url_modes(tmp_
         await tm._run_job(j1["id"])
         assert len(subscribe_calls) == 1
         assert "_id=only-xh" in subscribe_calls[0]["cookie"]
+        assert "x_csrf_token=1" in subscribe_calls[0]["cookie"]
+        assert subscribe_calls[0]["headers"]["X-CSRF-Token"] == "1"
         assert "ph_sess" not in subscribe_calls[0]["cookie"]
-        assert subscribe_calls[0]["data"][0]["requestData"]["model"]["entityID"] == 227768
+        assert subscribe_calls[0]["data"]["entityID"] == 227768
 
         # 2. manual_urls mode with subscribe_creator=True & add_to_auto_track=True
         subscribe_calls.clear()
@@ -2015,8 +1911,8 @@ async def test_task_manager_xhamster_auto_subscribe_in_target_and_url_modes(tmp_
         await tm._run_job(j2["id"])
         assert len(subscribe_calls) == 1
         assert "_id=only-xh" in subscribe_calls[0]["cookie"]
-        assert subscribe_calls[0]["data"][0]["requestData"]["model"]["entityModel"] == "pornstarModel"
-        assert subscribe_calls[0]["data"][0]["requestData"]["model"]["entityID"] == 227768
+        assert subscribe_calls[0]["data"]["entityModel"] == "pornstarModel"
+        assert subscribe_calls[0]["data"]["entityID"] == 227768
         targets = await repo.list_targets()
         matched = next(
             (
@@ -2531,10 +2427,12 @@ async def test_xhamster_shorts_parsing_union_scan_folder_and_dedup(monkeypatch, 
     rt_settings = RuntimeSettings(rclone_remote="pikpak", rclone_xh_remote_base_dir="xHamster")
     assert build_remote_dir(rt_settings, "miuzxc/shorts", site="xhamster") == "pikpak:xHamster/miuzxc/shorts"
 
-    # Already-uploaded 1080p short must satisfy a 2160p-only target request so auto-track never redownloads it
+    # Shorts follow the exact same quality ledger matching rules as regular videos
     short_ledger = {"status": "uploaded", "quality": "1080p", "video_page_url": short_url}
     video_ledger = {"status": "uploaded", "quality": "1080p", "video_page_url": video_url}
-    assert _uploaded_ledger_satisfies_request(short_ledger, {"2160"}) is True
+    assert _uploaded_ledger_satisfies_request(short_ledger, None) is True
+    assert _uploaded_ledger_satisfies_request(short_ledger, {"1080"}) is True
+    assert _uploaded_ledger_satisfies_request(short_ledger, {"2160"}) is False
     assert _uploaded_ledger_satisfies_request(video_ledger, {"2160"}) is False
 
     # Creator scan automatically union-scans /shorts when momentsListComponent is present
@@ -2637,7 +2535,7 @@ async def test_xhamster_shorts_parsing_union_scan_folder_and_dedup(monkeypatch, 
         return None, f"unexpected {url}"
 
     monkeypatch.setattr(ctx, "fetch_with_pow", fake_detail_fetch)
-    detail = await fetch_xhamster_video_detail(ctx, short_url, preferred_qualities={"2160"})
+    detail = await fetch_xhamster_video_detail(ctx, short_url, preferred_qualities=None)
     assert detail.error is None
     assert detail.filtered_out is False
     assert detail.viewkey == "xhWCM4Ob"
@@ -2648,6 +2546,12 @@ async def test_xhamster_shorts_parsing_union_scan_folder_and_dedup(monkeypatch, 
     assert detail.uploader_display_name == "Miuzxc"
     assert detail.quality == "1080p"
     assert detail.download_url == "https://video-ep.xhcdn.com/tok/1080p.h264.mp4.m3u8"
+
+    # Explicit preferred_qualities follows the exact same filtering rules as regular videos
+    filtered_4k = await fetch_xhamster_video_detail(ctx, short_url, preferred_qualities={"2160"})
+    assert filtered_4k.filtered_out is True
+    assert not filtered_4k.download_url
+    assert filtered_4k.error and "2160p" in filtered_4k.error
 
     # Nested temp folder detection for xHamster/<uploader>/shorts/
     env = EnvSettings(
@@ -2722,3 +2626,240 @@ async def test_xhamster_shorts_parsing_union_scan_folder_and_dedup(monkeypatch, 
         include_bound_user=False,
     )
     assert [lv.viewkey for lv in user_listed] == ["xhUser1", "xhUShrt1"]
+
+
+async def test_upload_file_batch_streams_renamed_completion_before_slow_peer(monkeypatch, tmp_path):
+    from app.services import uploader as uploader_mod
+
+    dl_dir = tmp_path / "dl"
+    dl_dir.mkdir()
+    fast_file = dl_dir / "fast [vk_fast].mp4"
+    slow_file = dl_dir / "slow [vk_slow].mp4"
+    fast_file.write_bytes(mp4_payload(b"fast-video-chunk"))
+    slow_file.write_bytes(mp4_payload(b"slow-video-chunk-larger"))
+
+    release_slow = asyncio.Event()
+    fast_verified_ev = asyncio.Event()
+    streamed_vks: List[str] = []
+
+    async def fake_detect_remote_type(_settings, **_kwargs):
+        return "drive"
+
+    async def fake_run_cmd(cmd, **kwargs):
+        action = cmd[1]
+        if action == "mkdir":
+            return 0, "", ""
+        if action == "copyto":
+            src_name = Path(cmd[2]).name
+            dst_name = cmd[3].rsplit("/", 1)[-1]
+            size = Path(cmd[2]).stat().st_size
+            if "slow" in src_name:
+                await release_slow.wait()
+            on_stderr = kwargs.get("on_stderr_line")
+            if on_stderr:
+                on_stderr(json.dumps({"level": "info", "msg": "Copied (new)", "object": dst_name, "size": size}))
+            return 0, "", ""
+        return 0, "", ""
+
+    monkeypatch.setattr(uploader_mod, "detect_remote_type", fake_detect_remote_type)
+    monkeypatch.setattr(uploader_mod, "_run_cmd", fake_run_cmd)
+
+    async def on_verified(vk: str, _snap, _remote_path: str, _remote_dir: str) -> None:
+        streamed_vks.append(vk)
+        if vk == "vk_fast":
+            fast_verified_ev.set()
+
+    settings = RuntimeSettings(rclone_remote="gdrive", rclone_transfers=4, min_file_size_bytes=1024)
+    batch_task = asyncio.create_task(
+        uploader_mod.upload_file_batch(
+            dl_dir,
+            "Ninaandevan",
+            {"vk_fast": fast_file, "vk_slow": slow_file},
+            settings,
+            on_file_verified=on_verified,
+            remote_names_by_viewkey={"vk_fast": "2026-12-11_fast [vk_fast].mp4", "vk_slow": "2026-12-11_slow [vk_slow].mp4"},
+        )
+    )
+
+    # Fast file MUST complete verification and trigger on_file_verified while slow file is STILL uploading
+    await asyncio.wait_for(fast_verified_ev.wait(), timeout=3.0)
+    assert streamed_vks == ["vk_fast"]
+    assert not batch_task.done()
+
+    release_slow.set()
+    res = await asyncio.wait_for(batch_task, timeout=3.0)
+    assert set(res.uploaded_viewkeys) == {"vk_fast", "vk_slow"}
+    assert streamed_vks == ["vk_fast", "vk_slow"]
+
+
+@pytest.mark.asyncio
+async def test_xhamster_skips_locked_listing_thumbs_and_handles_http_423_cleanly(tmp_path: Path, monkeypatch):
+    """Locked (icon='lock') thumbs are excluded during scan and HTTP 423 detail responses skip cleanly without failure."""
+    # 1. Listing scan skips icon='lock' items and continues past an all-locked intermediate page
+    page1_html = "<script>window.initials=" + json.dumps(
+        {
+            "maxVideoPages": 3,
+            "videoListComponent": {
+                "videoThumbProps": [
+                    {"id": 1, "title": "Public One", "pageURL": "https://xhamster.com/videos/public-one-xhPub01", "duration": 60, "created": 1700000100, "icon": None},
+                    {"id": 2, "title": "Locked One", "pageURL": "https://xhamster.com/videos/locked-one-xhLck02", "duration": 90, "created": 1700000090, "icon": "lock"},
+                ]
+            },
+        }
+    ) + ";</script>"
+    page2_html = "<script>window.initials=" + json.dumps(
+        {
+            "maxVideoPages": 3,
+            "videoListComponent": {
+                "videoThumbProps": [
+                    {"id": 3, "title": "Locked Only", "pageURL": "https://xhamster.com/videos/locked-only-xhLck03", "duration": 75, "created": 1700000080, "icon": "lock"},
+                ]
+            },
+        }
+    ) + ";</script>"
+    page3_html = "<script>window.initials=" + json.dumps(
+        {
+            "maxVideoPages": 3,
+            "videoListComponent": {
+                "videoThumbProps": [
+                    {"id": 4, "title": "Public Three", "pageURL": "https://xhamster.com/videos/public-three-xhPub04", "duration": 80, "created": 1700000070, "icon": None},
+                ]
+            },
+        }
+    ) + ";</script>"
+
+    async def fake_scan_fetch(url: str, **kwargs):
+        if url.endswith("/videos"):
+            return PowFetchResult(page1_html, url, 200, 0, False), None
+        if url.endswith("/videos/2"):
+            return PowFetchResult(page2_html, url, 200, 0, False), None
+        if url.endswith("/videos/3"):
+            return PowFetchResult(page3_html, url, 200, 0, False), None
+        return PowFetchResult("", url, 404, 0, False), None
+
+    ctx = TaskHttpContext(site="xhamster", concurrency=1)
+    monkeypatch.setattr(ctx, "fetch_with_pow", fake_scan_fetch)
+    listed = await scan_xhamster_list_pages(
+        ctx,
+        "https://xhamster.com/users/sampleuser/videos",
+        target_type="users",
+        delay_min=0,
+        delay_max=0,
+        include_bound_user=False,
+        include_shorts=False,
+    )
+    assert [lv.viewkey for lv in listed] == ["xhPub01", "xhPub04"]
+
+    # 2. Direct HTTP 423 detail page returns filtered_out=True and skips cleanly in TaskManager
+    async def fake_423_fetch(self_ctx: TaskHttpContext, url: str, **kwargs):
+        return PowFetchResult("<title>Video only shown to uploader</title>", url, 423, 0, False), None
+
+    monkeypatch.setattr(TaskHttpContext, "fetch_with_pow", fake_423_fetch)
+    detail = await fetch_xhamster_video_detail(
+        TaskHttpContext(site="xhamster", concurrency=1),
+        "https://xhamster.com/videos/private-clip-xhLck99",
+    )
+    assert detail.filtered_out is True
+    assert "423" in (detail.error or "")
+
+    env = EnvSettings(data_dir=tmp_path, admin_password="secret", secret_key="k" * 40)
+    env.ensure_dirs()
+    db = Database(env.db_path)
+    await db.connect()
+    try:
+        repo = Repository(db)
+        await repo.update_settings_patch({"schedule_enabled": False, "page_delay_min": 0.0, "page_delay_max": 0.0})
+        events = EventBus()
+        tm = TaskManager(env, repo, events)
+        job = await repo.create_job(
+            "manual_urls",
+            "xh 423 skip",
+            {
+                "urls": ["https://xhamster.com/videos/private-clip-xhLck99"],
+                "auto_upload": False,
+                "subscribe_creator": True,
+            },
+        )
+        await tm._run_job(job["id"])
+        finished = await repo.get_job(job["id"])
+        assert finished is not None
+        assert finished["status"] == "completed"
+        assert finished["failed_items"] == 0
+        items = await repo.list_job_items(job["id"])
+        assert len(items) == 1
+        assert items[0]["status"] == "skipped"
+        assert "423" in (items[0]["error_message"] or "")
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_xhamster_union_scan_emits_monotonic_page_progress(monkeypatch):
+    """Bound-user and shorts sub-scans forward cumulative page & found counts via on_page_progress."""
+    creator_html = "<script>window.initials=" + json.dumps(
+        {
+            "maxVideoPages": 1,
+            "infoComponent": {
+                "displayUserModel": {"pageURL": "https://xhamster.com/users/alice"},
+            },
+            "trendingVideoSectionComponent": {
+                "videoListProps": {
+                    "videoThumbProps": [
+                        {"id": 1, "title": "Creator One", "pageURL": "https://xhamster.com/videos/c1-xhC0101", "duration": 60, "created": 1700000100},
+                    ]
+                }
+            },
+        }
+    ) + ";</script>"
+    user_html = (
+        '<a href="/users/alice/shorts"><span>Shorts</span><span>2</span></a>'
+        "<script>window.initials="
+        + json.dumps(
+            {
+                "maxVideoPages": 1,
+                "videoListComponent": {
+                    "videoThumbProps": [
+                        {"id": 1, "title": "Creator One", "pageURL": "https://xhamster.com/videos/c1-xhC0101", "duration": 60, "created": 1700000100},
+                        {"id": 2, "title": "User Extra", "pageURL": "https://xhamster.com/videos/u2-xhU0202", "duration": 70, "created": 1700000090},
+                    ]
+                },
+            }
+        )
+        + ";</script>"
+    )
+    shorts_html = "<script>window.initials=" + json.dumps(
+        {
+            "momentsComponent": {
+                "pagination": {"lastPageNumber": 1},
+                "videoListProps": {
+                    "videoThumbProps": [
+                        {"id": 3, "title": "Short One", "pageURL": "https://xhamster.com/shorts/s1-xhS0303", "duration": 15, "created": 1700000080},
+                        {"id": 4, "title": "Short Two", "pageURL": "https://xhamster.com/shorts/s2-xhS0404", "duration": 20, "created": 1700000070},
+                    ]
+                },
+            }
+        }
+    ) + ";</script>"
+
+    async def fake_fetch(url: str, **kwargs):
+        if "/creators/alice/newest" in url:
+            return PowFetchResult(creator_html, url, 200, 0, False), None
+        if "/users/alice/videos" in url:
+            return PowFetchResult(user_html, url, 200, 0, False), None
+        if "/users/alice/shorts" in url:
+            return PowFetchResult(shorts_html, url, 200, 0, False), None
+        return PowFetchResult("", url, 404, 0, False), None
+
+    ctx = TaskHttpContext(site="xhamster", concurrency=1)
+    monkeypatch.setattr(ctx, "fetch_with_pow", fake_fetch)
+    progress: List[Tuple[int, int, int]] = []
+    listed = await scan_xhamster_list_pages(
+        ctx,
+        "https://xhamster.com/creators/alice/newest",
+        target_type="creator",
+        delay_min=0,
+        delay_max=0,
+        on_page_progress=lambda p, pt, found: progress.append((p, pt, found)),
+    )
+    assert [lv.viewkey for lv in listed] == ["xhC0101", "xhU0202", "xhS0303", "xhS0404"]
+    assert progress == [(1, 1, 1), (2, 2, 2), (3, 2, 4)]

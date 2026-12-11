@@ -341,14 +341,16 @@ test('buildItemStatusPills groups items by fine-grained status in workflow order
     { id: 7, status: 'skipped' },
     { id: 8, status: 'pending' },
     { id: 9, status: 'cancelled' },
+    { id: 10, status: 'remuxing' },
   ] satisfies ItemFixture[]
 
   const pills = buildItemStatusPills(items)
   assert.deepEqual(
     pills.map((p) => [p.value, p.label, p.count]),
     [
-      ['all', '全部', 9],
+      ['all', '全部', 10],
       ['downloading', '下载中', 1],
+      ['remuxing', '封装中', 1],
       ['uploading', '上传中', 1],
       ['downloaded', '已落盘', 1],
       ['pending', '等待中', 2],
@@ -360,13 +362,31 @@ test('buildItemStatusPills groups items by fine-grained status in workflow order
   )
   assert.equal(pills[0].dot, '')
   assert.equal(pills[1].dot, 'bg-brand')
-  assert.equal(pills[2].dot, 'bg-amber-500')
+  assert.equal(pills[2].dot, 'bg-violet-500')
+  assert.equal(pills[3].dot, 'bg-amber-500')
 
+  assert.deepEqual(
+    filterJobItemsByStatus(items, 'remuxing').map((x) => x.id),
+    [10]
+  )
   assert.deepEqual(
     filterJobItemsByStatus(items, 'pending').map((x) => x.id),
     [3, 8]
   )
-  assert.equal(filterJobItemsByStatus(items, 'all').length, 9)
+  assert.equal(filterJobItemsByStatus(items, 'all').length, 10)
+})
+
+test('computeJobLiveMetrics counts first-class remuxing status without double-subtracting downloading', () => {
+  const job = { id: 55, kind: 'manual_target', status: 'running', total_items: 10, done_items: 2 } satisfies Partial<JobRecord>
+  const metricsFromCounts = computeJobLiveMetrics(
+    job,
+    { 301: { job_id: 55, item_id: 301, bytes_downloaded: 100, bytes_total: 100, speed_bps: 0, phase: 'remuxing' } },
+    { downloading: 2, remuxing: 1, uploading: 1, pending: 4, done: 2 },
+  )
+  assert.equal(metricsFromCounts.downloadingCount, 2)
+  assert.equal(metricsFromCounts.remuxingCount, 1)
+  assert.equal(metricsFromCounts.uploadingCount, 1)
+  assert.match(metricsFromCounts.phaseText, /封装 MP4 \(1\)/)
 })
 
 test('buildItemStatusPills supports metadata labels and retains selected zero-count filter', () => {

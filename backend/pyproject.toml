@@ -18,7 +18,6 @@ dependencies = [
     "curl-cffi>=0.7.0",
     "requests>=2.32.0",
     "selectolax>=0.3.21",
-    "yt-dlp>=2025.1.15",
 ]
 
 [project.optional-dependencies]

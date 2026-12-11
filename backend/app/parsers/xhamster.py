@@ -10,7 +10,6 @@ import os
 import random
 import re
 import urllib.parse
-import uuid
 import weakref
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -772,10 +771,16 @@ def build_xhamster_profile_url(username: Optional[str], target_type: str) -> str
     return f"{XH_ORIGIN}/creators/{quoted}"
 
 
+XH_SUBSCRIBE_API_URL = f"{XH_ORIGIN}/api/front/subscribe/entity"
+XH_DEFAULT_CSRF_TOKEN = "1"
+
+
 def _build_xh_subscribe_action_from_props(props: Any) -> Optional[SubscribeAction]:
     if not isinstance(props, dict):
         return None
     model_name = str(props.get("modelName") or "").strip()
+    if model_name == "shortUserModel":
+        model_name = "userModel"
     raw_id = props.get("id")
     if isinstance(raw_id, bool):
         return None
@@ -786,7 +791,7 @@ def _build_xh_subscribe_action_from_props(props: Any) -> Optional[SubscribeActio
     if not model_name or entity_id <= 0:
         return None
     return SubscribeAction(
-        subscribe_url=f"{XH_ORIGIN}/x-api",
+        subscribe_url=XH_SUBSCRIBE_API_URL,
         already_subscribed=bool(props.get("subscribed")),
         login_required=False,
         creator_id=f"{model_name}:{entity_id}",
@@ -831,7 +836,7 @@ def extract_xhamster_subscribe_action(initials: Optional[Dict[str, Any]]) -> Opt
                 user_id = 0
             if user_id > 0:
                 return SubscribeAction(
-                    subscribe_url=f"{XH_ORIGIN}/x-api",
+                    subscribe_url=XH_SUBSCRIBE_API_URL,
                     already_subscribed=bool(profile.get("isSubscribed") or profile.get("subscribed")),
                     login_required=False,
                     creator_id=f"userModel:{user_id}",
@@ -854,39 +859,44 @@ async def subscribe_xhamster_from_action(
     label: str = "",
     timeout: float = 15.0,
 ) -> SubscribeResult:
-    """Invoke xHamster's ``/x-api`` ``entitySubscriptionModelSync`` endpoint."""
+    """Invoke xHamster's ``/api/front/subscribe/entity`` endpoint with double-submit CSRF."""
     if action is None or not action.entity_model or action.entity_id <= 0:
         return SubscribeResult(ok=False, status="not_found", message="页面未找到 xHamster 订阅信息")
     if action.already_subscribed:
         return SubscribeResult(ok=True, status="already_subscribed", message="已订阅")
-    if not ctx.cookie_string().strip():
+    has_configured_cookie = (
+        bool(getattr(ctx, "base_cookies", None))
+        if hasattr(ctx, "base_cookies")
+        else bool(ctx.cookie_string().strip())
+    )
+    if not has_configured_cookie or not ctx.cookie_string().strip():
         return SubscribeResult(ok=False, status="login_required", message="未配置 xHamster Cookie，无法自动订阅")
 
-    payload = [
-        {
-            "name": "entitySubscriptionModelSync",
-            "requestData": {
-                "model": {
-                    "id": None,
-                    "$id": str(uuid.uuid4()),
-                    "modelName": "entitySubscriptionModel",
-                    "itemState": "unchanged",
-                    "entityModel": action.entity_model,
-                    "entityID": int(action.entity_id),
-                    "state": True,
-                }
-            },
-        }
-    ]
+    merged_cookies = ctx.merged_cookies() if hasattr(ctx, "merged_cookies") else {}
+    csrf_token = str(merged_cookies.get("x_csrf_token") or "").strip()
+    if not csrf_token:
+        csrf_token = XH_DEFAULT_CSRF_TOKEN
+        if hasattr(ctx, "deleted_cookies") and isinstance(ctx.deleted_cookies, set):
+            ctx.deleted_cookies.discard("x_csrf_token")
+        if hasattr(ctx, "session_cookies") and isinstance(ctx.session_cookies, dict):
+            ctx.session_cookies["x_csrf_token"] = csrf_token
+
+    entity_model = "userModel" if action.entity_model == "shortUserModel" else action.entity_model
+    payload = {
+        "entityModel": entity_model,
+        "entityID": int(action.entity_id),
+        "state": True,
+    }
     headers = {
-        "Content-Type": "text/plain",
+        "Content-Type": "text/plain;charset=UTF-8",
         "X-Requested-With": "XMLHttpRequest",
+        "X-CSRF-Token": csrf_token,
         "Origin": XH_ORIGIN,
         "Referer": referer_url or f"{XH_ORIGIN}/",
         "Accept": "*/*",
     }
     res, err = await ctx.fetch_with_pow(
-        f"{XH_ORIGIN}/x-api",
+        XH_SUBSCRIBE_API_URL,
         method="POST",
         data=json.dumps(payload, separators=(",", ":")),
         headers=headers,
@@ -896,41 +906,65 @@ async def subscribe_xhamster_from_action(
     )
     if res is None:
         return SubscribeResult(ok=False, status="failed", message=err or "xHamster 订阅请求失败")
+
+    parsed: Any = None
+    if (res.text or "").strip():
+        try:
+            parsed = json.loads(res.text)
+        except (ValueError, TypeError):
+            parsed = None
+
+    def _extract_msg_and_extras(obj: Any) -> Tuple[str, Dict[str, Any]]:
+        if isinstance(obj, dict):
+            ex = obj.get("extras") if isinstance(obj.get("extras"), dict) else {}
+            msg = str(obj.get("message") or obj.get("error") or ex.get("message") or "").strip()
+            return msg, ex
+        if isinstance(obj, list) and obj and isinstance(obj[0], dict):
+            ex = obj[0].get("extras") if isinstance(obj[0].get("extras"), dict) else {}
+            msg = str(ex.get("message") or obj[0].get("message") or obj[0].get("error") or "").strip()
+            return msg, ex
+        return "", {}
+
+    message, extras = _extract_msg_and_extras(parsed)
+    lower_msg = message.lower()
+
     if res.status_code in {401, 403}:
-        return SubscribeResult(ok=False, status="login_required", message="xHamster Cookie 未登录或已失效")
+        if extras.get("showCaptcha"):
+            return SubscribeResult(ok=False, status="failed", message="xHamster 订阅触发人机验证，请稍后重试")
+        return SubscribeResult(ok=False, status="login_required", message=message or "xHamster Cookie 未登录或已失效")
     if res.status_code >= 400:
-        return SubscribeResult(ok=False, status="failed", message=f"HTTP {res.status_code}")
+        if "already" in lower_msg and "subscrib" in lower_msg:
+            return SubscribeResult(ok=True, status="already_subscribed", message=message or "已订阅")
+        if any(tok in lower_msg for tok in ("login", "log in", "sign in", "authorized", "guest", "auth")):
+            return SubscribeResult(ok=False, status="login_required", message=message or "xHamster Cookie 未登录或已失效")
+        return SubscribeResult(ok=False, status="failed", message=message or f"HTTP {res.status_code}")
 
-    try:
-        parsed = json.loads(res.text)
-    except (ValueError, TypeError):
-        return SubscribeResult(ok=False, status="failed", message="订阅响应不是有效 JSON")
+    if isinstance(parsed, list):
+        raw_result = extras.get("result")
+        user_type = str(extras.get("userType") or "").strip().lower()
+        user_id = extras.get("userId")
+        if raw_result is True:
+            return SubscribeResult(ok=True, status="subscribed", message=message or "Subscribed.")
+        if "already" in lower_msg and "subscrib" in lower_msg:
+            return SubscribeResult(ok=True, status="already_subscribed", message=message or "已订阅")
+        if user_type == "guest" or user_id in (None, 0, "") or any(
+            tok in lower_msg for tok in ("login", "log in", "sign in", "authorized", "guest", "auth")
+        ):
+            return SubscribeResult(ok=False, status="login_required", message=message or "xHamster Cookie 未登录或已失效")
+        return SubscribeResult(ok=False, status="failed", message=message or "xHamster 订阅未成功")
 
-    entries = parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, dict) else [])
-    sync_entry = next(
-        (item for item in entries if isinstance(item, dict) and item.get("name") == "entitySubscriptionModelSync"),
-        entries[0] if entries and isinstance(entries[0], dict) else None,
-    )
-    if not isinstance(sync_entry, dict):
-        return SubscribeResult(ok=False, status="failed", message="订阅响应格式异常")
-
-    extras = sync_entry.get("extras") if isinstance(sync_entry.get("extras"), dict) else {}
-    raw_result = extras.get("result")
-    message = str(extras.get("message") or "").strip()
-    user_type = str(extras.get("userType") or "").strip().lower()
-    user_id = extras.get("userId")
-
-    if raw_result is True:
+    if isinstance(parsed, dict):
+        if parsed.get("error") and not parsed.get("message"):
+            if "already" in lower_msg and "subscrib" in lower_msg:
+                return SubscribeResult(ok=True, status="already_subscribed", message=message or "已订阅")
+            if any(tok in lower_msg for tok in ("login", "log in", "sign in", "authorized", "guest", "auth")):
+                return SubscribeResult(ok=False, status="login_required", message=message or "xHamster Cookie 未登录或已失效")
+            return SubscribeResult(ok=False, status="failed", message=message or "xHamster 订阅未成功")
+        if "already" in lower_msg and "subscrib" in lower_msg:
+            return SubscribeResult(ok=True, status="already_subscribed", message=message or "已订阅")
         return SubscribeResult(ok=True, status="subscribed", message=message or "Subscribed.")
 
-    lower_msg = message.lower()
-    if "already" in lower_msg and "subscrib" in lower_msg:
-        return SubscribeResult(ok=True, status="already_subscribed", message=message or "已订阅")
-    if user_type == "guest" or user_id in (None, 0, "") or any(
-        tok in lower_msg for tok in ("login", "log in", "sign in", "authorized", "guest", "auth")
-    ):
-        return SubscribeResult(ok=False, status="login_required", message=message or "xHamster Cookie 未登录或已失效")
-    return SubscribeResult(ok=False, status="failed", message=message or "xHamster 订阅未成功")
+    return SubscribeResult(ok=False, status="failed", message="订阅响应不是有效 JSON")
 
 
 def parse_xhamster_target_from_url(url: str) -> Optional[Tuple[str, str]]:
@@ -1396,15 +1430,29 @@ def _extract_bound_user_from_initials(initials: Dict[str, Any]) -> Optional[Tupl
     return None
 
 
-def _parse_xhamster_thumb_items(
+def _is_xhamster_thumb_unavailable(item: Dict[str, Any]) -> bool:
+    """Return True for private/uploader-only/locked listing thumbnails that return HTTP 423."""
+    icon = str(item.get("icon") or "").strip().lower()
+    if icon in {"lock", "private"}:
+        return True
+    if item.get("isPrivate") is True or item.get("isLocked") is True:
+        return True
+    return False
+
+
+def _parse_xhamster_thumb_items_with_stats(
     raw_thumbs: List[Dict[str, Any]],
     *,
     is_shorts_list: bool = False,
-) -> List[Tuple[str, str, str, str, int]]:
+) -> Tuple[List[Tuple[str, str, str, str, int]], int]:
     results: List[Tuple[str, str, str, str, int]] = []
     seen_vkeys: Set[str] = set()
+    skipped_locked = 0
     for item in raw_thumbs:
         if not isinstance(item, dict):
+            continue
+        if _is_xhamster_thumb_unavailable(item):
+            skipped_locked += 1
             continue
         page_url = str(item.get("pageURL") or item.get("url") or "").strip()
         if page_url and page_url.startswith("/"):
@@ -1429,6 +1477,15 @@ def _parse_xhamster_thumb_items(
         duration_seconds = max(0, int(raw_dur)) if isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool) else 0
         seen_vkeys.add(vkey)
         results.append((vkey, page_url, title, published_at, duration_seconds))
+    return results, skipped_locked
+
+
+def _parse_xhamster_thumb_items(
+    raw_thumbs: List[Dict[str, Any]],
+    *,
+    is_shorts_list: bool = False,
+) -> List[Tuple[str, str, str, str, int]]:
+    results, _ = _parse_xhamster_thumb_items_with_stats(raw_thumbs, is_shorts_list=is_shorts_list)
     return results
 
 
@@ -1494,11 +1551,12 @@ def _extract_xhamster_page_data_full(
     Optional[SubscribeAction],
     Optional[str],
     List[Tuple[str, str, str, str, int]],
+    int,
 ]:
     """Return None for items when the page's list structure is unrecognized."""
     initials = extract_xhamster_initials(html)
     if not initials:
-        return None, "", "", None, None, None, None, []
+        return None, "", "", None, None, None, None, [], 0
 
     avatar_url, display_name = _extract_profile_meta_from_initials(initials, target_type=target_type)
     raw_thumbs, max_pages = _extract_video_thumb_list_from_initials(
@@ -1512,8 +1570,18 @@ def _extract_xhamster_page_data_full(
         shorts_listing_url, inline_shorts = _extract_shorts_discovery_from_initials(initials)
         if not shorts_listing_url:
             shorts_listing_url = _extract_user_shorts_url_from_html(html)
-    results = _parse_xhamster_thumb_items(raw_thumbs, is_shorts_list=is_shorts_list)
-    return results, avatar_url, display_name, max_pages, bound_user, subscribe_action, shorts_listing_url, inline_shorts
+    results, skipped_locked = _parse_xhamster_thumb_items_with_stats(raw_thumbs, is_shorts_list=is_shorts_list)
+    return (
+        results,
+        avatar_url,
+        display_name,
+        max_pages,
+        bound_user,
+        subscribe_action,
+        shorts_listing_url,
+        inline_shorts,
+        skipped_locked,
+    )
 
 
 def _extract_xhamster_page_data(
@@ -1528,8 +1596,8 @@ def _extract_xhamster_page_data(
     Optional[SubscribeAction],
 ]:
     """Return None for the items when the page's list structure is unrecognized."""
-    results, avatar_url, display_name, max_pages, bound_user, subscribe_action, _, _ = _extract_xhamster_page_data_full(
-        html, target_type=target_type, is_shorts_list=False
+    results, avatar_url, display_name, max_pages, bound_user, subscribe_action, _, _, _ = (
+        _extract_xhamster_page_data_full(html, target_type=target_type, is_shorts_list=False)
     )
     return results, avatar_url, display_name, max_pages, bound_user, subscribe_action
 
@@ -1541,7 +1609,7 @@ def extract_xhamster_video_cards(
     is_shorts_list: bool = False,
 ) -> Tuple[List[Tuple[str, str, str, str, int]], str, str, Optional[int]]:
     """Parse list HTML into ``(items, avatar_url, display_name, max_pages)``."""
-    results, avatar_url, display_name, max_pages, _, _, _, _ = _extract_xhamster_page_data_full(
+    results, avatar_url, display_name, max_pages, _, _, _, _, _ = _extract_xhamster_page_data_full(
         html, target_type=target_type, is_shorts_list=is_shorts_list
     )
     return results or [], avatar_url, display_name, max_pages
@@ -1628,6 +1696,23 @@ async def scan_xhamster_list_pages(
     discovered_shorts_url: Optional[str] = None
     discovered_inline_shorts: List[Tuple[str, str, str, str, int]] = []
     any_page_succeeded = False
+    consecutive_locked_only_pages = 0
+    reported_pages = 0
+
+    def _make_sub_progress() -> Optional[Callable[[int, int, int], None]]:
+        if on_page_progress is None:
+            return None
+        page_offset = reported_pages
+        found_offset = len(collected)
+
+        def _sub_cb(sub_page: int, sub_page_total: int, sub_found: int) -> None:
+            nonlocal reported_pages
+            total_page = page_offset + sub_page
+            if total_page > reported_pages:
+                reported_pages = total_page
+            on_page_progress(total_page, sub_page_total, found_offset + sub_found)
+
+        return _sub_cb
 
     def report_error(page: int, reason: str) -> None:
         message = f"[xHamster 扫描] 列表第 {page} 页: {reason}"
@@ -1745,6 +1830,7 @@ async def scan_xhamster_list_pages(
                     subscribe_action,
                     page_shorts_url,
                     page_inline_shorts,
+                    skipped_locked,
                 ) = await asyncio.to_thread(
                     _extract_xhamster_page_data_full, res.text, effective_target_type, is_shorts_list=is_shorts_list
                 )
@@ -1758,6 +1844,7 @@ async def scan_xhamster_list_pages(
                     subscribe_action,
                     page_shorts_url,
                     page_inline_shorts,
+                    skipped_locked,
                 ) = _extract_xhamster_page_data_full(
                     res.text, effective_target_type, is_shorts_list=is_shorts_list
                 )
@@ -1790,7 +1877,24 @@ async def scan_xhamster_list_pages(
                 subscribe_notified = True
                 await on_subscribe_action(subscribe_action, referer)
 
+            if skipped_locked > 0:
+                ctx._emit(
+                    "INFO",
+                    f"[xHamster 扫描] 第 {current_page} 页跳过 {skipped_locked} 个仅上传者可见/锁定视频。",
+                )
+
             if not raw_items:
+                if skipped_locked > 0:
+                    consecutive_locked_only_pages += 1
+                    if is_natural and (
+                        (known_max_pages is not None and current_page >= known_max_pages)
+                        or (known_max_pages is None and consecutive_locked_only_pages >= 3)
+                    ):
+                        end_reached = True
+                        break
+                    if specific_map:
+                        report_error(current_page, "指定位置均为仅上传者可见/锁定视频")
+                    continue
                 if is_natural and current_page == 1:
                     if is_shorts_list:
                         ctx._emit("INFO", "[xHamster 扫描] 短视频列表首页为空。")
@@ -1804,6 +1908,8 @@ async def scan_xhamster_list_pages(
                 if specific_map:
                     report_error(current_page, "未找到指定的视频位置")
                 continue
+
+            consecutive_locked_only_pages = 0
 
             added_this_page = 0
             new_unique_on_page = 0
@@ -1844,6 +1950,8 @@ async def scan_xhamster_list_pages(
                 "INFO",
                 f"[xHamster 扫描] 第 {current_page} 页解析到 {total_on_page} 个视频，筛选后待处理 {added_this_page} 个。",
             )
+            if current_page > reported_pages:
+                reported_pages = current_page
             if on_page_progress:
                 on_page_progress(current_page, total_on_page, len(collected))
 
@@ -1894,7 +2002,7 @@ async def scan_xhamster_list_pages(
             timeout=timeout,
             profile_username=bound_slug,
             on_page=on_page,
-            on_page_progress=None,
+            on_page_progress=_make_sub_progress(),
             on_error=on_error,
             include_bound_user=False,
             include_shorts=include_shorts,
@@ -1943,7 +2051,7 @@ async def scan_xhamster_list_pages(
                 timeout=timeout,
                 profile_username=c_slug,
                 on_page=on_page,
-                on_page_progress=None,
+                on_page_progress=_make_sub_progress(),
                 on_error=on_error,
                 include_bound_user=False,
                 include_shorts=include_shorts and not discovered_shorts_url and not discovered_inline_shorts,
@@ -1983,7 +2091,7 @@ async def scan_xhamster_list_pages(
                 timeout=timeout,
                 profile_username=effective_profile_username,
                 on_page=on_page,
-                on_page_progress=None,
+                on_page_progress=_make_sub_progress(),
                 on_error=on_error,
                 include_bound_user=False,
                 include_shorts=False,
@@ -2023,6 +2131,8 @@ async def scan_xhamster_list_pages(
                 if on_page:
                     await on_page(inline_videos)
                 collected.extend(inline_videos)
+                if on_page_progress:
+                    on_page_progress(max(1, reported_pages), total_inline, len(collected))
                 ctx._emit(
                     "INFO",
                     f"[xHamster 扫描] 从页面 Shorts 区块补充 {len(inline_videos)} 个待处理短视频。",
@@ -2362,6 +2472,17 @@ async def fetch_xhamster_video_detail(
             item_num=item_num,
             error="404 无效/已删除视频",
         )
+    if res.status_code == 423:
+        return VideoDetail(
+            viewkey=vkey,
+            title=f"仅上传者可见_{vkey}" if vkey else "仅上传者可见视频",
+            page_url=page_url,
+            referer_url=res.final_url,
+            page_num=page_num,
+            item_num=item_num,
+            error="仅上传者可见 (HTTP 423)",
+            filtered_out=True,
+        )
     if res.status_code >= 400:
         return VideoDetail(
             viewkey=vkey,
@@ -2390,8 +2511,7 @@ async def fetch_xhamster_video_detail(
             error="未在页面中找到 xHamster 播放数据",
         )
 
-    is_short = is_xhamster_short_url(page_url) or is_xhamster_short_url(final_url)
-    effective_qualities = None if is_short else preferred_qualities
+    effective_qualities = preferred_qualities
 
     video_model = initials.get("videoModel") if isinstance(initials.get("videoModel"), dict) else {}
     layout_page = initials.get("layoutPage") if isinstance(initials.get("layoutPage"), dict) else {}

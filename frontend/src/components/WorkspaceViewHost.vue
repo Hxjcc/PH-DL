@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineComponent, h, markRaw, provide, ref, shallowRef, watch, type Component, type PropType } from 'vue'
+import { computed, defineComponent, h, markRaw, onBeforeUnmount, provide, ref, shallowRef, watch, type Component, type PropType } from 'vue'
 import { VIEW_ACTIVE_KEY } from '../composables/useViewActivation'
 
 interface CachedViewEntry {
@@ -40,15 +40,70 @@ const WorkspaceViewPane = defineComponent({
   setup(paneProps) {
     provide(VIEW_ACTIVE_KEY, computed(() => paneProps.active))
     const paneEl = ref<HTMLElement | null>(null)
+    const pausedAnimations = new Set<Animation>()
+    let resumeFrameId: number | null = null
+
+    const cancelPendingResume = () => {
+      if (resumeFrameId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(resumeFrameId)
+      }
+      resumeFrameId = null
+    }
+
+    onBeforeUnmount(() => {
+      cancelPendingResume()
+      pausedAnimations.clear()
+    })
+
     watch(
       () => paneProps.active,
       (active) => {
-        if (active || typeof document === 'undefined') return
-        const focused = document.activeElement
-        if (focused instanceof HTMLElement && paneEl.value?.contains(focused)) {
-          focused.blur()
+        if (typeof document === 'undefined') return
+        if (!active) {
+          cancelPendingResume()
+          const focused = document.activeElement
+          if (focused instanceof HTMLElement && paneEl.value?.contains(focused)) {
+            focused.blur()
+          }
+          // `content-visibility: hidden` skips descendant style recalc, so CSS animations
+          // already ticking before deactivation stay alive in Chromium even if Vue strips
+          // their class afterward. Pause all active subtree animations explicitly.
+          if (paneEl.value && typeof paneEl.value.getAnimations === 'function') {
+            for (const anim of paneEl.value.getAnimations({ subtree: true })) {
+              if (anim.playState === 'running' || anim.pending) {
+                try {
+                  anim.pause()
+                  pausedAnimations.add(anim)
+                } catch {
+                  // Ignore detached/immutable animations
+                }
+              }
+            }
+          }
+          return
+        }
+        if (pausedAnimations.size > 0 && typeof requestAnimationFrame === 'function') {
+          const toResume = Array.from(pausedAnimations)
+          pausedAnimations.clear()
+          cancelPendingResume()
+          resumeFrameId = requestAnimationFrame(() => {
+            resumeFrameId = null
+            if (!paneProps.active) return
+            for (const anim of toResume) {
+              const effect = anim.effect as (AnimationEffect & { target?: Element | null }) | null
+              const target = effect?.target ?? null
+              if (target && target.isConnected && anim.playState === 'paused') {
+                try {
+                  anim.play()
+                } catch {
+                  // Ignore animations cancelled during style recalc
+                }
+              }
+            }
+          })
         }
       },
+      { flush: 'post' },
     )
     return () =>
       h(

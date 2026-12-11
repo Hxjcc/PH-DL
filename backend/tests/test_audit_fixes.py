@@ -430,7 +430,7 @@ async def test_hls_and_playback_handle_proxy_value_error_cleanly(tmp_path: Path)
         prepare_write=lambda _n: None,
         on_tick=lambda _d, _t, _s: None,
     )
-    assert outcome.fallback_to_ytdlp is True
+    assert outcome.non_retryable is True and "代理" in outcome.error
 
     svc = PlaybackService()
 

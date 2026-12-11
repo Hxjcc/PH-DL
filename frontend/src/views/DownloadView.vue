@@ -356,17 +356,27 @@ function markRecentAvatarBroken(url: string | undefined) {
   brokenRecentAvatars.value = next
 }
 
+let cachedRecentJobCards: {
+  job: (typeof recentJobs.value)[number]
+  visual: ReturnType<typeof resolveJobVisual>
+  metrics: ReturnType<typeof computeJobLiveMetrics>
+  isActive: boolean
+  isCancelling: boolean
+  status: ReturnType<typeof jobStatusMeta>
+  icon: typeof Download
+}[] = []
+
 const recentJobCards = computed(() => {
-  const trackLive = isRouteActive.value
-  return recentJobs.value.map((job) => {
+  if (!isRouteActive.value) return cachedRecentJobCards
+  const next = recentJobs.value.map((job) => {
     const visual = resolveJobVisual(job, store.targetsCache || [])
     const isActive = ['queued', 'scanning', 'running'].includes(job.status)
     const isCancelling = isActive && store.isJobCancelling(job.id)
-    const showLive = trackLive && isActive && !isCancelling
+    const showLive = isActive && !isCancelling
     const metrics = computeJobLiveMetrics(
       job,
       showLive ? store.liveProgress : null,
-      isActive && !isCancelling ? (store.jobItemMeta[job.id]?.status_counts ?? store.jobItems[job.id]) : null,
+      showLive ? (store.jobItemMeta[job.id]?.status_counts ?? store.jobItems[job.id]) : null,
       showLive ? store.scanStatus : null
     )
     return {
@@ -379,6 +389,8 @@ const recentJobCards = computed(() => {
       icon: RECENT_CATEGORY_ICONS[visual.category.icon] || Download,
     }
   })
+  cachedRecentJobCards = next
+  return next
 })
 const quickTargets = computed(() =>
   (store.targetsCache || []).filter((target) => target.enabled)
@@ -618,6 +630,11 @@ onViewDeactivated(() => {
   subsModalOpen.value = false
   cancelQuickScrollMeasure?.()
   cancelQuickScrollMeasure = null
+  if (quickRailRef.value && quickResizeObserver) {
+    quickResizeObserver.unobserve(quickRailRef.value)
+  }
+  quickCanScrollLeft.value = false
+  quickCanScrollRight.value = false
   resetQuickScrollReady()
   stopQuickGlide({ immediate: true })
 })
@@ -635,6 +652,9 @@ let activatedOnce = false
 
 onViewActivated(async () => {
   isRouteActive.value = true
+  if (quickRailRef.value && quickResizeObserver) {
+    quickResizeObserver.observe(quickRailRef.value)
+  }
   scheduleQuickScrollMeasure()
   if (!activatedOnce) {
     activatedOnce = true
@@ -852,8 +872,8 @@ async function handleClearTemp() {
           <span
             :class="[
               'w-2.5 h-2.5 rounded-full shrink-0',
-              engineCancelling ? 'bg-amber-500 status-dot-glow-amber animate-pulse'
-                : store.overview?.running ? 'bg-brand status-dot-glow-brand animate-pulse'
+              engineCancelling ? ['bg-amber-500 status-dot-glow-amber', isRouteActive && 'animate-pulse']
+                : store.overview?.running ? ['bg-brand status-dot-glow-brand', isRouteActive && 'animate-pulse']
                   : 'bg-emerald-500 status-dot-glow-emerald',
             ]"
           />
@@ -1141,23 +1161,9 @@ async function handleClearTemp() {
             </div>
 
             <div class="download-options">
-              <label
-                v-if="sourceTab === 'target' && form.site === 'xhamster' && form.target_type !== 'favorites'"
-                title="关闭时默认同时扫描正片与短视频；开启后仅扫描该博主的 /shorts 短视频列表"
-              >
-                <Switch v-model="form.shorts_only" />
-                <span>仅扫描短视频 (Shorts)</span>
-              </label>
               <label :class="{ 'download-option-disabled': form.export_only }" :title="form.export_only ? '仅导出链接时不执行下载或上传' : undefined">
                 <Switch v-model="form.auto_upload" :disabled="form.export_only" />
                 <span>自动 rclone 上传并删本地</span>
-              </label>
-              <label
-                v-if="sourceTab === 'target' && form.site === 'xhamster' && form.target_type !== 'favorites'"
-                title="关闭时默认同时扫描正片与短视频；开启后仅扫描该博主的 /shorts 短视频列表"
-              >
-                <Switch v-model="form.shorts_only" />
-                <span>仅扫描短视频 (Shorts)</span>
               </label>
               <label :class="{ 'download-option-disabled': form.export_only }" :title="form.export_only ? '仅导出链接时不执行下载或上传' : undefined">
                 <Switch v-model="form.redownload" :disabled="form.export_only" />
@@ -1180,6 +1186,13 @@ async function handleClearTemp() {
               >
                 <Switch v-model="form.subscribe_creator" :disabled="subscribeCreatorDisabled" />
                 <span>同时订阅博主</span>
+              </label>
+              <label
+                v-if="sourceTab === 'target' && form.site === 'xhamster' && form.target_type !== 'favorites'"
+                title="关闭时默认同时扫描正片与短视频；开启后仅扫描该博主的 /shorts 短视频列表"
+              >
+                <Switch v-model="form.shorts_only" />
+                <span>仅扫描短视频 (Shorts)</span>
               </label>
             </div>
 
@@ -1414,7 +1427,11 @@ async function handleClearTemp() {
                   </div>
 
                   <div class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[10px] text-muted-foreground tabular-nums">
-                    <Badge :variant="entry.status.variant" :dot="entry.status.dot" class="text-[10px] px-1.5 py-0 shrink-0">
+                    <Badge
+                      :variant="entry.status.variant"
+                      :dot="isRouteActive ? entry.status.dot : entry.status.dot.replace(' animate-pulse', '')"
+                      class="text-[10px] px-1.5 py-0 shrink-0"
+                    >
                       {{ entry.status.label }}
                     </Badge>
                     <span class="font-mono">#{{ entry.job.id }}</span>
@@ -1450,7 +1467,7 @@ async function handleClearTemp() {
                   <Progress
                     v-if="entry.isActive"
                     :model-value="entry.metrics.percent"
-                    :indeterminate="entry.isCancelling || entry.metrics.indeterminate"
+                    :indeterminate="isRouteActive && (entry.isCancelling || entry.metrics.indeterminate)"
                     class="mt-2 h-1"
                   />
                 </RouterLink>

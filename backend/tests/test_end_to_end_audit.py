@@ -8,6 +8,7 @@ import sys
 import threading
 from types import SimpleNamespace
 
+import aiohttp
 import pytest
 from aiohttp import web
 from fastapi import HTTPException
@@ -325,7 +326,9 @@ async def test_subprocess_bounds_output_and_preserves_later_error_lines(monkeypa
     assert rc == 0 and err.endswith("final diagnostic") and len(err) <= subprocesses._STDERR_LIMIT
 
 
-async def test_native_hls_fallback_keeps_redirects_in_media_scope(tmp_path, monkeypatch):
+async def test_native_hls_keeps_redirects_in_media_scope(tmp_path, monkeypatch):
+    from app.services import http_proxy
+
     paths = []
 
     async def serve(request):
@@ -346,24 +349,26 @@ async def test_native_hls_fallback_keeps_redirects_in_media_scope(tmp_path, monk
     await runner.setup()
     await web.TCPSite(runner, "127.0.0.1", 0).start()
     origin = f"http://127.0.0.1:{runner.addresses[0][1]}"
-    monkeypatch.setattr(hls_downloader, "is_media_url", lambda url, site: site == "xhamster" and url.startswith(origin + "/media/"))
+    monkeypatch.setattr(http_proxy, "is_media_url", lambda url, site: site == "xhamster" and url.startswith(origin + "/media/"))
 
-    async def download(name):
+    async def download(session, name):
         folder = tmp_path / name
         folder.mkdir()
-        return await asyncio.to_thread(
-            hls_downloader._run_ytdlp_hls_sync, playlist_url=f"{origin}/media/{name}.m3u8", hls_dir=folder,
-            referer="https://xhamster.com/", cookie_str="", proxy_url=None, segment_concurrency=1, request_timeout=2,
-            ffmpeg_bin="ffmpeg", thread_stop=threading.Event(), prepare_write=lambda _size: None,
+        return await hls_downloader._download_hls_aiohttp(
+            session=session, playlist_url=f"{origin}/media/{name}.m3u8", hls_dir=folder,
+            viewkey=f"xh{name}", quality="720p", referer="https://xhamster.com/",
+            cookie_str="", proxy_url=None, segment_concurrency=1, request_timeout=2,
+            stop=asyncio.Event(), prepare_write=lambda _size: None,
             on_tick=lambda *_args: None, site="xhamster",
         )
 
     try:
-        ok, errors, _ = await asyncio.wait_for(download("allowed"), 8)
-        assert ok, errors
-        assert "/media/part.ts" in paths
-        ok, errors, _ = await asyncio.wait_for(download("blocked"), 8)
-        assert not ok and errors and "/outside.ts" not in paths
+        async with aiohttp.ClientSession() as session:
+            allowed = await asyncio.wait_for(download(session, "allowed"), 8)
+            assert allowed.ok, allowed.error
+            assert "/media/part.ts" in paths
+            blocked = await asyncio.wait_for(download(session, "blocked"), 8)
+            assert not blocked.ok and blocked.error and "/outside.ts" not in paths
     finally:
         await runner.cleanup()
 

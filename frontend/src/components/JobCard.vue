@@ -45,11 +45,13 @@ import {
   resolveJobVisual,
 } from '../utils/jobMeta'
 import { buildExportFilename } from '../utils/exportFilename'
+import { scheduleAfterPaint } from '../utils/afterPaint'
 import Card from './ui/Card.vue'
 import Button from './ui/Button.vue'
 import Checkbox from './ui/Checkbox.vue'
 import ConfirmPopover from './ui/ConfirmPopover.vue'
 import AnimatedCollapse from './ui/AnimatedCollapse.vue'
+import Spinner from './ui/Spinner.vue'
 import SiteBadge from './SiteBadge.vue'
 
 const CATEGORY_ICONS = {
@@ -102,7 +104,8 @@ const loadingItems = ref(false)
 const showSwitchLoading = ref(false)
 const busyAction = ref(false)
 const detailsMounted = ref(props.defaultExpanded)
-const renderFullPage = ref(props.defaultExpanded)
+const renderFullPage = ref(false)
+let cancelFullPageRender: (() => void) | null = null
 const itemsLoaded = ref(false)
 const itemsLoadError = ref('')
 const deletePopoverMounted = ref(false)
@@ -299,13 +302,13 @@ const transferProgressMap = computed<Partial<Record<number, TransferProgress>>>(
   if (!detailsMounted.value || !tracksLiveProgress.value) return {}
   const map: Partial<Record<number, TransferProgress>> = Object.create(null)
   for (const item of renderedItems.value) {
-    if (item.status !== 'downloading' && item.status !== 'uploading') continue
+    if (item.status !== 'downloading' && item.status !== 'remuxing' && item.status !== 'uploading') continue
     const isUploading = item.status === 'uploading'
     const rawLive = store.liveProgress[item.id]
     const rawPhase = String(rawLive?.phase || '').toLowerCase()
     const liveIsUploadPhase = rawPhase === 'uploading' || rawPhase === 'verifying' || rawPhase === 'queued'
     const live = rawLive && (isUploading ? liveIsUploadPhase : !liveIsUploadPhase) ? rawLive : undefined
-    const phase = String(live?.phase || (isUploading ? 'uploading' : 'downloading')).toLowerCase()
+    const phase = String(live?.phase || (isUploading ? 'uploading' : item.status === 'remuxing' ? 'remuxing' : 'downloading')).toLowerCase()
     const done = live
       ? Number(live.bytes_downloaded || 0)
       : (isUploading ? 0 : Number(item.bytes_downloaded || 0))
@@ -436,7 +439,7 @@ function warmHotFilterSlices() {
     cancelHotFilterIdle = undefined
     if (!props.routeActive || !expanded.value || !store.authenticated) return
     const counts = itemMeta.value?.status_counts
-    const priority = ['failed', 'uploading', 'downloading', 'downloaded', 'pending', 'done', 'skipped', 'cancelled']
+    const priority = ['failed', 'uploading', 'remuxing', 'downloading', 'downloaded', 'pending', 'done', 'skipped', 'cancelled']
     const hot = priority.filter((status) => status !== itemStatusFilter.value && Number(counts?.[status] || 0) > 0).slice(0, 2)
     warmedHotFilters = hot.length > 0
     for (const status of hot) prefetchFilterPill(status)
@@ -452,7 +455,15 @@ function warmHotFilterSlices() {
 
 const exportFilename = computed(() => buildExportFilename(props.job))
 
+function effectiveItemStatus(item: JobItemRecord): JobItemStatus {
+  if (!isCancelling.value && item.status === 'downloading' && transferProgressMap.value[item.id]?.phase === 'remuxing') {
+    return 'remuxing'
+  }
+  return item.status
+}
+
 function itemStatusLabel(item: JobItemRecord) {
+  const status = effectiveItemStatus(item)
   if (isMetadataJob.value) {
     const labels: Partial<Record<JobItemStatus, string>> = {
       pending: '等待补全',
@@ -460,9 +471,9 @@ function itemStatusLabel(item: JobItemRecord) {
       failed: '失败',
       cancelled: '已取消',
     }
-    return labels[item.status] || itemStatusMeta(item.status).label
+    return labels[status] || itemStatusMeta(status).label
   }
-  return itemStatusMeta(item.status).label
+  return itemStatusMeta(status).label
 }
 
 function visibleItemError(item: JobItemRecord) {
@@ -537,8 +548,25 @@ function schedulePrefetchItems() {
   }, 80)
 }
 
+function stopFullPageRenderSchedule() {
+  cancelFullPageRender?.()
+  cancelFullPageRender = null
+}
+
+function scheduleFullPageRender() {
+  if (renderFullPage.value || !expanded.value || visibleItems.value.length <= INITIAL_RENDER_ITEMS) return
+  stopFullPageRenderSchedule()
+  cancelFullPageRender = scheduleAfterPaint(() => {
+    cancelFullPageRender = null
+    if (expanded.value && detailsMounted.value) {
+      renderFullPage.value = true
+    }
+  })
+}
+
 function stopSpeculativePrefetches() {
   cancelPrefetchItems()
+  stopFullPageRenderSchedule()
   cancelHotFilterIdle?.()
   cancelHotFilterIdle = undefined
   warmedHotFilters = false
@@ -597,29 +625,36 @@ async function ensureItemsLoaded(force = false) {
 
 async function toggleExpand() {
   cancelPrefetchItems()
+  stopFullPageRenderSchedule()
   expanded.value = !expanded.value
   emit('activate', props.job.id, expanded.value)
   if (expanded.value) {
     detailsMounted.value = true
     await ensureItemsLoaded()
   } else {
+    // Trim scrolled-off rows before collapsing so the 240ms clip transition only carries the visible viewport.
+    if (!itemListScrollRef.value || itemListScrollRef.value.scrollTop <= 4) {
+      renderFullPage.value = false
+    }
     stopSpeculativePrefetches()
   }
 }
 
 function ensureFullPageRendered() {
+  stopFullPageRenderSchedule()
   if (!renderFullPage.value) {
     renderFullPage.value = true
   }
 }
 
 function handleDetailsSettled() {
-  if (expanded.value && visibleItems.value.length > 0) {
-    renderFullPage.value = true
+  if (expanded.value && visibleItems.value.length > INITIAL_RENDER_ITEMS) {
+    scheduleFullPageRender()
   }
 }
 
 function handleDetailsAfterLeave() {
+  stopFullPageRenderSchedule()
   if (!expanded.value) {
     detailsMounted.value = false
     renderFullPage.value = false
@@ -638,6 +673,8 @@ watch(
     detailsMounted.value = true
     if (!alreadyExpanded) {
       await ensureItemsLoaded()
+    } else if (visibleItems.value.length > INITIAL_RENDER_ITEMS) {
+      scheduleFullPageRender()
     }
   },
   { immediate: true }
@@ -958,7 +995,13 @@ async function downloadExportTxt() {
               statusPillClass(statusMeta.variant),
             ]"
           >
-            <span v-if="statusMeta.dot" :class="['w-1.5 h-1.5 rounded-full shrink-0', statusMeta.dot]" />
+            <span
+              v-if="statusMeta.dot"
+              :class="[
+                'w-1.5 h-1.5 rounded-full shrink-0',
+                routeActive ? statusMeta.dot : statusMeta.dot.replace(' animate-pulse', ''),
+              ]"
+            />
             <span class="btn-text-trim">{{ statusMeta.label }}</span>
           </span>
 
@@ -1057,7 +1100,7 @@ async function downloadExportTxt() {
       >
         <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] tabular-nums">
           <span class="inline-flex items-center gap-1.5 text-muted-foreground" aria-live="polite">
-            <Loader2 :class="['w-3 h-3 animate-spin shrink-0 will-change-transform', isCancelling ? 'text-amber-500' : 'text-brand']" />
+            <Spinner :paused="!routeActive" :class="['w-3 h-3 shrink-0', isCancelling ? 'text-amber-500' : 'text-brand']" />
             <span>{{ isCancelling ? '正在安全停止任务并保留断点与本地文件...' : liveMetrics.phaseText }}</span>
           </span>
           <div v-if="!isCancelling" class="flex flex-wrap items-center gap-1.5 sm:ml-auto">
@@ -1096,7 +1139,7 @@ async function downloadExportTxt() {
         <div class="relative h-1.5 w-full overflow-hidden rounded-full bg-secondary">
           <div
             v-if="isCancelling || liveMetrics.indeterminate"
-            :class="['h-full w-full animate-pulse', isCancelling ? 'bg-amber-500/55' : 'bg-primary/80']"
+            :class="['h-full w-full', routeActive && 'animate-pulse', isCancelling ? 'bg-amber-500/55' : 'bg-primary/80']"
           />
           <div
             v-else
@@ -1233,7 +1276,14 @@ async function downloadExportTxt() {
                     {{ String(itemPageStart + idx + 1).padStart(2, '0') }}
                   </span>
                   <span class="inline-flex items-center justify-center gap-1 min-w-[56px] rounded-full border border-border bg-card/90 text-foreground font-medium whitespace-nowrap shrink-0 h-5 px-1.5 text-[10px]">
-                    <span :class="['w-1.5 h-1.5 rounded-full shrink-0', itemStatusMeta(item.status).dot]" />
+                    <span
+                      :class="[
+                        'w-1.5 h-1.5 rounded-full shrink-0',
+                        routeActive
+                          ? itemStatusMeta(effectiveItemStatus(item)).dot
+                          : itemStatusMeta(effectiveItemStatus(item)).dot.replace(' animate-pulse', ''),
+                      ]"
+                    />
                     {{ itemStatusLabel(item) }}
                   </span>
                   <span class="text-xs sm:text-[13px] font-medium text-foreground leading-snug line-clamp-2 sm:line-clamp-none sm:truncate" :title="item.title || item.viewkey">
@@ -1262,8 +1312,8 @@ async function downloadExportTxt() {
                     {{ item.quality }}
                   </span>
 
-                  <template v-if="!isCancelling && item.status === 'downloading'">
-                    <template v-if="transferProgressMap[item.id]?.phase === 'remuxing'">
+                  <template v-if="!isCancelling && (item.status === 'downloading' || item.status === 'remuxing')">
+                    <template v-if="item.status === 'remuxing' || transferProgressMap[item.id]?.phase === 'remuxing'">
                       <span
                         v-if="transferProgressMap[item.id]?.totalText || transferProgressMap[item.id]?.doneText"
                         class="text-muted-foreground font-mono text-[10px] sm:text-[11px]"
@@ -1385,12 +1435,12 @@ async function downloadExportTxt() {
               </div>
 
               <div
-                v-if="!isCancelling && (item.status === 'downloading' || item.status === 'uploading')"
+                v-if="!isCancelling && (item.status === 'downloading' || item.status === 'remuxing' || item.status === 'uploading')"
                 class="relative h-1 w-full overflow-hidden rounded-full bg-secondary"
               >
                 <div
-                  v-if="item.status === 'downloading' && transferProgressMap[item.id]?.phase === 'remuxing'"
-                  class="h-full w-full bg-violet-500/75 animate-pulse"
+                  v-if="item.status === 'remuxing' || (item.status === 'downloading' && transferProgressMap[item.id]?.phase === 'remuxing')"
+                  :class="['h-full w-full bg-violet-500/75', routeActive && 'animate-pulse']"
                 />
                 <div
                   v-else-if="item.status === 'uploading' && transferProgressMap[item.id]?.phase === 'queued'"
@@ -1398,11 +1448,11 @@ async function downloadExportTxt() {
                 />
                 <div
                   v-else-if="item.status === 'uploading' && !transferProgressMap[item.id]?.hasProgress"
-                  class="h-full w-full bg-primary/80 animate-pulse"
+                  :class="['h-full w-full bg-primary/80', routeActive && 'animate-pulse']"
                 />
                 <div
                   v-else-if="item.status === 'downloading' && !transferProgressMap[item.id]?.totalText && !transferProgressMap[item.id]?.speedText"
-                  class="h-full w-full bg-primary/40 animate-pulse"
+                  :class="['h-full w-full bg-primary/40', routeActive && 'animate-pulse']"
                 />
                 <div
                   v-else

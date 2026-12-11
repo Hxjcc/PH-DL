@@ -1,9 +1,10 @@
 <script setup lang="ts">
 // Pure CSS border-ring compositor spinner for smooth rotation under main-thread load.
+defineProps<{ paused?: boolean }>()
 </script>
 
 <template>
-  <span class="smooth-spinner" aria-hidden="true" />
+  <span :class="['smooth-spinner', paused && 'smooth-spinner-paused']" aria-hidden="true" />
 </template>
 
 <style scoped>
@@ -17,6 +18,10 @@
   will-change: transform;
   transform: translate3d(0, 0, 0);
   backface-visibility: hidden;
+}
+.smooth-spinner-paused {
+  animation: none !important;
+  will-change: auto;
 }
 @media (prefers-reduced-motion: no-preference) {
   .smooth-spinner {

@@ -469,7 +469,7 @@ function flushPendingItemUpdates(store: JobDetailCache) {
     let removedFromSlice = false
 
     for (const [itemId, item] of updatesById) {
-      if (item.status !== 'downloading' && item.status !== 'uploading') {
+      if (item.status !== 'downloading' && item.status !== 'remuxing' && item.status !== 'uploading') {
         pendingLiveProgress?.delete(itemId)
         delete store.liveProgress[itemId]
       }
@@ -554,7 +554,7 @@ function flushPendingItemUpdates(store: JobDetailCache) {
 function queueItemUpdate(store: JobDetailCache, item: JobItemRecord) {
   if (!item || item.id == null || item.job_id == null) return
   const jid = Number(item.job_id)
-  const isTerminal = item.status !== 'downloading' && item.status !== 'uploading'
+  const isTerminal = item.status !== 'downloading' && item.status !== 'remuxing' && item.status !== 'uploading'
   const isFinalStatus =
     item.status === 'done' ||
     item.status === 'failed' ||
@@ -1737,7 +1737,7 @@ export const useAppStore = defineStore('app', {
           let countsAdjusted = false
 
           for (const item of updates.values()) {
-            if (item.status !== 'downloading' && item.status !== 'uploading') {
+            if (item.status !== 'downloading' && item.status !== 'remuxing' && item.status !== 'uploading') {
               pendingLiveProgress?.delete(item.id)
               delete this.liveProgress[item.id]
             }
@@ -1837,7 +1837,7 @@ export const useAppStore = defineStore('app', {
               }
             }
             for (const it of items) {
-              if (it.status !== 'downloading' && it.status !== 'uploading') continue
+              if (it.status !== 'downloading' && it.status !== 'remuxing' && it.status !== 'uploading') continue
               if (isTerminalProgressGuarded(it.id)) continue
               authoritativeLiveIds.add(it.id)
               if (hydratedFromLive.has(it.id)) continue
@@ -1846,7 +1846,7 @@ export const useAppStore = defineStore('app', {
               const itemPhase = String(it.progress_phase || '').toLowerCase()
               const validPhase = isUploading
                 ? (itemPhase === 'verifying' || itemPhase === 'queued' ? itemPhase : 'uploading')
-                : (itemPhase === 'remuxing' ? 'remuxing' : 'downloading')
+                : (it.status === 'remuxing' || itemPhase === 'remuxing' ? 'remuxing' : 'downloading')
               this.liveProgress[it.id] = {
                 job_id: jid,
                 item_id: it.id,

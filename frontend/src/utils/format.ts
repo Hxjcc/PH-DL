@@ -83,6 +83,7 @@ export function itemStatusMeta(status: string): StatusMeta {
   const map: Partial<Record<string, StatusMeta>> = {
     pending: { label: '等待', dot: 'bg-zinc-400' },
     downloading: { label: '下载中', dot: 'bg-brand status-dot-glow-brand animate-pulse' },
+    remuxing: { label: '封装中', dot: 'bg-violet-500 status-dot-glow-violet animate-pulse' },
     downloaded: { label: '已落盘', dot: 'bg-sky-500' },
     uploading: { label: '上传中', dot: 'bg-amber-500 status-dot-glow-amber animate-pulse' },
     done: { label: '已上传', dot: 'bg-emerald-500' },
