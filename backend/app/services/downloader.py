@@ -318,7 +318,15 @@ def write_atomic_json(path: Path, data: dict) -> None:
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, prefix=".checkpoint-", delete=False) as handle:
             draft = Path(handle.name)
             json.dump(data, handle)
-        os.replace(draft, path)
+        for attempt in range(5):
+            try:
+                os.replace(draft, path)
+                draft = None
+                return
+            except PermissionError:
+                if os.name != "nt" or attempt == 4:
+                    raise
+                time.sleep(0.005 * (attempt + 1))
     finally:
         if draft is not None:
             draft.unlink(missing_ok=True)

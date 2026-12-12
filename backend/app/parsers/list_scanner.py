@@ -17,7 +17,9 @@ from ..services.filename import extract_date_from_cdn_url
 from .http_session import TaskHttpContext
 from .target import SubscribeAction, extract_subscribe_action, select_many, select_one
 from .video import parse_duration_seconds, safe_video_page_url
-from .xhamster import build_xhamster_list_url, build_xhamster_shorts_list_url, is_xhamster_url, scan_xhamster_list_pages
+from .xhamster import (
+    XhFirstPages, build_xhamster_list_url, build_xhamster_shorts_list_url, is_xhamster_url, scan_xhamster_list_pages,
+)
 
 PH_BASE_URL = "https://www.pornhub.com"
 _MAX_SCOPE = 10_000
@@ -584,6 +586,7 @@ async def scan_list_pages(
     on_page_progress: Optional[Callable[[int, int, int], None]] = None,
     on_error: Optional[Callable[[str], None]] = None,
     include_shorts: bool = True,
+    xh_first_pages: Optional[XhFirstPages] = None,
 ) -> List[ListedVideo]:
     """Scan list pages with bounded prefetch, optionally streaming each page to a callback."""
     if is_xhamster_url(initial_url):
@@ -608,6 +611,7 @@ async def scan_list_pages(
             on_page_progress=on_page_progress,
             on_error=on_error,
             include_shorts=include_shorts,
+            first_pages=xh_first_pages,
         )
     specific_map = {} if catch_up else (parse_page_video_specs(videos_spec) or {})
     if catch_up:

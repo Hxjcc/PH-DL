@@ -24,6 +24,7 @@ from app.main import create_app
 from app.parsers.http_session import PowFetchResult, TaskHttpContext
 from app.parsers.list_scanner import ListedVideo, scan_list_pages
 from app.parsers.video import VideoDetail, fetch_single_video_detail
+from app.parsers.xhamster import XhFirstPages, build_xhamster_list_url, resolve_xhamster_target_with_profile
 from app.services import downloader
 from app.services.cookie import CookieCheckResult
 from app.services.downloader import DownloadOutcome
@@ -86,6 +87,136 @@ async def fixture_download(**args):
     path.write_bytes(mp4_payload(b"b"))
     return DownloadOutcome(True, local_path=path, file_size=path.stat().st_size,
                            quality=args["quality"], download_url=args["download_url"])
+
+
+def _xh_list_html(*keys):
+    return "<script>window.initials=" + json.dumps({
+        "maxVideoPages": 1,
+        "videoListComponent": {"videoThumbProps": [
+            {"title": key, "pageURL": f"https://xhamster.com/videos/{key}"} for key in keys
+        ]},
+    }) + ";</script>"
+
+
+@pytest.mark.parametrize(("scope", "expected", "requests"), [
+    ({"pages": "1"}, ["xhFirst", "xhNext"], ["newest"]),
+    ({"pages": "1-2"}, ["xhFirst", "xhNext", "xhPage2"], ["newest", "newest/2"]),
+    ({"videos": "1-2"}, ["xhNext"], ["newest"]),
+    ({"pages": "2"}, ["xhPage2"], ["newest", "newest/2"]),
+    ({"videos": "2-1"}, ["xhPage2"], ["newest", "newest/2"]),
+    ({"pages": "1", "shorts_only": True}, ["xhShort"], ["newest", "shorts"]),
+    ({"export_only": True}, ["xhFirst", "xhNext"], ["newest"]),
+])
+async def test_manual_xh_reuses_only_the_requested_first_page(job_engine, monkeypatch, scope, expected, requests):
+    manager, repo, _ = job_engine
+    await repo.update_settings_patch({"max_concurrent_list_pages": 1})
+    fetched = []
+
+    async def fetch(ctx, url, **kwargs):
+        suffix = url.removeprefix("https://xhamster.com/creators/alice/")
+        fetched.append(suffix)
+        keys = {"newest": ["xhFirst", "xhNext"], "newest/2": ["xhPage2"], "shorts": ["xhShort"]}
+        return PowFetchResult(_xh_list_html(*keys[suffix]), url, 200, 0, False), None
+
+    async def details(ctx, items, selectors, **kwargs):
+        return [VideoDetail(url.rsplit("/", 1)[-1], "Clip", url, url, page_num=p, item_num=i,
+                            download_url="https://cdn.example/media.mp4", quality="720p") for url, p, i in items]
+
+    monkeypatch.setattr(TaskHttpContext, "fetch_with_pow", fetch)
+    monkeypatch.setattr(engine, "fetch_video_details_batch", details)
+    monkeypatch.setattr(engine, "download_mp4_with_resume", fixture_download)
+    job = await run_job(manager, repo, "manual_target", site="xhamster", target_type="auto",
+                        usernames=["alice"], auto_upload=False, **scope)
+    assert job["status"] == "completed", job["error_message"]
+    assert fetched == requests
+    if scope.get("export_only"):
+        assert job["export_text"].splitlines() == [f"https://xhamster.com/videos/{key}" for key in expected]
+    else:
+        assert [row["viewkey"] for row in await repo.list_job_items(job["id"])] == expected
+
+
+async def test_manual_xh_multiple_targets_never_share_html_between_jobs(job_engine, monkeypatch):
+    manager, repo, _ = job_engine
+    fetched = []
+
+    async def fetch(ctx, url, **kwargs):
+        fetched.append(url)
+        name = url.split("/")[-2]
+        return PowFetchResult(_xh_list_html(f"xh{name}{len(fetched)}"), url, 200, 0, False), None
+
+    async def details(ctx, items, selectors, **kwargs):
+        return [VideoDetail(url.split("/")[-1], "Clip", url, url, download_url="https://cdn.example/media.mp4")
+                for url, _, _ in items]
+
+    monkeypatch.setattr(TaskHttpContext, "fetch_with_pow", fetch)
+    monkeypatch.setattr(engine, "fetch_video_details_batch", details)
+    for start in (1, 3):
+        job = await run_job(manager, repo, "manual_target", site="xhamster", target_type="auto",
+                            usernames=["alice", "bob"], pages="1", export_only=True)
+        assert job["status"] == "completed"
+        assert job["export_text"].splitlines() == [
+            f"https://xhamster.com/videos/xhalice{start}", f"https://xhamster.com/videos/xhbob{start + 1}",
+        ]
+    assert fetched == [build_xhamster_list_url(name, "creator") for name in ("alice", "bob")] * 2
+
+
+@pytest.mark.parametrize("case", ["direct", "redirect", "profile_only", "linked_user", "plain_user"])
+async def test_xh_probe_handoff_is_exact_and_single_use(monkeypatch, case):
+    ctx = TaskHttpContext(site="xhamster")
+    pages = XhFirstPages()
+    username = "alice"
+    target_type = "users" if case.endswith("_user") else "creator"
+    probe = build_xhamster_list_url(username, target_type)
+    linked = build_xhamster_list_url("other", "creator")
+    hits = []
+
+    async def fetch(url, **kwargs):
+        hits.append(url)
+        if url.endswith("/users/alice"):
+            data = {"pornstarSectionComponent": {"pornstar": {"pageURL": linked}}} if case == "linked_user" else {}
+            return PowFetchResult("window.initials=" + json.dumps(data), url, 200, 0, False), None
+        if len(hits) == 1:
+            body = 'window.initials={"profile":{"id":1}}' if case == "profile_only" else _xh_list_html("xhProbe")
+            return PowFetchResult(body, linked if case == "redirect" else url, 200, 0, False), None
+        return PowFetchResult(_xh_list_html("xhFresh"), url, 200, 0, False), None
+
+    monkeypatch.setattr(ctx, "fetch_with_pow", fetch)
+    resolved = await resolve_xhamster_target_with_profile(ctx, username, hinted_type=target_type, first_pages=pages)
+    kind, slug, _, _ = resolved
+    url = build_xhamster_list_url(slug, kind)
+    assert url == (linked if case in ("redirect", "linked_user") else probe)
+    if case == "linked_user":
+        assert pages.take(probe) is None
+    args = dict(target_type=kind, pages_spec="1", xh_first_pages=pages)
+    first = await scan_list_pages(ctx, url, SelectorSettings(), **args)
+    second = await scan_list_pages(ctx, url, SelectorSettings(), **args)
+    reused = case in ("direct", "plain_user")
+    assert first[0].viewkey == ("xhProbe" if reused else "xhFresh")
+    assert second[0].viewkey == "xhFresh"
+    assert hits.count(url) == (1 if probe == url else 0) + (1 if reused else 2)
+
+
+def test_xh_first_pages_are_bounded_and_job_local(monkeypatch):
+    import sys
+    from app.parsers import xhamster
+
+    clock = SimpleNamespace(now=10.0)
+    monkeypatch.setattr(xhamster, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    pages = XhFirstPages()
+    a = build_xhamster_list_url("a", "creator")
+    b = build_xhamster_list_url("b", "creator")
+    response = PowFetchResult("fixture", a, 200, 0, False)
+    monkeypatch.setattr(pages, "MAX_BYTES", sys.getsizeof(response.text))
+    pages.remember(a, response)
+    pages.remember(b, PowFetchResult("fixture", b, 200, 0, False))
+    assert pages.take(b) is None and XhFirstPages().take(a) is None
+    assert pages.take(a) is response
+    pages.remember(a, response)
+    clock.now += pages.MAX_AGE_SECONDS
+    assert pages.take(a) is None
+    pages.remember(a, PowFetchResult("fixture", a, 403, 0, False))
+    pages.remember(a, PowFetchResult("fixture", a + "?redirect=1", 200, 0, False))
+    assert pages.take(a) is None
 
 
 @pytest.mark.parametrize("batch", [False, True])

@@ -454,7 +454,7 @@ async def test_manual_target_persists_profile_metadata_and_video_display_name(tm
         events = EventBus()
         manager = tm_mod.TaskManager(env, repo, events)
 
-        async def fake_resolve(_ctx, username, timeout=15.0):
+        async def fake_resolve(_ctx, username, timeout=15.0, *, first_pages=None):
             return ("creator", "yourselena", "Your Selena", "https://ic-tt-nss.xhcdn.com/a/yourselena/avatar.jpg")
 
         async def fake_scan(_ctx, _url, _selectors, **kwargs):
@@ -535,7 +535,7 @@ async def test_manual_target_persists_profile_metadata_and_video_display_name(tm
         assert facets["uploader_labels"]["yourselena"] == "Your Selena"
 
         # Also verify detail-page backfill when list/resolve returned no profile metadata
-        async def empty_resolve(_ctx, username, timeout=15.0):
+        async def empty_resolve(_ctx, username, timeout=15.0, *, first_pages=None):
             return ("creator", username, "", "")
 
         async def empty_scan(_ctx, _url, _selectors, **kwargs):

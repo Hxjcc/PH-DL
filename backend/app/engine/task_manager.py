@@ -23,7 +23,9 @@ from ..cancel import StopRequested, until_stopped
 from ..config import EnvSettings, RuntimeSettings
 from ..db.repo import Repository, job_scan_incomplete, job_uses_item_counts, normalize_site, utc_now_iso
 from ..parsers.http_session import TaskHttpContext
-from ..parsers.list_scanner import ListedVideo, build_target_list_url, scan_list_pages
+from ..parsers.list_scanner import (
+    ListedVideo, build_target_list_url, parse_page_specs, parse_page_video_specs, scan_list_pages,
+)
 from ..parsers.target import (
     PH_ORIGIN,
     SubscribeAction,
@@ -41,6 +43,7 @@ from ..parsers.video import (
     safe_video_page_url,
 )
 from ..parsers.xhamster import (
+    XhFirstPages,
     build_xhamster_profile_url,
     build_xhamster_short_page_url,
     check_xhamster_cookie_valid,
@@ -2753,6 +2756,7 @@ class TaskManager:
         on_subscribe_action: Optional[Callable[[SubscribeAction, str], Awaitable[None]]] = None,
         on_page_progress: Optional[Callable[[int, int, int], None]] = None,
         on_scan_error: Optional[Callable[[str], None]] = None,
+        xh_first_pages: Optional[XhFirstPages] = None,
     ) -> Tuple[List[ListedVideo], List[VideoDetail]]:
         """Scan list pages with 4-way prefetch and stream details through one concurrency limit."""
         site_ctx = self._ctx_for_site(ctx, site)
@@ -2810,6 +2814,8 @@ class TaskManager:
                 "on_page": _on_page,
                 "on_error": on_scan_error,
             }
+            if xh_first_pages is not None:
+                scan_kwargs["xh_first_pages"] = xh_first_pages
             if lookup_skipped is not None:
                 scan_kwargs["lookup_skipped"] = lookup_skipped
             if on_canonical_target is not None:
@@ -2969,6 +2975,12 @@ class TaskManager:
         target_aliases: Dict[str, List[str]] = {}
         resolved_profile_names: Dict[str, str] = {}
         resolved_profile_avatars: Dict[str, str] = {}
+        xh_first_pages = None
+        if site == "xhamster" and raw_type in {"", "auto"} and not shorts_only:
+            pages = parse_page_video_specs(videos_spec) if videos_spec else parse_page_specs(pages_spec)
+            if pages is None or 1 in pages:
+                xh_first_pages = XhFirstPages()
+            del pages
         if raw_type == "liked":
             targets.append(("_currentUser_", "liked"))
         elif site == "xhamster" and raw_type == "favorites":
@@ -2991,7 +3003,7 @@ class TaskManager:
                     resolved_uname = uname
                 elif site == "xhamster":
                     detected = await resolve_xhamster_target_with_profile(
-                        site_ctx, uname, timeout=settings.request_timeout
+                        site_ctx, uname, timeout=settings.request_timeout, first_pages=xh_first_pages,
                     )
                     if detected:
                         resolved, resolved_uname, det_name, det_avatar = detected
@@ -3253,6 +3265,7 @@ class TaskManager:
                     on_subscribe_action=on_sub_cb,
                     on_page_progress=_emit_manual_page_progress,
                     on_scan_error=page_errors.append,
+                    xh_first_pages=xh_first_pages,
                 )
                 scan_errors.extend(f"{active_uname}: {error}" for error in page_errors)
             else:
@@ -3271,6 +3284,8 @@ class TaskManager:
                     "on_page_progress": _emit_manual_page_progress,
                     "on_error": page_errors.append,
                 }
+                if xh_first_pages is not None:
+                    scan_kwargs["xh_first_pages"] = xh_first_pages
                 if not (redownload or export_only):
                     scan_kwargs["lookup_skipped"] = lookup_uploaded
                 if can_link_creator:
@@ -3340,6 +3355,8 @@ class TaskManager:
                         scoped_listed[key] = (lv, resolved_user, active_utype)
             listed = []
 
+        if xh_first_pages is not None:
+            xh_first_pages.clear()
         if scan_errors:
             await self.repo.update_job(job_id, error_message=f"{len(scan_errors)} 页扫描未完成：{scan_errors[0]}")
         if export_only:

@@ -9,6 +9,8 @@ import json
 import os
 import random
 import re
+import sys
+import time
 import urllib.parse
 import weakref
 from dataclasses import dataclass
@@ -17,7 +19,7 @@ from typing import Any, Awaitable, Callable, Dict, Iterator, List, Optional, Set
 
 from ..cancel import StopRequested, until_stopped
 from ..services.filename import normalize_published_date
-from .http_session import TaskHttpContext, parse_cookie_string
+from .http_session import PowFetchResult, TaskHttpContext, parse_cookie_string
 from .target import SubscribeAction, SubscribeResult
 from .urls import is_media_url, is_site_url, is_xhamster_host
 
@@ -1076,11 +1078,44 @@ async def resolve_xhamster_linked_creator_with_profile(
     return _extract_linked_creator_from_user_initials(initials)
 
 
+class XhFirstPages:
+    """One-shot handoff between target detection and scanning in a single manual job."""
+
+    MAX_BYTES = 8 * 1024 * 1024
+    MAX_AGE_SECONDS = 60.0
+
+    def __init__(self) -> None:
+        self._pages: Dict[str, Tuple[float, PowFetchResult]] = {}
+        self._bytes = 0
+
+    def remember(self, url: str, response: PowFetchResult) -> None:
+        if response.status_code != 200 or response.final_url != url or url in self._pages:
+            return
+        size = sys.getsizeof(response.text)
+        if self._bytes + size <= self.MAX_BYTES:
+            self._pages[url] = (time.monotonic(), response)
+            self._bytes += size
+
+    def take(self, url: str) -> Optional[PowFetchResult]:
+        entry = self._pages.pop(url, None)
+        if entry is None:
+            return None
+        saved_at, response = entry
+        self._bytes -= sys.getsizeof(response.text)
+        return response if time.monotonic() - saved_at < self.MAX_AGE_SECONDS else None
+
+    def clear(self) -> None:
+        self._pages.clear()
+        self._bytes = 0
+
+
 async def resolve_xhamster_target_with_profile(
     ctx: TaskHttpContext,
     username: str,
     hinted_type: Optional[str] = None,
     timeout: float = 15.0,
+    *,
+    first_pages: Optional[XhFirstPages] = None,
 ) -> Optional[Tuple[str, str, str, str]]:
     """Resolve ``(target_type, canonical_username, display_name, avatar_url)`` for an xHamster target."""
     norm_user = (username or "").strip()
@@ -1120,6 +1155,11 @@ async def resolve_xhamster_target_with_profile(
                 linked = await resolve_xhamster_linked_creator_with_profile(ctx, det_user, timeout=timeout)
                 if linked is not None:
                     return linked[0], linked[1], linked[3] or display_name, linked[4] or avatar_url
+            if first_pages is not None and det_type == cand and det_user == norm_user and initials:
+                # A profile-only response can identify the user without containing a usable list.
+                thumbs, _ = _extract_video_thumb_list_from_initials(initials, det_type)
+                if thumbs:
+                    first_pages.remember(url, res)
             return det_type, det_user, display_name, avatar_url
     return None
 
@@ -1657,6 +1697,7 @@ async def scan_xhamster_list_pages(
     include_bound_user: bool = True,
     include_shorts: bool = True,
     already_seen_vkeys: Optional[Set[str]] = None,
+    first_pages: Optional[XhFirstPages] = None,
 ) -> List[Any]:
     """Scan xHamster list pages, returning ``List[ListedVideo]``."""
     from .list_scanner import ListedVideo, parse_page_specs, parse_page_video_specs
@@ -1722,6 +1763,11 @@ async def scan_xhamster_list_pages(
 
     async def _fetch_page(page_num: int):
         page_url = _build_xhamster_paged_url(active_list_url, effective_target_type, page_num)
+        if page_num == 1 and first_pages is not None and not is_shorts_list:
+            cached = first_pages.take(page_url)
+            if cached is not None:
+                ctx._emit("INFO", f"[xHamster 扫描] 复用自动识别时获取的列表首页: {page_url}")
+                return page_num, page_url, cached, None
         ctx._emit("INFO", f"[xHamster 扫描] 正在扫描列表第 {page_num} 页: {page_url}")
         res, err = await ctx.fetch_with_pow(
             page_url,

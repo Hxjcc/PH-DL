@@ -21,6 +21,7 @@ _NET_TX_WINDOW_SECONDS = 2.0
 _NET_TX_MIN_SPAN_SECONDS = 0.5
 _NET_TX_SAMPLE_INTERVAL_SECONDS = 0.2
 _NET_TX_ACK_RATIO = 0.02
+_UPLOAD_RESCALE_INTERVAL_SECONDS = 0.25
 _JOB_SUMMARY_URL_LIMIT = 64
 
 
@@ -162,6 +163,7 @@ class EventBus:
         *,
         net_tx_meter: Optional[NetTxRateMeter] = None,
         net_ceiling_active: Callable[[], bool] = has_active_real_upload_processes,
+        upload_rescale_interval: float = _UPLOAD_RESCALE_INTERVAL_SECONDS,
     ) -> None:
         self._subscribers: Set[SubscriberQueue] = set()
         self._logs: Deque[Dict[str, Any]] = deque(maxlen=max_logs)
@@ -170,6 +172,12 @@ class EventBus:
         self._redact = redact
         self._live_progress: Dict[int, Dict[str, Any]] = {}
         self._raw_upload_speeds: Dict[int, float] = {}
+        self._job_upload_items: Dict[int, Set[int]] = {}
+        self._item_upload_job: Dict[int, int] = {}
+        self._last_broadcast_upload_speed: Dict[int, float] = {}
+        self._pending_upload_rescale_scale: Dict[int, float] = {}
+        self._upload_rescale_timers: Dict[int, asyncio.TimerHandle] = {}
+        self._upload_rescale_interval: float = max(0.0, float(upload_rescale_interval))
         self._net_tx_meter = net_tx_meter or NetTxRateMeter()
         self._net_ceiling_active = net_ceiling_active
         self._scheduler_status: Dict[int, Dict[str, Any]] = {}
@@ -209,12 +217,22 @@ class EventBus:
         return summary
 
     def subscribe(self) -> SubscriberQueue:
+        was_empty = not self._subscribers
         q = SubscriberQueue()
         self._subscribers.add(q)
+        if was_empty and self._raw_upload_speeds:
+            for iid in self._raw_upload_speeds:
+                entry = self._live_progress.get(iid)
+                if entry is not None and entry.get("phase") == "uploading":
+                    self._last_broadcast_upload_speed[iid] = float(entry.get("speed_bps") or 0.0)
         return q
 
     def unsubscribe(self, q: SubscriberQueue) -> None:
         self._subscribers.discard(q)
+        if not self._subscribers:
+            for jid in list(self._upload_rescale_timers):
+                self._cancel_upload_rescale(jid)
+            self._pending_upload_rescale_scale.clear()
 
     def broadcast(self, event_type: str, data: Any) -> None:
         if not self._subscribers:
@@ -256,6 +274,72 @@ class EventBus:
         prefix = f"[Job #{job_id}] " if job_id is not None else ""
         logger.log(py_level, f"{prefix}{message}")
 
+    @staticmethod
+    def _needs_upload_rescale_broadcast(target: float, last_sent: float, scale: float) -> bool:
+        return (
+            abs(target - last_sent) >= max(131072.0, last_sent * 0.1)
+            or (scale == 1.0 and abs(target - last_sent) > 0.5)
+        )
+
+    def _cancel_upload_rescale(self, job_id: int) -> None:
+        handle = self._upload_rescale_timers.pop(job_id, None)
+        if handle is not None:
+            handle.cancel()
+        self._pending_upload_rescale_scale.pop(job_id, None)
+
+    def _untrack_upload_item(self, item_id: int) -> None:
+        self._raw_upload_speeds.pop(item_id, None)
+        self._last_broadcast_upload_speed.pop(item_id, None)
+        jid = self._item_upload_job.pop(item_id, None)
+        if jid is not None:
+            items = self._job_upload_items.get(jid)
+            if items is not None:
+                items.discard(item_id)
+                if not items:
+                    self._job_upload_items.pop(jid, None)
+                    self._cancel_upload_rescale(jid)
+
+    def _flush_upload_rescale(self, job_id: int) -> None:
+        self._upload_rescale_timers.pop(job_id, None)
+        scale = self._pending_upload_rescale_scale.pop(job_id, 1.0)
+        if not self._subscribers or job_id in self._cancelling_jobs:
+            return
+        job_uploading = self._job_upload_items.get(job_id)
+        if not job_uploading:
+            return
+        for iid in list(job_uploading):
+            entry = self._live_progress.get(iid)
+            if entry is None or entry.get("job_id") != job_id or entry.get("phase") != "uploading":
+                continue
+            target = float(entry.get("speed_bps") or 0.0)
+            last_sent = self._last_broadcast_upload_speed.get(iid)
+            if last_sent is None or self._needs_upload_rescale_broadcast(target, last_sent, scale):
+                self._last_broadcast_upload_speed[iid] = target
+                self.broadcast("item_progress", entry)
+
+    def _schedule_or_flush_upload_rescale(self, job_id: int, scale: float) -> None:
+        if not self._subscribers or job_id in self._cancelling_jobs:
+            self._cancel_upload_rescale(job_id)
+            return
+        self._pending_upload_rescale_scale[job_id] = scale
+        if self._upload_rescale_interval <= 0.0:
+            self._flush_upload_rescale(job_id)
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is None:
+            # Synchronous callers without an active event loop cannot rely on a deferred timer.
+            self._flush_upload_rescale(job_id)
+            return
+        if job_id not in self._upload_rescale_timers:
+            self._upload_rescale_timers[job_id] = loop.call_later(
+                self._upload_rescale_interval,
+                self._flush_upload_rescale,
+                job_id,
+            )
+
     def emit_item_progress(
         self,
         job_id: int,
@@ -274,7 +358,7 @@ class EventBus:
         self._net_tx_meter.sample()
         raw_speed = max(0.0, float(speed_bps))
         if norm_phase != "uploading":
-            self._raw_upload_speeds.pop(item_id, None)
+            self._untrack_upload_item(item_id)
             payload: Dict[str, Any] = {
                 "job_id": job_id,
                 "item_id": item_id,
@@ -289,6 +373,17 @@ class EventBus:
             self.broadcast("item_progress", payload)
             return
 
+        prev_job = self._item_upload_job.get(item_id)
+        if prev_job is not None and prev_job != job_id:
+            prev_items = self._job_upload_items.get(prev_job)
+            if prev_items is not None:
+                prev_items.discard(item_id)
+                if not prev_items:
+                    self._job_upload_items.pop(prev_job, None)
+                    self._cancel_upload_rescale(prev_job)
+        self._item_upload_job[item_id] = job_id
+        job_uploading = self._job_upload_items.setdefault(job_id, set())
+        job_uploading.add(item_id)
         self._raw_upload_speeds[item_id] = raw_speed
         payload = {
             "job_id": job_id,
@@ -302,36 +397,38 @@ class EventBus:
 
         ceiling = self._net_tx_meter.upload_ceiling_bps() if self._net_ceiling_active() else None
         if ceiling is not None:
-            uploading_ids = [
-                iid
-                for iid, entry in self._live_progress.items()
-                if entry.get("job_id") == job_id
-                and entry.get("phase") == "uploading"
-                and iid in self._raw_upload_speeds
-            ]
-            raw_total = sum(self._raw_upload_speeds.get(iid, 0.0) for iid in uploading_ids)
+            raw_total = sum(self._raw_upload_speeds.get(iid, 0.0) for iid in job_uploading)
             scale = (ceiling / raw_total) if (raw_total > ceiling and raw_total > 0) else 1.0
             payload["speed_bps"] = round(raw_speed * scale, 1)
             self.broadcast("item_progress", payload)
-            for other_id in uploading_ids:
+            self._last_broadcast_upload_speed[item_id] = payload["speed_bps"]
+
+            needs_peer_flush = False
+            for other_id in job_uploading:
                 if other_id == item_id:
                     continue
                 other_entry = self._live_progress.get(other_id)
-                if other_entry is None:
+                if other_entry is None or other_entry.get("phase") != "uploading":
                     continue
                 target = round(self._raw_upload_speeds.get(other_id, 0.0) * scale, 1)
                 prev = float(other_entry.get("speed_bps") or 0.0)
-                if abs(target - prev) >= max(131072.0, prev * 0.1) or (scale == 1.0 and abs(target - prev) > 0.5):
-                    updated = {**other_entry, "speed_bps": target}
-                    self._live_progress[other_id] = updated
-                    self.broadcast("item_progress", updated)
+                if target != prev:
+                    self._live_progress[other_id] = {**other_entry, "speed_bps": target}
+                last_sent = self._last_broadcast_upload_speed.get(other_id, prev)
+                if self._needs_upload_rescale_broadcast(target, last_sent, scale):
+                    needs_peer_flush = True
+            if needs_peer_flush:
+                self._schedule_or_flush_upload_rescale(job_id, scale)
+            else:
+                self._cancel_upload_rescale(job_id)
             return
 
         self.broadcast("item_progress", payload)
+        self._last_broadcast_upload_speed[item_id] = payload["speed_bps"]
 
     def stop_item_upload_speed(self, item_id: int) -> None:
         """Remove a finished upload from NIC-ceiling rescaling and zero its cached speed."""
-        self._raw_upload_speeds.pop(item_id, None)
+        self._untrack_upload_item(item_id)
         entry = self._live_progress.get(item_id)
         if entry is not None and entry.get("phase") == "uploading" and float(entry.get("speed_bps") or 0.0) > 0.0:
             updated = {**entry, "speed_bps": 0.0}
@@ -342,7 +439,7 @@ class EventBus:
 
     def clear_item_progress(self, item_id: int) -> None:
         entry = self._live_progress.pop(item_id, None)
-        self._raw_upload_speeds.pop(item_id, None)
+        self._untrack_upload_item(item_id)
         if entry is not None:
             jid = entry.get("job_id")
             if jid is not None and jid not in self._cancelling_jobs:
@@ -373,12 +470,18 @@ class EventBus:
     def clear_job_progress(self, job_id: int) -> None:
         for k in [k for k, v in self._live_progress.items() if v.get("job_id") == job_id]:
             self._live_progress.pop(k, None)
+            self._untrack_upload_item(k)
+        for k in list(self._job_upload_items.pop(job_id, ())):
             self._raw_upload_speeds.pop(k, None)
+            self._last_broadcast_upload_speed.pop(k, None)
+            self._item_upload_job.pop(k, None)
+        self._cancel_upload_rescale(job_id)
         self.clear_scheduler_status(job_id)
         self.clear_scan_status(job_id)
 
     def set_job_cancelling(self, job_id: int) -> None:
         jid = int(job_id)
+        self._cancel_upload_rescale(jid)
         if jid not in self._cancelling_jobs:
             self._cancelling_jobs.add(jid)
             self.broadcast("job_cancelling", {"job_id": jid, "cancelling": True})

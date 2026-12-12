@@ -532,3 +532,77 @@ async def test_hls_offload_threshold_and_no_duplicate_final_manifest(tmp_path, m
     async with TestServer(app) as server, aiohttp.ClientSession() as session:
         outcome = await hls._download_hls_aiohttp(**hls_args(server, session, tmp_path / "folder"))
     assert outcome.ok and writes == [0, 1]
+
+
+async def test_event_bus_coalesces_upload_rescale_broadcasts_and_cleans_timers():
+    bus = EventBus(upload_rescale_interval=0.04)
+    ceiling_bps = 60.0 * MIB
+    bus._net_tx_meter.upload_ceiling_bps = lambda: ceiling_bps  # type: ignore[method-assign]
+    bus._net_ceiling_active = lambda: True  # type: ignore[method-assign]
+    sub = bus.subscribe()
+
+    # 1. Startup burst of 12 concurrent uploads must emit 12 immediate ticks (not O(N^2) = 78),
+    # while live_progress_snapshot() stays immediately calibrated to the 60 MiB/s ceiling.
+    for iid in range(1, 13):
+        bus.emit_item_progress(1, iid, 16 * MIB, 256 * MIB, 80 * MIB, phase="uploading")
+
+    snap = bus.live_progress_snapshot()
+    assert sum(snap[iid]["speed_bps"] for iid in range(1, 13)) == pytest.approx(60 * MIB, rel=0.01)
+    assert all(snap[iid]["speed_bps"] == pytest.approx(5 * MIB, rel=0.01) for iid in range(1, 13))
+    assert sub.qsize() == 12
+    assert set(bus._upload_rescale_timers) == {1}
+
+    # After the coalescing window flushes, peers whose speed shifted >=10% converge in one batch
+    # (items 1..10 drop from >=6 MiB/s to 5 MiB/s; item 11 is at 60/11=5.45 MiB/s (<10% delta) and item 12 is 5 MiB/s).
+    await asyncio.sleep(0.08)
+    assert not bus._upload_rescale_timers
+    events = []
+    while not sub.empty():
+        events.append(sub.get_nowait())
+    assert len(events) == 22
+    latest = {ev["data"]["item_id"]: ev["data"]["speed_bps"] for ev in events if ev["type"] == "item_progress"}
+    assert sum(latest[iid] for iid in range(1, 13)) == pytest.approx((60 + 5 / 11) * MIB, rel=0.01)
+    assert all(latest[iid] == pytest.approx(5 * MIB, rel=0.01) for iid in (*range(1, 11), 12))
+    assert latest[11] == pytest.approx((60 / 11) * MIB, rel=0.01)
+
+    # 2. If all active items tick on their own within the window at the new ceiling, the pending timer self-cancels
+    # with zero redundant peer rescale broadcasts.
+    ceiling_bps = 120.0 * MIB
+    for iid in range(1, 13):
+        bus.emit_item_progress(1, iid, 32 * MIB, 256 * MIB, 80 * MIB, phase="uploading")
+    assert not bus._upload_rescale_timers
+    assert sub.qsize() == 12
+    await asyncio.sleep(0.06)
+    assert sub.qsize() == 12
+    while not sub.empty():
+        sub.get_nowait()
+
+    # 3. Stopping an upload prevents a pending rescale timer from rebroadcasting the stopped item,
+    # and cancelling / unsubscribing tears down pending timers cleanly.
+    ceiling_bps = 30.0 * MIB
+    bus.emit_item_progress(1, 1, 48 * MIB, 256 * MIB, 80 * MIB, phase="uploading")
+    assert 1 in bus._upload_rescale_timers
+    bus.stop_item_upload_speed(2)
+    await asyncio.sleep(0.08)
+    post_stop = []
+    while not sub.empty():
+        post_stop.append(sub.get_nowait())
+    item2_speeds = [ev["data"]["speed_bps"] for ev in post_stop if ev["type"] == "item_progress" and ev["data"]["item_id"] == 2]
+    assert item2_speeds == [0.0]
+
+    ceiling_bps = 12.0 * MIB
+    bus.emit_item_progress(1, 1, 64 * MIB, 256 * MIB, 80 * MIB, phase="uploading")
+    assert 1 in bus._upload_rescale_timers
+    bus.set_job_cancelling(1)
+    assert not bus._upload_rescale_timers
+    bus.clear_job_progress(1)
+    assert not bus._job_upload_items and not bus._raw_upload_speeds and not bus._last_broadcast_upload_speed
+    bus.clear_job_cancelling(1)
+
+    # Unsubscribing the last listener also cancels pending timers.
+    bus.emit_item_progress(2, 201, 16 * MIB, 256 * MIB, 80 * MIB, phase="uploading")
+    bus.emit_item_progress(2, 202, 16 * MIB, 256 * MIB, 80 * MIB, phase="uploading")
+    assert 2 in bus._upload_rescale_timers
+    bus.unsubscribe(sub)
+    assert not bus._upload_rescale_timers
+    bus.clear_job_progress(2)
