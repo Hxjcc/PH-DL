@@ -605,6 +605,32 @@ test('older REST job detail cannot replace progress received from the WebSocket 
   }
 })
 
+test('a scan reload requests page one and retains the page returned by the server', async () => {
+  vi.useFakeTimers()
+  mockSessionStorage('/jobs')
+  const store = seedRouteStore()
+  const task = { ...job(80, 'scanning', 1), total_items: 0 }
+  store.jobs = [task]
+  const load = vi.spyOn(api, 'getJob').mockResolvedValue({
+    job: task, items: [], paginated: true, page: 1, page_size: 50, status: 'all', total: 501, total_all: 501,
+  })
+  const unpin = store.pinJobDetail(80)
+  const send = startTestEventStream(store)
+  try {
+    send({ type: 'job_items_changed', ts: '', data: { job_id: 80 } })
+    await vi.advanceTimersByTimeAsync(300)
+    assert.deepEqual(load.mock.calls[0], [80, { page: 1, page_size: 50, status: 'all' }])
+    await store.loadJobDetail(80)
+    store.jobs = [{ ...task, status: 'running' }]
+    send({ type: 'job_items_changed', ts: '', data: { job_id: 80 } })
+    await vi.advanceTimersByTimeAsync(300)
+    assert.deepEqual(load.mock.calls[2], load.mock.calls[0])
+  } finally {
+    unpin()
+    store.handleUnauthorized()
+  }
+})
+
 test.each(['resync_required', 'reconnect'])('%s reloads job details and cached workspace resources', async (kind) => {
   vi.useFakeTimers()
   mockSessionStorage('/jobs')
@@ -626,7 +652,8 @@ test.each(['resync_required', 'reconnect'])('%s reloads job details and cached w
       await vi.advanceTimersByTimeAsync(1000)
       ;(store._wsClient as EventStreamClient).ws?.onopen?.(new Event('open'))
     } else {
-      send({ type: 'resync_required', data: {} })
+      for (let i = 0; i < 200; i++) send({ type: 'resync_required', data: {} })
+      await vi.advanceTimersByTimeAsync(1200)
     }
     await vi.advanceTimersByTimeAsync(300)
     assert.equal(listJobs.mock.calls.length, 1)

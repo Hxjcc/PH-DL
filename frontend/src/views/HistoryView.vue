@@ -412,8 +412,10 @@ function scheduleUploaderPrefetch(targetUploader: string) {
 function scheduleAdjacentPrefetch() {
   if (!routeActive) return
   clearTimeout(prefetchTimer ?? undefined)
+  if (filters.search.trim()) return
   prefetchTimer = setTimeout(() => {
     prefetchTimer = null
+    if (filters.search.trim()) return
     if (filters.page < totalPages.value) {
       prefetchPage(filters.page + 1)
     }

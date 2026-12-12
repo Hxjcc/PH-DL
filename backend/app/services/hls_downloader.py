@@ -24,7 +24,7 @@ from ..cancel import StopRequested, until_stopped
 from ..config import SelectorSettings
 from ..parsers.http_session import TaskHttpContext
 from ..parsers.video import fetch_single_video_detail
-from ..parsers.xhamster import parse_hls_master_variants
+from ..parsers.xhamster import HlsVariant, parse_hls_master_variants
 from .downloader import (
     DOWNLOAD_HEADERS,
     DownloadDiskBudget,
@@ -322,6 +322,43 @@ class _AiohttpHlsOutcome:
     disk_error: Optional[_DiskSpaceError] = None
 
 
+def _parse_and_fingerprint_playlist(
+    m3u8_text: str, effective_url: str,
+) -> tuple[HlsMediaPlaylist, str, List[HlsVariant]] | _AiohttpHlsOutcome:
+    upper = m3u8_text.upper()
+    if "#EXTM3U" not in upper and "#EXTINF" not in upper:
+        return _AiohttpHlsOutcome(error="非标准 HLS 媒体清单", non_retryable=True)
+    playlist = parse_hls_media_playlist(m3u8_text, effective_url)
+    if playlist.is_master:
+        return playlist, "", parse_hls_master_variants(m3u8_text, effective_url)
+    if playlist.encrypted_method:
+        return _AiohttpHlsOutcome(error=f"暂不支持加密 HLS 流 ({playlist.encrypted_method})", non_retryable=True)
+    if playlist.has_separate_media:
+        return _AiohttpHlsOutcome(error="暂不支持音视频分离的 HLS 流", non_retryable=True)
+    if playlist.has_byterange or playlist.has_map_byterange:
+        return _AiohttpHlsOutcome(error="暂不支持 BYTERANGE 分片 HLS 流", non_retryable=True)
+    if playlist.has_multiple_maps:
+        return _AiohttpHlsOutcome(error="暂不支持多段初始化头 HLS 流", non_retryable=True)
+    if not playlist.is_endlist:
+        return _AiohttpHlsOutcome(error="暂不支持非点播或缺少结束标记的 HLS 流", non_retryable=True)
+    if not playlist.segment_urls:
+        return _AiohttpHlsOutcome(error="HLS 播放清单中未找到分片地址")
+
+    # Signatures and CDN hosts can change while the underlying sequence stays intact.
+    fingerprint = hashlib.sha256()
+    fingerprint.update(_playlist_resource(playlist.init_url or "").encode())
+    for url, duration in zip(playlist.segment_urls, playlist.segment_durations, strict=True):
+        fingerprint.update(f"\n{_playlist_resource(url)}\t{duration}".encode())
+    playlist_id = fingerprint.hexdigest()
+    return playlist, playlist_id, []
+
+
+def _recreate_hls_dir(hls_dir: Path) -> None:
+    if hls_dir.is_dir():
+        shutil.rmtree(hls_dir, ignore_errors=True)
+    hls_dir.mkdir(parents=True, exist_ok=True)
+
+
 def _read_hls_manifest(hls_dir: Path) -> Optional[Dict[str, Any]]:
     manifest_path = hls_dir / "manifest.json"
     try:
@@ -421,7 +458,7 @@ async def _download_hls_aiohttp(
     in the shared memory budget is streamed to a temporary file until it can be appended.
     """
     headers: Dict[str, str] = {**DOWNLOAD_HEADERS, "Referer": referer}
-    _remove_spilled_segments(hls_dir)
+    await _write_in_thread(_remove_spilled_segments, hls_dir)
     if cookie_str:
         headers["Cookie"] = cookie_str
     proxy = effective_request_proxy(session, proxy_url)
@@ -473,15 +510,17 @@ async def _download_hls_aiohttp(
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as err:
             return _AiohttpHlsOutcome(error=f"HLS 清单请求失败: {err}")
 
-        upper_m3u8 = (m3u8_text or "").upper()
-        if "#EXTM3U" not in upper_m3u8 and "#EXTINF" not in upper_m3u8:
-            return _AiohttpHlsOutcome(error="非标准 HLS 媒体清单", non_retryable=True)
-
-        parsed = parse_hls_media_playlist(m3u8_text, effective_url)
+        if len(m3u8_text) >= 65536:
+            result = await asyncio.to_thread(_parse_and_fingerprint_playlist, m3u8_text, effective_url)
+        else:
+            result = _parse_and_fingerprint_playlist(m3u8_text, effective_url)
+        del m3u8_text
+        if isinstance(result, _AiohttpHlsOutcome):
+            return result
+        parsed, playlist_id, variants = result
         if parsed.is_master:
             if hop > 0:
                 return _AiohttpHlsOutcome(error="不支持嵌套 HLS 主清单", non_retryable=True)
-            variants = parse_hls_master_variants(m3u8_text, effective_url)
             requested = normalized_quality(quality)
             chosen = next((v for v in variants if not requested or str(v.height) == requested), None)
             if chosen is None:
@@ -494,27 +533,8 @@ async def _download_hls_aiohttp(
         break
 
     assert playlist is not None
-    if playlist.encrypted_method:
-        return _AiohttpHlsOutcome(error=f"暂不支持加密 HLS 流 ({playlist.encrypted_method})", non_retryable=True)
-    if playlist.has_separate_media:
-        return _AiohttpHlsOutcome(error="暂不支持音视频分离的 HLS 流", non_retryable=True)
-    if playlist.has_byterange or playlist.has_map_byterange:
-        return _AiohttpHlsOutcome(error="暂不支持 BYTERANGE 分片 HLS 流", non_retryable=True)
-    if playlist.has_multiple_maps:
-        return _AiohttpHlsOutcome(error="暂不支持多段初始化头 HLS 流", non_retryable=True)
-    if not playlist.is_endlist:
-        return _AiohttpHlsOutcome(error="暂不支持非点播或缺少结束标记的 HLS 流", non_retryable=True)
-    if not playlist.segment_urls:
-        return _AiohttpHlsOutcome(error="HLS 播放清单中未找到分片地址")
-
     # 2. Initialize or resume single sequential stream.part
     total_segments = len(playlist.segment_urls)
-    # Signatures and CDN hosts can change while the underlying sequence stays intact.
-    fingerprint = hashlib.sha256()
-    fingerprint.update(_playlist_resource(playlist.init_url or "").encode())
-    for url, duration in zip(playlist.segment_urls, playlist.segment_durations, strict=True):
-        fingerprint.update(f"\n{_playlist_resource(url)}\t{duration}".encode())
-    playlist_id = fingerprint.hexdigest()
     norm_q = normalized_quality(quality)
     stream_part = hls_dir / "stream.part"
     final_stream = hls_dir / "stream.mp4"
@@ -523,7 +543,7 @@ async def _download_hls_aiohttp(
     init_written = False
     reused = False
 
-    old_meta = _read_hls_manifest(hls_dir)
+    old_meta = await asyncio.to_thread(_read_hls_manifest, hls_dir)
     same_playlist = (
         old_meta is not None
         and old_meta.get("engine") == _AIOHTTP_ENGINE_NAME
@@ -556,9 +576,7 @@ async def _download_hls_aiohttp(
             reused = False
 
     if not reused:
-        if hls_dir.is_dir():
-            shutil.rmtree(hls_dir, ignore_errors=True)
-        hls_dir.mkdir(parents=True, exist_ok=True)
+        await _write_in_thread(_recreate_hls_dir, hls_dir)
         completed_segments = 0
         stream_bytes = 0
         init_written = False
@@ -578,7 +596,17 @@ async def _download_hls_aiohttp(
             "stream_bytes": stream_bytes,
         }
 
-    _write_hls_manifest_atomic(hls_dir, _build_meta())
+    last_saved: Optional[Dict[str, Any]] = None
+
+    async def _save_manifest() -> None:
+        nonlocal last_saved
+        # _build_meta returns a fresh snapshot of scalars, never the live buffers.
+        snapshot = _build_meta()
+        if snapshot != last_saved:
+            await _write_in_thread(_write_hls_manifest_atomic, hls_dir, snapshot)
+            last_saved = snapshot
+
+    await _save_manifest()
 
     # 3. Real-time progress & rolling 2s speed tracker
     seg_durations = playlist.segment_durations
@@ -783,7 +811,7 @@ async def _download_hls_aiohttp(
                         result = None
                         budget.release(reserved)
                     if spill:
-                        spill.unlink(missing_ok=True)
+                        await _write_in_thread(spill.unlink, missing_ok=True)
                     if received:
                         async with window_cv:
                             in_flight_bytes -= received
@@ -828,7 +856,7 @@ async def _download_hls_aiohttp(
             in_flight_bytes = max(0, in_flight_bytes - init_bytes)
             stream_bytes += init_bytes
             init_written = True
-            _write_hls_manifest_atomic(hls_dir, _build_meta())
+            await _save_manifest()
 
         remaining_segments = total_segments - completed_segments
         if remaining_segments > 0:
@@ -959,7 +987,7 @@ async def _download_hls_aiohttp(
                         window_cv.notify_all()
 
                     if need_manifest:
-                        _write_hls_manifest_atomic(hls_dir, _build_meta())
+                        await _save_manifest()
                         last_manifest_seg = completed_segments
                         last_manifest_at = now
 
@@ -981,7 +1009,7 @@ async def _download_hls_aiohttp(
                 await asyncio.gather(*tasks, return_exceptions=True)
 
             await _write_in_thread(fh.flush)
-            _write_hls_manifest_atomic(hls_dir, _build_meta())
+            await _save_manifest()
 
             if stop.is_set():
                 return _AiohttpHlsOutcome(cancelled=True)
@@ -990,15 +1018,16 @@ async def _download_hls_aiohttp(
             if completed_segments < total_segments:
                 return _AiohttpHlsOutcome(error="HLS 分片未能全部完成")
 
-        await _write_in_thread(fh.flush)
-        _write_hls_manifest_atomic(hls_dir, _build_meta())
+        else:
+            await _write_in_thread(fh.flush)
+            await _save_manifest()
     finally:
         for segment in ready_buffers.values():
             _release_segment(segment)
         ready_buffers.clear()
         with contextlib.suppress(OSError):
             fh.close()
-        _remove_spilled_segments(hls_dir)
+        await _write_in_thread(_remove_spilled_segments, hls_dir)
 
     if stop.is_set():
         return _AiohttpHlsOutcome(cancelled=True)
@@ -1096,11 +1125,13 @@ async def download_hls_to_mp4(
         else:
             on_progress(dl_bytes, tot_bytes, speed_bps)
 
-    def incomplete(error: str, *, cancelled: bool = False, disk_wait_bytes: int = 0) -> DownloadOutcome:
-        size = _media_dir_size(hls_dir)
+    async def incomplete(
+        error: str, *, cancelled: bool = False, disk_wait_bytes: int = 0, retryable: bool = True,
+    ) -> DownloadOutcome:
+        size = await asyncio.to_thread(_media_dir_size, hls_dir)
         if size <= 0 and hls_dir.is_dir():
             with contextlib.suppress(OSError):
-                shutil.rmtree(hls_dir, ignore_errors=True)
+                await _write_in_thread(shutil.rmtree, hls_dir, ignore_errors=True)
         return DownloadOutcome(
             success=False,
             cancelled=cancelled,
@@ -1110,6 +1141,7 @@ async def download_hls_to_mp4(
             download_url=url,
             error=error,
             disk_wait_bytes=max(0, int(disk_wait_bytes)),
+            retryable=retryable,
         )
 
     async def refresh_playlist_url() -> bool:
@@ -1147,9 +1179,8 @@ async def download_hls_to_mp4(
     try:
         if stop.is_set():
             raise StopRequested
-        download_dir.mkdir(parents=True, exist_ok=True)
-        temp_dir.mkdir(parents=True, exist_ok=True)
-        _remove_spilled_segments(hls_dir)
+        await _write_in_thread(download_dir.mkdir, parents=True, exist_ok=True)
+        await _write_in_thread(temp_dir.mkdir, parents=True, exist_ok=True)
 
         for attempt in range(attempts):
             if stop.is_set():
@@ -1194,7 +1225,7 @@ async def download_hls_to_mp4(
                     else:
                         last_error = aio_res.error or "HLS 分片下载失败"
                         if aio_res.non_retryable:
-                            return incomplete(last_error)
+                            return await incomplete(last_error, retryable=False)
                         if aio_res.expired_code is not None and attempt < attempts - 1:
                             emit(
                                 "INFO",
@@ -1212,7 +1243,7 @@ async def download_hls_to_mp4(
                     emit_progress(raw_size, raw_size, 0.0, "remuxing")
 
                     remuxed_mp4 = hls_dir / "remuxed.mp4"
-                    remuxed_mp4.unlink(missing_ok=True)
+                    await _write_in_thread(remuxed_mp4.unlink, missing_ok=True)
                     try:
                         # Reserve room for the new faststart MP4 after removing the old draft.
                         with disk.reserve(raw_size):
@@ -1249,10 +1280,10 @@ async def download_hls_to_mp4(
                                     os.replace(remuxed_mp4, final)
                     finally:
                         with contextlib.suppress(OSError):
-                            remuxed_mp4.unlink(missing_ok=True)
+                            await _write_in_thread(remuxed_mp4.unlink, missing_ok=True)
 
                     if not should_retry:
-                        shutil.rmtree(hls_dir, ignore_errors=True)
+                        await _write_in_thread(shutil.rmtree, hls_dir, ignore_errors=True)
                         return DownloadOutcome(
                             success=True,
                             local_path=final,
@@ -1262,9 +1293,9 @@ async def download_hls_to_mp4(
                         )
 
             except _DiskSpaceError as err:
-                return incomplete(str(err), disk_wait_bytes=err.required_bytes)
+                return await incomplete(str(err), disk_wait_bytes=err.required_bytes)
             except ValueError as err:
-                return incomplete(str(err))
+                return await incomplete(str(err))
 
             if attempt < attempts - 1:
                 if last_progress[2] > 0.0 or last_progress[3] != "downloading":
@@ -1275,9 +1306,9 @@ async def download_hls_to_mp4(
                     stop,
                 )
     except StopRequested:
-        return incomplete("已取消", cancelled=True)
+        return await incomplete("已取消", cancelled=True)
     except OSError as err:
-        return incomplete(f"文件读写失败: {err.strerror or type(err).__name__}")
+        return await incomplete(f"文件读写失败: {err.strerror or type(err).__name__}")
     finally:
         progress_closed = True
-    return incomplete(last_error)
+    return await incomplete(last_error)

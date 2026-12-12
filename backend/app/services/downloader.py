@@ -64,6 +64,7 @@ class DownloadOutcome:
     download_url: str = ""
     error: str = ""
     disk_wait_bytes: int = 0
+    retryable: bool = True
 
 
 class _RangeMismatch(Exception):
@@ -332,6 +333,22 @@ def _write_checkpoint(path: Path, checkpoint: DownloadCheckpoint) -> None:
     write_atomic_json(_checkpoint_path(path), {"version": 1, **data})
 
 
+async def _save_checkpoint(path: Path, checkpoint: DownloadCheckpoint) -> None:
+    ranges = checkpoint.completed_ranges
+    if ranges is not None:
+        checkpoint = replace(checkpoint, completed_ranges=[pair.copy() for pair in ranges[:_MAX_CHECKPOINT_RANGES]])
+    await _await_file_io(asyncio.create_task(asyncio.to_thread(_write_checkpoint, path, checkpoint)))
+
+
+def _cleanup_download_parts(part: Path, stale_parts: Set[Path]) -> None:
+    with contextlib.suppress(OSError):
+        remove_download_checkpoint(part)
+    for stale in stale_parts:
+        with contextlib.suppress(OSError):
+            stale.unlink(missing_ok=True)
+            remove_download_checkpoint(stale)
+
+
 def _size(path: Path) -> int:
     try:
         return path.stat().st_size
@@ -435,6 +452,7 @@ async def _stream_mp4_body(
     *,
     overlap: bool,
     chunk_size: Optional[int] = None,
+    initial_checkpoint: Optional[tuple[Path, DownloadCheckpoint]] = None,
 ) -> int:
     received = 0
     pending: Optional[asyncio.Task[None]] = None
@@ -484,6 +502,11 @@ async def _stream_mp4_body(
                 raise StopRequested
             if not chunk:
                 continue
+            if initial_checkpoint is not None:
+                # Drain the already-buffered prefix before yielding to disk I/O. A
+                # connection reset can otherwise hide those bytes from aiohttp.
+                await _save_checkpoint(*initial_checkpoint)
+                initial_checkpoint = None
             n = len(chunk)
             if expected is not None and received + n > expected:
                 if filled:
@@ -766,6 +789,7 @@ async def download_mp4_with_resume(
     ) -> None:
         requests = _missing_ranges(checkpoint.total, completed.copy())
         last_checkpoint = time.monotonic()
+        checkpoint_lock = asyncio.Lock()
 
         async def worker() -> None:
             nonlocal last_checkpoint
@@ -795,9 +819,10 @@ async def download_mp4_with_resume(
                                 raise _RetrySingleStream(str(err)) from err
                     _add_completed_range(completed, start, end)
                     now = time.monotonic()
-                    if now - last_checkpoint >= _CHECKPOINT_WRITE_INTERVAL:
-                        _write_checkpoint(part, checkpoint)
-                        last_checkpoint = now
+                    if now - last_checkpoint >= _CHECKPOINT_WRITE_INTERVAL and not checkpoint_lock.locked():
+                        async with checkpoint_lock:
+                            last_checkpoint = now
+                            await _save_checkpoint(part, checkpoint)
 
         if completed == [[0, checkpoint.total]]:
             return
@@ -809,7 +834,7 @@ async def download_mp4_with_resume(
                 if not task.done():
                     task.cancel()
             await asyncio.gather(*workers, return_exceptions=True)
-            _write_checkpoint(part, checkpoint)
+            await _save_checkpoint(part, checkpoint)
         if completed != [[0, checkpoint.total]]:
             raise aiohttp.ClientPayloadError("并行下载仍有未完成的字节区间")
 
@@ -910,8 +935,9 @@ async def download_mp4_with_resume(
                         mode = "r+b"
                     with open(part, mode, buffering=0) as fp:
                         # Truncate any previous entity before publishing the new validator.
+                        initial_checkpoint = None
                         if ranged_checkpoint or mode == "wb" or renewed:
-                            _write_checkpoint(part, ranged_checkpoint or DownloadCheckpoint(
+                            initial_checkpoint = (part, ranged_checkpoint or DownloadCheckpoint(
                                 viewkey, current_quality, request_fingerprint, resolved, etag, total,
                             ))
                         validated_response_url = response_url
@@ -920,6 +946,7 @@ async def download_mp4_with_resume(
                         try:
                             received = await _stream_mp4_body(
                                 response, fp, expected, prepare_write, advance, stop, overlap=ranged_checkpoint is None,
+                                initial_checkpoint=initial_checkpoint,
                             )
                         except _RangeMismatch as err:
                             if bounded:
@@ -928,7 +955,7 @@ async def download_mp4_with_resume(
                     size = write_from + received
                     if ranged_checkpoint:
                         _add_completed_range(completed, write_from, size)
-                        _write_checkpoint(part, ranged_checkpoint)
+                        await _save_checkpoint(part, ranged_checkpoint)
 
             if ranged_checkpoint is not None:
                 await receive_remaining_ranges(ranged_checkpoint, completed, prepare_write, advance)
@@ -982,12 +1009,10 @@ async def download_mp4_with_resume(
                                 final = download_dir / f"{stem}.{suffix}.mp4"
                                 suffix += 1
                         os.replace(part, final)
-                        with contextlib.suppress(OSError):
-                            remove_download_checkpoint(part)
-                        for stale in (owned_parts | superseded_parts) - {part}:
-                            with contextlib.suppress(OSError):
-                                stale.unlink(missing_ok=True)
-                                remove_download_checkpoint(stale)
+                        stale_parts = (owned_parts | superseded_parts) - {part}
+                        await _await_file_io(asyncio.create_task(asyncio.to_thread(
+                            _cleanup_download_parts, part, stale_parts,
+                        )))
                         return DownloadOutcome(success=True, local_path=final, file_size=size,
                                                quality=current_quality, download_url=url)
                     last_error = "文件未通过完整性校验（大小或 MP4 结构不完整）"

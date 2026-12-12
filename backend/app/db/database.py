@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Iterable, Optional, TypeVar
 
@@ -44,9 +44,11 @@ class Database:
         self.db_path = db_path
         self._conn: Optional[aiosqlite.Connection] = None
         self._read_conn: Optional[aiosqlite.Connection] = None
+        self._history_read_conn: Optional[aiosqlite.Connection] = None
         self._write_lock = asyncio.Lock()
         self._read_lock = asyncio.Lock()
-        self._read_owner: Optional[asyncio.Task] = None
+        self._history_read_lock = asyncio.Lock()
+        self._read_owners: dict[asyncio.Lock, Optional[asyncio.Task]] = {}
         self._video_meta_version = 0
 
     @property
@@ -74,17 +76,25 @@ class Database:
                 pass
             await self._run_migrations()
             if str(self.db_path) != ":memory:":
-                read_conn = await aiosqlite.connect(str(self.db_path), timeout=30.0, isolation_level=None)
-                read_conn.row_factory = aiosqlite.Row
-                for pragma in ("query_only=ON", "busy_timeout=10000", "journal_size_limit=16777216"):
-                    async with read_conn.execute(f"PRAGMA {pragma}"):
-                        pass
-                self._read_conn = read_conn
+                self._read_conn = await self._open_reader()
+                self._history_read_conn = await self._open_reader()
             else:
                 self._read_conn = self._conn
                 self._read_lock = self._write_lock
         except BaseException:
             await self.close()
+            raise
+
+    async def _open_reader(self) -> aiosqlite.Connection:
+        conn = await aiosqlite.connect(str(self.db_path), timeout=30.0, isolation_level=None)
+        try:
+            conn.row_factory = aiosqlite.Row
+            for pragma in ("query_only=ON", "busy_timeout=10000", "journal_size_limit=16777216"):
+                async with conn.execute(f"PRAGMA {pragma}"):
+                    pass
+            return conn
+        except BaseException:
+            await conn.close()
             raise
 
     async def _get_user_version(self) -> int:
@@ -119,11 +129,16 @@ class Database:
         return await self._get_user_version()
 
     async def close(self) -> None:
+        history_conn, self._history_read_conn = self._history_read_conn, None
         read_conn, self._read_conn = self._read_conn, None
         write_conn, self._conn = self._conn, None
         try:
-            if read_conn is not None and read_conn is not write_conn:
-                await read_conn.close()
+            try:
+                if history_conn is not None:
+                    await history_conn.close()
+            finally:
+                if read_conn is not None and read_conn is not write_conn:
+                    await read_conn.close()
         finally:
             if write_conn is not None:
                 await write_conn.close()
@@ -147,6 +162,10 @@ class Database:
         if self._read_conn is not None and self._read_conn is not self._conn:
             async with self._read_lock:
                 async with self.read_conn.execute("PRAGMA shrink_memory"):
+                    pass
+        if self._history_read_conn is not None:
+            async with self._history_read_lock:
+                async with self._history_read_conn.execute("PRAGMA shrink_memory"):
                     pass
 
     async def fetch_one(
@@ -201,15 +220,21 @@ class Database:
             async with conn.executemany(sql, (tuple(p) for p in param_seq)):
                 pass
 
+    def history_read(self) -> AbstractAsyncContextManager[aiosqlite.Connection]:
+        return self.read(history=True)
+
     @asynccontextmanager
-    async def read(self) -> AsyncIterator[aiosqlite.Connection]:
+    async def read(self, *, history: bool = False) -> AsyncIterator[aiosqlite.Connection]:
+        if history and self._history_read_conn is not None:
+            lock, conn = self._history_read_lock, self._history_read_conn
+        else:
+            lock, conn = self._read_lock, self.read_conn
         owner = asyncio.current_task()
-        if owner is not None and self._read_owner is owner:
-            yield self.read_conn
+        if owner is not None and self._read_owners.get(lock) is owner:
+            yield conn
             return
-        async with self._read_lock:
-            conn = self.read_conn
-            self._read_owner = owner
+        async with lock:
+            self._read_owners[lock] = owner
             try:
                 if conn is self.conn or conn.isolation_level is not None:
                     yield conn
@@ -224,13 +249,15 @@ class Database:
                     finally:
                         await _settle_sql(conn.rollback())
             finally:
-                self._read_owner = None
+                self._read_owners.pop(lock, None)
 
     @asynccontextmanager
-    async def transaction(self, *, touches_video_meta: bool = True) -> AsyncIterator[aiosqlite.Connection]:
+    async def transaction(
+        self, *, touches_video_meta: bool = True, deferred: bool = False,
+    ) -> AsyncIterator[aiosqlite.Connection]:
         async with self._write_lock:
             try:
-                async with self.conn.execute("BEGIN IMMEDIATE"):
+                async with self.conn.execute("BEGIN DEFERRED" if deferred else "BEGIN IMMEDIATE"):
                     pass
                 yield self.conn
                 await _settle_sql(self.conn.commit())

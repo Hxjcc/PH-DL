@@ -122,7 +122,8 @@ const isCancelling = computed(() => isActive.value && store.isJobCancelling(prop
 const tracksLiveProgress = computed(() => props.routeActive && !isCancelling.value && ['scanning', 'running'].includes(props.job.status))
 const items = computed(() => store.jobItems[props.job.id] || [])
 const itemMeta = computed(() => store.jobItemMeta[props.job.id] || null)
-const shouldPaginate = computed(() => Number(props.job.total_items || 0) > JOB_PAGINATION_THRESHOLD)
+const shouldPaginate = computed(() => props.job.status === 'scanning' || itemMeta.value?.paginated ||
+  Number(props.job.total_items || 0) > JOB_PAGINATION_THRESHOLD)
 const isPaginated = computed(() => Boolean(itemMeta.value?.paginated))
 const totalAllItems = computed(() => (itemMeta.value ? itemMeta.value.total_all : items.value.length))
 const statusMeta = computed(() => jobStatusMeta(isCancelling.value ? 'cancelling' : props.job.status))
@@ -759,7 +760,7 @@ async function downloadExportTxt() {
   if (busyAction.value || !hasExportText.value) return
   busyAction.value = true
   try {
-    const job = props.job.export_text ? props.job : (await api.getJob(props.job.id, { page: 1, page_size: 1 })).job
+    const job = props.job.export_text ? props.job : (await api.getJob(props.job.id, { page: 1, page_size: 1, include_export: true })).job
     const text = job.export_text
     if (!text) {
       store.notify('没有可导出的页面链接。', 'info')

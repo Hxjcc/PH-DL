@@ -15,7 +15,7 @@ import urllib.parse
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 import aiohttp
 
@@ -1226,6 +1226,7 @@ class TaskManager:
             memory_bytes=detected_memory_bytes,
         )
         upload_session_cache = UploadSessionCache(
+            cancel_event=ctx.cancel_event,
             budget=UploadBudget(
                 max(upload_worker_count, settings.rclone_transfers),
                 max_bytes=upload_budget_bytes,
@@ -1255,6 +1256,20 @@ class TaskManager:
                     job_id=job_id,
                 )
         scheduler.emit_status(force=True)
+
+        refresh_lock = asyncio.Lock()
+        last_refresh_at = 0.0
+
+        async def _refresh_job_progress(force: bool = False) -> None:
+            nonlocal last_refresh_at
+            async with refresh_lock:
+                now = time.monotonic()
+                if not force and (ctx.cancel_event.is_set() or now - last_refresh_at < 0.25):
+                    return
+                last_refresh_at = now
+                refreshed = await self.repo.recalculate_job_counts(job_id, only_changed=True)
+                if refreshed and not ctx.cancel_event.is_set():
+                    self.events.broadcast("job_updated", refreshed)
 
         def _emit_item_updated(item: Optional[Dict[str, Any]]) -> None:
             if item and not ctx.cancel_event.is_set():
@@ -1290,30 +1305,6 @@ class TaskManager:
             chunk_bytes = sum(e.file_size for e in chunk)
             primary_remote = (settings.rclone_remote or "pikpak").strip().rstrip(":")
             remote_chain = configured_remote_chain or self._effective_rclone_chain(settings)
-
-            for entry in chunk:
-                if ctx.cancel_event.is_set():
-                    await _mark_entries_cancelled(chunk)
-                    await scheduler.on_upload_discarded(len(chunk), chunk_bytes)
-                    return
-                it = await self.repo.update_job_item(entry.item_id, status="uploading")
-                if ctx.cancel_event.is_set():
-                    continue
-                _emit_item_updated(it)
-                self.events.emit_item_progress(
-                    job_id,
-                    entry.item_id,
-                    0,
-                    entry.file_size,
-                    0.0,
-                    phase="uploading",
-                )
-
-            remote_names_map: Dict[str, str] = {}
-            for entry in chunk:
-                dated_name = format_remote_video_filename(entry.local_path.name, entry.published_at)
-                if dated_name and dated_name != entry.local_path.name:
-                    remote_names_map[entry.viewkey] = dated_name
 
             active_upload_started: Optional[float] = None
             entry_started_at: Dict[str, float] = {}
@@ -1363,6 +1354,29 @@ class TaskManager:
 
             await scheduler.on_upload_started()
             try:
+                for entry in chunk:
+                    if ctx.cancel_event.is_set():
+                        await _mark_entries_cancelled(chunk)
+                        return
+                    it = await self.repo.update_job_item(entry.item_id, status="uploading")
+                    if ctx.cancel_event.is_set():
+                        continue
+                    _emit_item_updated(it)
+                    self.events.emit_item_progress(
+                        job_id,
+                        entry.item_id,
+                        0,
+                        entry.file_size,
+                        0.0,
+                        phase="uploading",
+                    )
+
+                remote_names_map: Dict[str, str] = {}
+                for entry in chunk:
+                    dated_name = format_remote_video_filename(entry.local_path.name, entry.published_at)
+                    if dated_name and dated_name != entry.local_path.name:
+                        remote_names_map[entry.viewkey] = dated_name
+
                 remaining_entries: List[UploadQueuedItem] = list(chunk)
                 tried_remotes: Set[str] = set()
 
@@ -1470,10 +1484,7 @@ class TaskManager:
                                 released_bytes += entry.file_size
                         if streamed:
                             await scheduler.on_upload_item_released(entry.file_size)
-                            if not ctx.cancel_event.is_set():
-                                refreshed_live = await self.repo.recalculate_job_counts(job_id)
-                                if refreshed_live and not ctx.cancel_event.is_set():
-                                    self.events.broadcast("job_updated", refreshed_live)
+                            await _refresh_job_progress()
                         cleanup_note = "，已删除本地文件" if removed_local else "，保留本地副本"
                         item_elapsed = max(
                             0.0,
@@ -1641,10 +1652,7 @@ class TaskManager:
                     max(0, chunk_bytes - released_bytes),
                 )
 
-            if not ctx.cancel_event.is_set():
-                refreshed = await self.repo.recalculate_job_counts(job_id)
-                if refreshed and not ctx.cancel_event.is_set():
-                    self.events.broadcast("job_updated", refreshed)
+            await _refresh_job_progress()
 
         async def _upload_worker() -> None:
             try:
@@ -1684,11 +1692,17 @@ class TaskManager:
                 published_at=(published_at or "").strip(),
                 site=normalize_site(site),
             )
-            if not ctx.cancel_event.is_set():
-                await scheduler.on_upload_queued(size)
-                if await upload_pool.put(entry, cancel_event=ctx.cancel_event):
-                    return
-                await scheduler.on_upload_discarded(1, size)
+            if await scheduler.acquire_pending_capacity(
+                ctx.cancel_event, upload_pool.request_flush_nowait, size_bytes=size,
+            ):
+                enqueued = False
+                try:
+                    enqueued = await upload_pool.put(entry, cancel_event=ctx.cancel_event)
+                    if enqueued:
+                        return
+                finally:
+                    if not enqueued:
+                        await scheduler.on_upload_discarded(1, size)
             await _mark_entries_cancelled([entry])
 
         upload_tasks: List[asyncio.Task] = []
@@ -1698,8 +1712,6 @@ class TaskManager:
                 for idx in range(upload_worker_count)
             ]
 
-        failed_item_ids_pass1: List[int] = []
-
         async def _download_items_pass(
             target_item_ids: List[int],
             pass_num: int,
@@ -1708,23 +1720,6 @@ class TaskManager:
             pass_failed: List[int] = []
             if ctx.cancel_event.is_set():
                 return pass_failed
-            refresh_lock = asyncio.Lock()
-            last_refresh_at = 0.0
-
-            async def _refresh_job_progress(force: bool = False) -> None:
-                nonlocal last_refresh_at
-                if ctx.cancel_event.is_set():
-                    return
-                async with refresh_lock:
-                    if ctx.cancel_event.is_set():
-                        return
-                    now = time.monotonic()
-                    if not force and (now - last_refresh_at) < 0.25:
-                        return
-                    last_refresh_at = now
-                    refreshed = await self.repo.recalculate_job_counts(job_id)
-                    if refreshed and not ctx.cancel_event.is_set():
-                        self.events.broadcast("job_updated", refreshed)
 
             def _cleanup_stale_temp_path(partial_path: Path) -> bool:
                 if partial_path.name.endswith(".mp4.tmp") and partial_path.is_file():
@@ -1741,11 +1736,12 @@ class TaskManager:
             active_target_ids = list(target_item_ids)
             active_parse_specs: Dict[int, _PendingParseSpec] = dict(pass_parse_specs) if pass_parse_specs else {}
 
-            if not redownload and not require_detail_for_skipped and active_target_ids and not ctx.cancel_event.is_set():
-                items_by_id = await self.repo.get_job_items_by_ids(active_target_ids)
+            async def _filter_download_items(ids: List[int]) -> List[int]:
+                # Release the complete item and ledger rows before the long-lived download phase.
+                items_by_id = await self.repo.get_job_items_by_ids(ids)
                 candidate_vkeys: List[str] = []
                 item_vkey_map: Dict[int, str] = {}
-                for iid in active_target_ids:
+                for iid in ids:
                     row = items_by_id.get(iid)
                     if not row:
                         continue
@@ -1768,9 +1764,9 @@ class TaskManager:
                 cleaned_temp_names: List[str] = []
                 remaining_ids: List[int] = []
 
-                for iid in active_target_ids:
+                for iid in ids:
                     if ctx.cancel_event.is_set():
-                        return pass_failed
+                        return []
                     row = items_by_id.get(iid)
                     vk = item_vkey_map.get(iid, "")
                     ledger = ledgers_by_vkey.get(vk) if vk else None
@@ -1829,9 +1825,13 @@ class TaskManager:
                     self.events.broadcast("job_items_changed", {"job_id": job_id})
                     if cleaned_temp_names:
                         self.events.broadcast("overview_changed", {})
-                    await _refresh_job_progress(force=True)
-                active_target_ids = remaining_ids
+                    await _refresh_job_progress()
+                return remaining_ids
+
+            if not redownload and not require_detail_for_skipped and active_target_ids:
+                active_target_ids = await _filter_download_items(active_target_ids)
                 if not active_target_ids:
+                    await _refresh_job_progress(force=True)
                     return pass_failed
 
             read_timeout = max(10.0, min(float(settings.request_timeout or 30.0), 30.0))
@@ -1998,8 +1998,12 @@ class TaskManager:
 
                     handoff_slot_to_upload = False
                     while True:
+                        use_hls = is_hls_url(item["download_url"]) or (
+                            partial_path is not None and partial_path.name.endswith(".hls")
+                        )
                         ok_slot, slot_err = await scheduler.acquire_download_slot(
                             will_upload=will_upload,
+                            is_hls=use_hls,
                             required_bytes=required_bytes,
                             cancel_event=ctx.cancel_event,
                             on_wait=lambda msg: self.events.emit_log("INFO", msg, job_id=job_id),
@@ -2037,10 +2041,6 @@ class TaskManager:
                             if ctx.cancel_event.is_set():
                                 return
                             _emit_item_updated(it)
-
-                            use_hls = is_hls_url(item["download_url"]) or (
-                                partial_path is not None and partial_path.name.endswith(".hls")
-                            )
 
                             async def _drain_item_status_updates() -> None:
                                 nonlocal pending_status_update
@@ -2226,7 +2226,11 @@ class TaskManager:
                             error_message=outcome.error or "下载失败",
                         )
                         _emit_item_updated(it)
-                        if not (outcome.error or "").startswith(("磁盘", "写入", "单文件")):
+                        if (
+                            pass_num == 1 and allow_reparse_retry and item.get("page_url")
+                            and getattr(outcome, "retryable", True)
+                            and not (outcome.error or "").startswith(("磁盘", "写入", "单文件"))
+                        ):
                             pass_failed.append(item_id)
                         else:
                             _record_failed_url(uploader_folder, item["page_url"])
@@ -2401,7 +2405,7 @@ class TaskManager:
                                                 _emit_item_updated(it)
                                                 continue
 
-                                            if on_detail_parsed is not None and (not detail.error or detail.filtered_out):
+                                            if pass_num == 1 and on_detail_parsed is not None and (not detail.error or detail.filtered_out):
                                                 try:
                                                     await on_detail_parsed(detail)
                                                 except Exception as link_err:
@@ -2473,7 +2477,11 @@ class TaskManager:
                                                 "referer_url": detail.referer_url,
                                                 "quality": detail.quality,
                                             }
-                                            if detail.title:
+                                            if pass_num == 2:
+                                                # A fresh signed URL must not change the original item's identity or folder.
+                                                for key in ("viewkey", "uploader", "target_type"):
+                                                    patch.pop(key)
+                                            elif detail.title:
                                                 patch["title"] = detail.title
                                             if detail.published_at:
                                                 patch["published_at"] = detail.published_at
@@ -2548,95 +2556,24 @@ class TaskManager:
         try:
             failed_item_ids_pass1 = await _download_items_pass(item_ids, pass_num=1, pass_parse_specs=parse_specs)
 
-            # One automatic re-parse & retry pass for failed downloads
-            final_failed_ids = list(failed_item_ids_pass1)
-            if allow_reparse_retry and failed_item_ids_pass1 and not ctx.cancel_event.is_set():
+            if failed_item_ids_pass1 and not ctx.cancel_event.is_set():
                 self.events.emit_log(
                     "INFO",
                     f"首轮有 {len(failed_item_ids_pass1)} 个下载失败，自动重新解析直链并重试...",
                     job_id=job_id,
                 )
-                retry_candidates: List[Tuple[int, str, str]] = []
-                for fid in failed_item_ids_pass1:
-                    if ctx.cancel_event.is_set():
-                        break
-                    row = await self.repo.get_job_item(fid)
-                    if row and row.get("page_url"):
-                        r_site = normalize_site(
-                            row.get("site") or ("xhamster" if is_xhamster_url(row.get("page_url")) else "pornhub")
-                        )
-                        retry_candidates.append((fid, row["page_url"], r_site))
-
-                if retry_candidates:
-                    grouped_candidates: Dict[Tuple[str, Optional[Tuple[str, ...]]], List[Tuple[int, str]]] = defaultdict(list)
-                    for fid, purl, r_site in retry_candidates:
-                        q_set = _resolve_item_qualities(fid)
-                        q_key = tuple(sorted(q_set)) if q_set else None
-                        grouped_candidates[(r_site, q_key)].append((fid, purl))
-
-                    by_url: Dict[str, VideoDetail] = {}
-                    for (grp_site, q_key), group_rows in grouped_candidates.items():
-                        if ctx.cancel_event.is_set():
-                            break
-                        reparsed = await fetch_video_details_batch(
-                            self._ctx_for_site(ctx, grp_site),
-                            [(u, 0, idx + 1) for idx, (_, u) in enumerate(group_rows)],
-                            settings.selectors,
-                            concurrency=settings.max_concurrent_video_details,
-                            preferred_qualities=set(q_key) if q_key else None,
-                            xh_preferred_codec=settings.xh_preferred_codec,
-                            timeout=settings.request_timeout,
-                        )
-                        for d in reparsed:
-                            by_url[d.page_url] = d
-
-                    ready_for_pass2: List[int] = []
-                    unresolved_ids: List[int] = []
-                    for fid, purl, _ in retry_candidates:
-                        if ctx.cancel_event.is_set():
-                            break
-                        d = by_url.get(purl)
-                        if d and d.filtered_out:
-                            it = await self.repo.update_job_item(
-                                fid,
-                                status="skipped",
-                                error_message=d.error or "不符合画质或关键词筛选，跳过",
-                            )
-                            _emit_item_updated(it)
-                            continue
-                        if d and d.download_url:
-                            patch: Dict[str, Any] = {
-                                "download_url": d.download_url,
-                                "referer_url": d.referer_url,
-                                "quality": d.quality,
-                            }
-                            if d.published_at:
-                                patch["published_at"] = d.published_at
-                            if d.duration_seconds > 0:
-                                patch["duration_seconds"] = d.duration_seconds
-                            await self.repo.update_job_item(fid, **patch)
-                            ready_for_pass2.append(fid)
-                        else:
-                            unresolved_ids.append(fid)
-
-                    pass2_failed = await _download_items_pass(ready_for_pass2, pass_num=2) if ready_for_pass2 else []
-                    final_failed_ids = unresolved_ids + pass2_failed
-
-            for fid in final_failed_ids:
-                if ctx.cancel_event.is_set():
-                    break
-                row = await self.repo.get_job_item(fid)
-                if row and row.get("page_url"):
-                    row_site = normalize_site(
-                        row.get("site") or ("xhamster" if is_xhamster_url(row.get("page_url")) else "pornhub")
+                failed_rows = await self.repo.get_job_items_by_ids(failed_item_ids_pass1)
+                retry_specs = {
+                    fid: _PendingParseSpec(
+                        item_id=fid, page_url=row["page_url"], page_num=0, item_num=index,
+                        default_uploader=row["uploader"], default_type=row["target_type"], site=_item_site(row),
                     )
-                    folder = _target_folder_name(
-                        row.get("uploader"),
-                        row.get("target_type") or "model",
-                        site=row_site,
-                        page_url=row.get("page_url"),
-                    )
-                    _record_failed_url(folder, row["page_url"])
+                    for index, fid in enumerate(failed_item_ids_pass1, 1)
+                    if (row := failed_rows.get(fid)) and row.get("page_url")
+                }
+                del failed_rows
+                if retry_specs:
+                    await _download_items_pass(list(retry_specs), pass_num=2, pass_parse_specs=retry_specs)
         except BaseException:
             ctx.cancel_event.set()
             raise
@@ -2648,11 +2585,20 @@ class TaskManager:
                     if not ctx.cancel_event.is_set():
                         with contextlib.suppress(Exception):
                             await self._release_idle_http_sessions(ctx)
-                    upload_results = await asyncio.gather(*upload_tasks, return_exceptions=True)
+                    try:
+                        upload_results = await asyncio.gather(*upload_tasks, return_exceptions=True)
+                    except asyncio.CancelledError:
+                        ctx.cancel_event.set()
+                        raise
+                    finally:
+                        await upload_session_cache.drain_initializers()
                     leftovers = await upload_pool.drain_all()
                     if leftovers:
-                        await _mark_entries_cancelled(leftovers)
-                        await scheduler.on_upload_discarded(len(leftovers), sum(entry.file_size for entry in leftovers))
+                        try:
+                            await _mark_entries_cancelled(leftovers)
+                        finally:
+                            await scheduler.on_upload_discarded(len(leftovers), sum(entry.file_size for entry in leftovers))
+                    await _refresh_job_progress(force=True)
             finally:
                 if not ctx.cancel_event.is_set():
                     cancel_watcher.cancel()
@@ -4071,6 +4017,10 @@ class TaskManager:
             elif valid_new:
                 lines = [f"**{display}** 发现 {len(valid_new)} 个新视频："]
                 for i, d in enumerate(valid_new, start=1):
+                    if i % 64 == 0:
+                        await asyncio.sleep(0)
+                        if ctx.cancel_event.is_set():
+                            break
                     qual_tag = f" ({d.quality})" if d.quality else ""
                     lines.append(f"{i}. {d.title}{qual_tag} - {d.page_url}")
                     self.events.emit_log(
@@ -4306,52 +4256,77 @@ class TaskManager:
     ) -> None:
         limit = int(params.get("limit") or 0)
         resumed = params.get("resume_mode") == "enrich"
-        item_ids: Dict[str, int] = {}
+        site_filter = params.get("site") or ""
+        finished = 0
         if resumed:
             await self.repo.reconcile_metadata_job_items(job_id)
-            item_ids = {item["viewkey"]: int(item["id"]) for item in await self.repo.list_job_items(job_id)}
+            previous = await self.repo.recalculate_job_counts(job_id)
+            if previous:
+                finished = previous["done_items"] + previous["skipped_items"]
             self.events.broadcast("job_items_changed", {"job_id": job_id})
-        candidates = await self.repo.list_baseline_metadata_candidates(
-            limit=limit, site=params.get("site") or "", resume_job_id=job_id if resumed else None,
+        remaining = await self.repo.count_baseline_metadata_candidates(
+            site_filter, resume_job_id=job_id if resumed else None,
         )
-        if not candidates:
+        if limit > 0:
+            remaining = min(remaining, max(0, limit - finished))
+        if not remaining:
             self.events.emit_log("INFO", "没有需要补全元数据的基线视频。", job_id=job_id)
             return
 
+        total = finished + remaining
         self.events.emit_log(
-            "INFO",
-            f"开始补全 {len(candidates)} 条基线视频的画质和文件大小...",
-            job_id=job_id,
+            "INFO", f"开始补全 {remaining} 条基线视频的画质和文件大小...", job_id=job_id,
         )
+        created_job = await self.repo.update_job(job_id, status="running", total_items=total)
+        if created_job:
+            self.events.broadcast("job_updated", created_job)
+
         def _candidate_site(candidate: Dict[str, Any]) -> str:
             return normalize_site(
                 candidate.get("site")
                 or ("xhamster" if is_xhamster_url(candidate.get("video_page_url")) else "pornhub")
             )
 
-        item_specs = [
-            {
-                "site": _candidate_site(candidate),
-                "viewkey": candidate["viewkey"],
-                "title": candidate.get("title") or "",
-                "uploader": candidate.get("uploader") or "",
-                "target_type": candidate.get("target_type") or "model",
-                "page_url": candidate.get("video_page_url") or "",
-                "quality": candidate.get("quality") or "",
-                "status": "pending",
-            }
-            for candidate in candidates
-            if candidate["viewkey"] not in item_ids
-        ]
-        item_ids.update(
-            (row["viewkey"], int(row["id"])) for row in await self._add_job_items_batch(job_id, item_specs)
-        )
-        del item_specs
-
-        await self.repo.update_job(job_id, status="running")
-        created_job = await self.repo.recalculate_job_counts(job_id)
-        if created_job:
-            self.events.broadcast("job_updated", created_job)
+        async def _batches() -> AsyncIterator[Tuple[int, List[Dict[str, Any]], Dict[str, int]]]:
+            # Retry already-materialized items first. Separate cursors keep an
+            # older, not-yet-created row from being skipped after a later retry.
+            processed = 0
+            for existing in ((True, False) if resumed else (False,)):
+                cursor = None
+                while processed < remaining and not ctx.cancel_event.is_set():
+                    candidates = await self.repo.list_baseline_metadata_candidates(
+                        limit=min(300, remaining - processed), site=site_filter,
+                        resume_job_id=job_id if resumed else None, after=cursor, existing_only=existing,
+                    )
+                    if not candidates or ctx.cancel_event.is_set():
+                        break
+                    cursor = (candidates[-1]["created_at"], candidates[-1]["viewkey"])
+                    if existing:
+                        item_ids = {row["viewkey"]: int(row["item_id"]) for row in candidates}
+                    else:
+                        item_specs = [
+                            {
+                                "site": _candidate_site(candidate),
+                                "viewkey": candidate["viewkey"],
+                                "title": candidate.get("title") or "",
+                                "uploader": candidate.get("uploader") or "",
+                                "target_type": candidate.get("target_type") or "model",
+                                "page_url": candidate.get("video_page_url") or "",
+                                "quality": candidate.get("quality") or "",
+                                "status": "pending",
+                            }
+                            for candidate in candidates
+                        ]
+                        inserted = await self.repo.add_job_items_batch(job_id, item_specs, return_ids_only=True)
+                        item_ids = {row["viewkey"]: int(row["id"]) for row in inserted}
+                        del item_specs, inserted
+                        self.events.broadcast("job_items_changed", {"job_id": job_id})
+                    for offset in range(0, len(candidates), chunk_size):
+                        if ctx.cancel_event.is_set():
+                            return
+                        yield processed + offset, candidates[offset:offset + chunk_size], item_ids
+                    processed += len(candidates)
+                    del candidates, item_ids
 
         size_limit = max(1, min(20, settings.max_concurrent_video_details))
         size_sem = asyncio.Semaphore(size_limit)
@@ -4385,7 +4360,7 @@ class TaskManager:
                     return candidate, detail, None, True, False
                 return candidate, detail, size, False, False
 
-        chunk_size = max(20, min(60, int(settings.max_concurrent_video_details) * 2))
+        chunk_size = max(20, min(50, int(settings.max_concurrent_video_details) * 2))
         detail_failures = 0
         size_failures = 0
         completed_count = 0
@@ -4400,10 +4375,7 @@ class TaskManager:
         async with aiohttp.ClientSession(
             timeout=timeout, connector=connector, cookie_jar=aiohttp.DummyCookieJar(),
         ) as size_session:
-            for start in range(0, len(candidates), chunk_size):
-                if ctx.cancel_event.is_set():
-                    break
-                batch = candidates[start : start + chunk_size]
+            async for start, batch, item_ids in _batches():
                 by_site_batch: Dict[str, List[Tuple[str, int, int]]] = defaultdict(list)
                 for idx, candidate in enumerate(batch):
                     csite = _candidate_site(candidate)
@@ -4428,26 +4400,25 @@ class TaskManager:
                 }
 
                 ready: List[Tuple[Dict[str, Any], VideoDetail, str]] = []
+                updates: List[Dict[str, Any]] = []
                 for candidate in batch:
                     csite = _candidate_site(candidate)
                     detail = detail_by_viewkey.get(candidate["viewkey"])
                     if detail is not None and detail.error == "操作已取消":
                         continue
                     if detail is not None and detail.filtered_out:
-                        await self.repo.update_job_item(
-                            item_ids[candidate["viewkey"]],
-                            status="skipped",
-                            error_message=detail.error or "已跳过",
-                        )
+                        updates.append({
+                            "item_id": item_ids[candidate["viewkey"]], "viewkey": candidate["viewkey"],
+                            "status": "skipped", "error_message": detail.error or "已跳过",
+                        })
                         continue
                     if detail is None or not detail.download_url:
                         detail_failures += 1
                         error = detail.error if detail else "详情页未返回结果"
-                        await self.repo.update_job_item(
-                            item_ids[candidate["viewkey"]],
-                            status="failed",
-                            error_message=error or "没有可用媒体地址",
-                        )
+                        updates.append({
+                            "item_id": item_ids[candidate["viewkey"]], "viewkey": candidate["viewkey"],
+                            "status": "failed", "error_message": error or "没有可用媒体地址",
+                        })
                         continue
                     ready.append((candidate, detail, csite))
 
@@ -4479,25 +4450,19 @@ class TaskManager:
                                 completed_count += 1
                             else:
                                 size_failures += 1
-                        await self.repo.update_video_metadata(
-                            candidate["viewkey"],
-                            quality=quality_val,
-                            file_size=int(file_size or 0),
-                            published_at=detail.published_at or "",
-                            duration_seconds=int(detail.duration_seconds or 0),
-                        )
-                        await self.repo.update_job_item(
-                            item_ids[candidate["viewkey"]],
-                            status="done" if item_ok else "failed",
-                            quality=quality_val,
-                            bytes_total=int(file_size or 0),
-                            error_message=err_msg,
-                        )
+                        updates.append({
+                            "item_id": item_ids[candidate["viewkey"]], "viewkey": candidate["viewkey"],
+                            "quality": quality_val, "file_size": max(0, int(file_size or 0)),
+                            "published_at": (detail.published_at or "").strip(),
+                            "duration_seconds": max(0, int(detail.duration_seconds or 0)),
+                            "status": "done" if item_ok else "failed", "error_message": err_msg,
+                        })
 
                 if ctx.cancel_event.is_set():
                     break
 
-                refreshed = await self.repo.recalculate_job_counts(job_id)
+                await self.repo.apply_baseline_metadata_batch(updates)
+                refreshed = await self.repo.recalculate_job_counts(job_id, minimum_total=total)
                 if refreshed and not ctx.cancel_event.is_set():
                     self.events.broadcast("job_updated", refreshed)
                     self.events.broadcast("job_items_changed", {"job_id": job_id})

@@ -132,14 +132,15 @@ export const api = {
   // Jobs
   listJobs: (limit = 30): Promise<ItemsResponse<JobRecord>> => request(`/api/jobs?limit=${limit}`),
   createJob: (payload: CreateJobRequest): Promise<JobResponse> => request('/api/jobs', { method: 'POST', body: payload }),
-  getJob: (id: number, params?: JobDetailQuery, signal?: AbortSignal): Promise<JobDetailResponse> => {
-    if (!params || (params.page == null && params.page_size == null && (!params.status || params.status === 'all'))) {
+  getJob: (id: number, params?: JobDetailQuery & { include_export?: boolean }, signal?: AbortSignal): Promise<JobDetailResponse> => {
+    if (!params) {
       return request(`/api/jobs/${id}`, { signal })
     }
     const sp = new URLSearchParams()
     if (params.page != null) sp.set('page', String(params.page))
     if (params.page_size != null) sp.set('page_size', String(params.page_size))
     if (params.status && params.status !== 'all') sp.set('status', params.status)
+    if (params.include_export) sp.set('include_export', 'true')
     const qs = sp.toString()
     return request(`/api/jobs/${id}${qs ? `?${qs}` : ''}`, { signal })
   },

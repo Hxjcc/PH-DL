@@ -1,0 +1,534 @@
+"""Performance guardrails for job snapshots, SQLite, transfers and realtime delivery."""
+
+import asyncio
+import logging
+import queue
+import sqlite3
+import threading
+import time
+from collections import Counter
+from contextlib import closing, contextmanager
+from types import SimpleNamespace
+
+import aiohttp
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+
+from app.api.jobs import get_job_detail
+from app.config import EnvSettings, RuntimeSettings
+from app.db.database import Database
+from app.db.repo import Repository
+from app.db.schema import MIGRATIONS, SCHEMA_SQL
+from app.engine import task_manager
+from app.engine.disk_scheduler import AdaptiveDiskScheduler, GIB, MIB, SmartUploadPool, UploadQueuedItem
+from app.engine.events import EventBus, SubscriberQueue
+from app.main import _LogListener, _LogQueueHandler, create_app
+from app.parsers.http_session import TaskHttpContext
+from app.parsers.video import VideoDetail
+from app.services import downloader, hls_downloader as hls, uploader
+from app.services.downloader import DownloadDiskBudget, DownloadOutcome, _DiskSpaceError
+from tests.media_fixtures import mp4_payload
+from tests.test_download_performance import hls_args
+from tests.test_hls_regressions import hls_download_args
+
+
+@pytest.fixture
+async def repo(tmp_path):
+    db = Database(tmp_path / "review.db")
+    await db.connect()
+    try:
+        yield Repository(db)
+    finally:
+        await db.close()
+
+
+async def test_job_detail_guards_the_real_size_while_scanning(repo):
+    urls = [f"https://example.org/{i}" for i in range(501)]
+    jid = (await repo.create_job("manual_urls", "fixture", {"urls": urls}))["id"]
+    await repo.update_job(jid, status="scanning", export_text="link")
+    container = SimpleNamespace(repo=repo, events=EventBus())
+    await repo.add_job_items_batch(jid, [{"page_url": url} for url in urls[:500]])
+    full = await get_job_detail(jid, container)
+    assert not full["paginated"] and len(full["items"]) == 500
+    assert "export_text" not in full["job"] and "params_json" not in full["job"]
+    await repo.add_job_items_batch(jid, [{"page_url": urls[500]}])
+    page = await get_job_detail(jid, container)
+    assert page["job"]["total_items"] == 0
+    assert page["paginated"] and len(page["items"]) == 50 and page["total_all"] == 501
+    assert page["job"]["params"]["url_count"] == 501 and "urls" not in page["job"]["params"]
+    assert (await get_job_detail(jid, container, include_export=True))["job"] == {**page["job"], "export_text": "link"}
+
+
+async def test_snapshot_revision_and_noop_writes(repo):
+    job = await repo.create_job("manual_target", "fixture", {})
+    item, = await repo.add_job_items_batch(job["id"], [{"viewkey": "a"}])
+    async with repo.db.read():
+        result = await asyncio.wait_for(
+            repo.update_job_item(item["id"], status="done", error_message="password=private"), 1,
+        )
+    assert result["revision"] == item["revision"] + 1
+    assert result == await repo.get_job_item(item["id"]) and "private" not in result["error_message"]
+    assert await repo.update_job_item(-1, status="done") is None
+    first = await repo.recalculate_job_counts(job["id"])
+    assert first["uploaded_items"] == first["total_items"] == 1
+    before = repo.db.conn.total_changes
+    assert await repo.recalculate_job_counts(job["id"]) == first
+    assert await repo.recalculate_job_counts(job["id"], only_changed=True) is None
+    assert repo.db.conn.total_changes == before
+
+
+@pytest.mark.parametrize("status", ["baseline", "downloaded", "uploaded"])
+async def test_idempotent_baseline_still_enriches_existing_rows(repo, status):
+    await repo.upsert_video("a", title="A", uploader="alice", status=status, local_path="kept", remote_path="remote")
+    row = {"viewkey": "a", "site": "pornhub", "uploader": "alice", "title": "A", "target_type": "model"}
+    before = repo.db.conn.total_changes
+    await repo.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    await repo.upsert_videos_batch([row, dict(row, force_status=True)])
+    assert repo.db.conn.total_changes == before
+    assert repo.db.db_path.with_suffix(".db-wal").stat().st_size == 0
+    incoming = dict(row, uploader="favorites", target_type="favorites", published_at="2025-01-01",
+                    duration_seconds=16, uploader_display_name="Alice")
+    await repo.upsert_videos_batch([incoming, incoming])
+    assert repo.db.conn.total_changes == before + 1
+    video = await repo.get_video("a")
+    assert video["published_at"] == "2025-01-01" and video["duration_seconds"] == 16
+    assert video["uploader_display_name"] == "Alice" and video["uploader"] == "alice"
+    assert video["status"] == status and video["local_path"] == "kept" and video["remote_path"] == "remote"
+    if status == "uploaded":
+        version = repo.db.video_meta_version
+        await repo.clear_uploaded_local_path("a", "kept")
+        assert (await repo.get_video("a"))["local_path"] == "" and repo.db.video_meta_version == version
+
+
+async def test_metadata_batch_rolls_back_both_tables(repo):
+    jid = (await repo.create_job("enrich_metadata", "rollback", {}))["id"]
+    await repo.upsert_videos_batch([{"viewkey": "a"}, {"viewkey": "b"}])
+    rows = await repo.add_job_items_batch(jid, [{"viewkey": "a"}, {"viewkey": "b"}], return_ids_only=True)
+    await repo.db.execute(
+        """CREATE TRIGGER reject_second BEFORE UPDATE ON job_items WHEN NEW.viewkey='b'
+           BEGIN SELECT RAISE(ABORT, 'test rollback'); END"""
+    )
+    with pytest.raises(sqlite3.IntegrityError, match="test rollback"):
+        await repo.apply_baseline_metadata_batch([
+            dict(item_id=row["id"], viewkey=row["viewkey"], status="done", quality="720", file_size=100)
+            for row in rows
+        ])
+    assert all(row["status"] == "pending" for row in await repo.list_job_items(jid))
+    assert all(row["quality"] == "" for row in await repo.get_videos_by_viewkeys(["a", "b"]))
+
+
+async def test_v18_history_reader_isolation_and_query_plan(tmp_path):
+    path = tmp_path / "v17.db"
+    with closing(sqlite3.connect(path)) as conn:
+        conn.executescript(SCHEMA_SQL)
+        for version, commands in MIGRATIONS:
+            if version <= 17:
+                for sql in commands:
+                    conn.execute(sql)
+        conn.execute("PRAGMA user_version=17")
+        conn.commit()
+    db = Database(path)
+    await db.connect()
+    try:
+        assert await db.schema_version() == 18
+        repo = Repository(db)
+        await repo.upsert_video("sample", quality="720")
+        async with db.history_read() as hist:
+            assert hist is not db.read_conn and hist.in_transaction
+            assert (await db.fetch_one("PRAGMA query_only", conn=hist))["query_only"] == 1
+            assert (await asyncio.wait_for(repo.get_video("sample"), 1))["quality"] == "720"
+            plan = await db.fetch_all(
+                "EXPLAIN QUERY PLAN SELECT * FROM videos WHERE quality=? ORDER BY published_at DESC, "
+                "COALESCE(downloaded_at, uploaded_at, created_at) DESC, viewkey DESC LIMIT 30", ("720",), conn=hist,
+            )
+            assert "idx_videos_quality_published" in str(plan) and "TEMP B-TREE" not in str(plan)
+        async with db.read():
+            assert (await asyncio.wait_for(repo.query_videos(search="sample"), 1))[1] == 1
+    finally:
+        await db.close()
+    with pytest.raises(ValueError):
+        await hist.execute("SELECT 1")
+
+
+@pytest.mark.parametrize("free,limited", [(7, True), (3, True), (20, False)])
+async def test_hls_low_disk_serializes_unknown_sizes(tmp_path, free, limited):
+    sched = AdaptiveDiskScheduler(
+        tmp_path, DownloadDiskBudget(tmp_path, 2 * GIB), max_downloads=4, max_uploads=1,
+        min_free_disk_gb=2, disk_usage_fn=lambda _: SimpleNamespace(free=free * GIB),
+    )
+    flush = asyncio.Event()
+    args = dict(will_upload=True, is_hls=True, cancel_event=asyncio.Event(), on_request_flush=flush.set)
+    assert (await sched.acquire_download_slot(**args))[0]
+    second = asyncio.create_task(sched.acquire_download_slot(**args))
+    if limited:
+        await asyncio.wait_for(flush.wait(), 1)
+        assert not second.done()
+        await sched.release_download_slot()
+    assert (await asyncio.wait_for(second, 1))[0]
+    assert sched.active_downloads == (1 if limited else 2)
+
+
+async def test_hls_remux_reservation_retry_reuses_raw_stream(tmp_path, monkeypatch):
+    hits = []
+
+    async def serve(request):
+        if request.path.endswith(".m3u8"):
+            return web.Response(text="#EXTM3U\n#EXTINF:1,\nfirst.ts\n#EXT-X-ENDLIST\n")
+        hits.append(request.path)
+        return web.Response(body=mp4_payload())
+
+    @contextmanager
+    def reserve(size):
+        if size:
+            raise _DiskSpaceError("no room", required_bytes=size)
+        yield lambda _: None
+
+    async def remux(**kwargs):
+        kwargs["output_path"].write_bytes(mp4_payload())
+        return True, ""
+
+    monkeypatch.setattr(hls.shutil, "which", lambda _: "ffmpeg")
+    monkeypatch.setattr(hls, "_remux_stream_to_mp4", remux)
+    app = web.Application()
+    app.router.add_get("/{path:.*}", serve)
+    async with TestServer(app) as server, aiohttp.ClientSession() as session:
+        args = hls_download_args(tmp_path, session=session, playlist_url=str(server.make_url("/stream.m3u8")))
+        result = await hls.download_hls_to_mp4(**args, disk_budget=SimpleNamespace(reserve=reserve))
+        assert result.disk_wait_bytes == len(mp4_payload())
+        assert (result.temp_path / "stream.mp4").read_bytes() == mp4_payload()
+        assert hls._read_hls_manifest(result.temp_path)["completed_segments"] == 1
+        assert (await hls.download_hls_to_mp4(**args, partial_path=result.temp_path)).success
+    assert hits == ["/first.ts"]
+
+
+async def test_rclone_mkdir_is_shared_isolated_and_retryable(tmp_path, monkeypatch):
+    settings = RuntimeSettings(min_file_size_bytes=16)
+    cache = uploader.UploadSessionCache()
+    counts = Counter()
+    blocked, release = asyncio.Event(), asyncio.Event()
+
+    async def command(cmd, **kwargs):
+        if cmd[1] == "listremotes":
+            counts["type"] += 1
+            return 0, "pikpak: pikpak", ""
+        if cmd[1] == "mkdir":
+            name = cmd[2].split("/")[-1]
+            counts[name] += 1
+            if name == "slow":
+                blocked.set()
+                await release.wait()
+            if name == "retry" and counts[name] == 1:
+                return 1, "", "fixture mkdir failure"
+        return 0, "", ""
+
+    async def verify(*args, **kwargs):
+        return uploader._RemoteVerification(True)
+
+    monkeypatch.setattr(uploader, "_run_cmd", command)
+    monkeypatch.setattr(uploader, "_verify_remote_file_detailed", verify)
+
+    async def upload(folder, name, stop=None):
+        path = tmp_path / f"{name}.mp4"
+        path.write_bytes(mp4_payload())
+        return await uploader.upload_file_batch(tmp_path, folder, {name: path}, settings, stop, session_cache=cache)
+
+    stop = asyncio.Event()
+    one = asyncio.create_task(upload("slow", "a", stop))
+    await asyncio.wait_for(blocked.wait(), 2)
+    two = asyncio.create_task(upload("slow", "b"))
+    try:
+        assert (await asyncio.wait_for(upload("fast", "c"), 2)).uploaded_viewkeys == ["c"]
+        stop.set()
+        assert (await asyncio.wait_for(one, 1)).failed_viewkeys == ["a"]
+        assert not two.done()
+    finally:
+        release.set()
+        await asyncio.gather(one, two)
+    assert two.result().uploaded_viewkeys == ["b"] and counts["slow"] == 1
+    assert (await upload("retry", "d")).failed_viewkeys == ["d"]
+    assert (await upload("retry", "e")).uploaded_viewkeys == ["e"]
+    assert counts["retry"] == 2 and counts["type"] == 1 and not cache.mkdir_tasks
+
+
+async def test_paced_requests_recheck_new_cooldown():
+    ctx = TaskHttpContext(min_request_interval=0.15, retry_delay_base=0)
+    sent = []
+
+    async def send():
+        await ctx._wait_for_pacing_and_cooldown()
+        sent.append(time.monotonic())
+
+    tasks = [asyncio.create_task(send()) for _ in range(3)]
+    await asyncio.sleep(0.025)
+    await ctx._extend_cooldown(kind="429", retry_num=0, base=0.3, cap=0.3)
+    await asyncio.gather(*tasks)
+    assert sent[0] < ctx._cooldown_until <= min(sent[1:])
+
+
+async def test_streamed_uploads_share_progress_throttle(repo, tmp_path, monkeypatch):
+    env = EnvSettings(data_dir=tmp_path)
+    env.ensure_dirs()
+    events = EventBus()
+    manager = task_manager.TaskManager(env, repo, events)
+    jid = (await repo.create_job("manual_urls", "local", {}))["id"]
+    specs = []
+    for i in range(24):
+        path = env.downloads_dir / f"{i}.mp4"
+        path.write_bytes(mp4_payload())
+        specs.append(dict(viewkey=f"key{i}", local_path=str(path), uploader="demo", upload_requested=True))
+    rows = await repo.add_job_items_batch(jid, specs)
+    recalc = repo.recalculate_job_counts
+    calls = []
+
+    async def count(*args, **kwargs):
+        calls.append(args[0])
+        return await recalc(*args, **kwargs)
+
+    async def upload(**kwargs):
+        uploaded = []
+        for key, path in kwargs["files_by_viewkey"].items():
+            await kwargs["on_file_verified"](key, uploader.file_snapshot(path), f"cloud:{path.name}", "cloud:")
+            uploaded.append(key)
+        return uploader.UploadBatchResult(uploaded_viewkeys=uploaded)
+
+    monkeypatch.setattr(repo, "recalculate_job_counts", count)
+    monkeypatch.setattr(task_manager, "upload_file_batch", upload)
+    monkeypatch.setattr(task_manager, "time", SimpleNamespace(monotonic=lambda: 100.0))
+    queue = events.subscribe()
+    settings = RuntimeSettings(min_file_size_bytes=16, max_pending_upload_files=3, upload_batch_size=10)
+    async with TaskHttpContext() as ctx:
+        await asyncio.wait_for(manager._run_download_upload_pipeline(
+            jid, [row["id"] for row in rows], settings, ctx, auto_upload=True,
+        ), 10)
+    pending = [packet["data"]["pending_uploads"] for packet in queue._queue
+               if packet["type"] == "job_scheduler" and not packet["data"].get("cleared")]
+    assert max(pending) == settings.max_pending_upload_files and pending[-1] == 0
+    updates = [packet["data"] for packet in queue._queue if packet["type"] == "job_updated"]
+    assert len(calls) <= 3
+    assert updates[-1]["uploaded_items"] == len(rows)
+    assert updates[-1]["revision"] == (await repo.get_job(jid))["revision"]
+
+
+def test_resync_queue_coalesces_under_sustained_pressure():
+    q = SubscriberQueue()
+
+    def consume():
+        packet = q.get_nowait()
+        q.task_done()
+        if packet["type"] == "resync_required":
+            q.mark_resync_dequeued()
+        q.enqueue_resync_if_needed()
+        return packet["type"]
+
+    for _ in range(2):
+        for i in range(500):
+            q.publish({"type": "item_updated", "data": {"id": i}})
+        for i in range(200):
+            q.publish({"type": "item_updated", "data": {"id": 500 + i}})
+            consume()
+        assert sum(p["type"] == "resync_required" for p in q._queue) == 1
+        delivered = []
+        while not q.empty():
+            delivered.append(consume())
+        assert delivered[-1] == "resync_required" and delivered.count("resync_required") <= 2
+
+
+async def test_upload_pool_ages_small_groups_and_separates_large_files(tmp_path):
+    scheduler = AdaptiveDiskScheduler(
+        tmp_path, DownloadDiskBudget(tmp_path, 0), max_downloads=2, max_uploads=1, min_free_disk_gb=0,
+    )
+    pool = SmartUploadPool(scheduler, batch_trigger_size=10, chunk_size=4)
+    stop = asyncio.Event()
+    for index, size in enumerate([10, 150, 30, 200]):
+        await pool.put(UploadQueuedItem(
+            index, str(index), "demo", tmp_path, tmp_path / f"{index}.mp4",
+            file_size=size * MIB, enqueued_at=time.monotonic() - 4,
+        ))
+    for expected in ([0, 2], [1], [3]):
+        batch = await asyncio.wait_for(pool.take_next_chunk(stop), 1)
+        assert [entry.item_id for entry in batch] == expected
+
+
+async def test_pending_capacity_wait_is_cancellable_without_leaking_bytes(tmp_path):
+    scheduler = AdaptiveDiskScheduler(
+        tmp_path, DownloadDiskBudget(tmp_path, 0), max_downloads=2, max_uploads=1,
+        min_free_disk_gb=0, max_pending_upload_files=1,
+    )
+    stop, flush = asyncio.Event(), asyncio.Event()
+    assert await scheduler.acquire_pending_capacity(stop, size_bytes=30)
+    waiter = asyncio.create_task(scheduler.acquire_pending_capacity(stop, flush.set, size_bytes=40))
+    await asyncio.wait_for(flush.wait(), 1)
+    stop.set()
+    assert not await asyncio.wait_for(waiter, 1)
+    assert scheduler.pending_upload_count == 1 and scheduler.pending_upload_bytes == 30
+    await scheduler.on_upload_discarded(1, 30)
+    assert scheduler.pending_upload_count == scheduler.pending_upload_bytes == 0
+
+
+async def test_retry_pass_streams_and_excludes_non_retryable_hls(repo, tmp_path, monkeypatch):
+    env = EnvSettings(data_dir=tmp_path)
+    env.ensure_dirs()
+    manager = task_manager.TaskManager(env, repo, EventBus())
+    jid = (await repo.create_job("manual_urls", "retry", {}))["id"]
+    rows = await repo.add_job_items_batch(jid, [
+        dict(viewkey=key, page_url=f"https://www.pornhub.com/view_video.php?viewkey={key}",
+             download_url=f"https://cdn.example/{key}.m3u8", uploader="demo", title=key)
+        for key in ("first", "second", "unsupported")
+    ])
+    first_downloading = asyncio.Event()
+    parsed = []
+
+    async def fail(**kwargs):
+        return DownloadOutcome(False, retryable=kwargs["viewkey"] != "unsupported", error="fixture")
+
+    async def details(ctx, items, selectors, **kwargs):
+        assert len(items) == 1
+        url = items[0][0]
+        key = url.split("=")[-1]
+        parsed.append(key)
+        if key == "second":
+            await asyncio.wait_for(first_downloading.wait(), 2)
+        return [VideoDetail(key, key, url, url, download_url=f"https://cdn.example/{key}.mp4", quality="720")]
+
+    async def download(**kwargs):
+        if kwargs["viewkey"] == "first":
+            first_downloading.set()
+        return DownloadOutcome(True, local_path=tmp_path / "sample.mp4", file_size=100)
+
+    monkeypatch.setattr(task_manager, "fetch_video_details_batch", details)
+    monkeypatch.setattr(task_manager, "download_hls_to_mp4", fail)
+    monkeypatch.setattr(task_manager, "download_mp4_with_resume", download)
+    async with TaskHttpContext() as ctx:
+        _, failed = await manager._run_download_upload_pipeline(
+            jid, [row["id"] for row in rows], RuntimeSettings(min_free_disk_gb=0), ctx, auto_upload=False,
+        )
+    assert sorted(parsed) == ["first", "second"]
+    assert failed == {"demo": [rows[-1]["page_url"]]}
+    assert [row["status"] for row in await repo.list_job_items(jid)] == ["downloaded", "downloaded", "failed"]
+
+
+async def test_metadata_pages_keep_total_and_resume_without_replaying_completed(repo, tmp_path, monkeypatch):
+    env = EnvSettings(data_dir=tmp_path)
+    env.ensure_dirs()
+    events = EventBus()
+    manager = task_manager.TaskManager(env, repo, events)
+    records = [
+        dict(viewkey=f"xh{i:04}", site="xhamster", video_page_url=f"https://xhamster.com/videos/title-xh{i:04}")
+        for i in range(607)
+    ]
+    await repo.upsert_videos_batch(records)
+    jid = (await repo.create_job("enrich_metadata", "metadata", {"limit": 605}))["id"]
+    seen, pages = [], []
+    add = repo.add_job_items_batch
+
+    async def capture(job, specs, **kwargs):
+        result = await add(job, specs, **kwargs)
+        pages.append(len(result))
+        assert set(result[0]) == {"id", "viewkey"}
+        return result
+
+    async def fetch(ctx, items, *args, **kwargs):
+        if len(seen) == 300 and not cancelled_once.is_set():
+            cancelled_once.set()
+            ctx.cancel_event.set()
+            return []
+        details = []
+        for url, _, _ in items:
+            key = url.split("-")[-1]
+            seen.append(key)
+            details.append(VideoDetail(key, key, url, url, quality="720", download_url="https://cdn.example/a.m3u8"))
+        return details
+
+    cancelled_once = asyncio.Event()
+    monkeypatch.setattr(repo, "add_job_items_batch", capture)
+    monkeypatch.setattr(task_manager, "fetch_video_details_batch", fetch)
+    subscriber = events.subscribe()
+    await manager._run_job(jid)
+    assert (await repo.get_job(jid))["status"] == "cancelled" and pages == [300, 300]
+    assert (await manager.resume_job_in_place(jid))[2] == 200
+    await manager._run_job(jid)
+    assert pages == [300, 300, 5] and seen == [record["viewkey"] for record in records[:605]]
+    job = await repo.get_job(jid)
+    assert job["total_items"] == job["done_items"] == 605 and job["status"] == "completed"
+    totals = {p["data"]["total_items"] for p in subscriber._queue
+              if p["type"] == "job_updated" and p["data"]["status"] == "running"}
+    assert totals == {605}
+
+
+async def test_logging_lifespan_shares_listener_then_drains_and_detaches(tmp_path):
+    env = EnvSettings(data_dir=tmp_path, admin_password="test-admin-password", secret_key="test-only")
+    one, two = create_app(env), create_app(env)
+    logger = logging.getLogger("phdl")
+    async with one.router.lifespan_context(one):
+        async with two.router.lifespan_context(two):
+            handler, = [h for h in logger.handlers if isinstance(h, _LogQueueHandler)]
+            thread = handler.listener._thread
+            assert thread.is_alive()
+        assert thread.is_alive()
+        logger.info("drain this record")
+    assert not thread.is_alive() and handler not in logger.handlers
+    assert "drain this record" in (env.logs_dir / "phdl.log").read_text(encoding="utf-8")
+    bounded = _LogQueueHandler(_LogListener(queue.Queue(1)), False)
+    for _ in range(2):
+        bounded.enqueue(logging.makeLogRecord({"msg": "test"}))
+    assert bounded.dropped == 1
+
+
+async def test_checkpoint_thread_writes_an_immutable_snapshot(tmp_path, monkeypatch):
+    loop = asyncio.get_running_loop()
+    started, release = asyncio.Event(), threading.Event()
+    main_thread = threading.get_ident()
+    captured = []
+
+    def write(path, snapshot):
+        assert threading.get_ident() != main_thread
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(3)
+        captured.append(snapshot.completed_ranges)
+
+    monkeypatch.setattr(downloader, "_write_checkpoint", write)
+    ranges = [[0, 5]]
+    checkpoint = downloader.DownloadCheckpoint("vk", "720", "", "", "", 10, ranges)
+    task = asyncio.create_task(downloader._save_checkpoint(tmp_path / "file.tmp", checkpoint))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        ranges[0][1] = 10
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert captured == [[[0, 5]]]
+
+
+@pytest.mark.parametrize("padding", [0, 65536])
+async def test_hls_offload_threshold_and_no_duplicate_final_manifest(tmp_path, monkeypatch, padding):
+    main_thread = threading.get_ident()
+    parse = hls._parse_and_fingerprint_playlist
+    save = hls._write_hls_manifest_atomic
+    writes = []
+
+    def parse_checked(*args):
+        assert (threading.get_ident() != main_thread) == bool(padding)
+        return parse(*args)
+
+    def save_checked(path, meta):
+        assert threading.get_ident() != main_thread
+        writes.append(meta["completed_segments"])
+        save(path, meta)
+
+    async def serve(request):
+        if request.path.endswith(".m3u8"):
+            return web.Response(text="#EXTM3U\n#" + "x" * padding + "\n#EXTINF:1,\na.ts\n#EXT-X-ENDLIST\n")
+        return web.Response(body=b"segment")
+
+    monkeypatch.setattr(hls, "_parse_and_fingerprint_playlist", parse_checked)
+    monkeypatch.setattr(hls, "_write_hls_manifest_atomic", save_checked)
+    app = web.Application()
+    app.router.add_get("/{path:.*}", serve)
+    async with TestServer(app) as server, aiohttp.ClientSession() as session:
+        outcome = await hls._download_hls_aiohttp(**hls_args(server, session, tmp_path / "folder"))
+    assert outcome.ok and writes == [0, 1]

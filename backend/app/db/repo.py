@@ -23,16 +23,12 @@ _BASELINE_METADATA_FILTER = """
     AND (quality = '' OR (site != 'xhamster' AND file_size <= 0))
 """
 _RECALCULATE_JOB_COUNTS = """
-    UPDATE jobs
-    SET (total_items, done_items, uploaded_items, failed_items, skipped_items) = (
-        SELECT COUNT(*),
-               COUNT(CASE WHEN status IN ('done', 'downloaded', 'uploading') THEN 1 END),
-               CASE WHEN jobs.kind = 'enrich_metadata' THEN 0 ELSE COUNT(CASE WHEN status = 'done' THEN 1 END) END,
-               COUNT(CASE WHEN status = 'failed' THEN 1 END),
-               COUNT(CASE WHEN status = 'skipped' THEN 1 END)
-        FROM job_items WHERE job_id = jobs.id
-    )
-    WHERE id = ?
+    SELECT COUNT(*) AS total_items,
+           COUNT(CASE WHEN status IN ('done', 'downloaded', 'uploading') THEN 1 END) AS done_items,
+           COUNT(CASE WHEN status = 'done' THEN 1 END) AS uploaded_items,
+           COUNT(CASE WHEN status = 'failed' THEN 1 END) AS failed_items,
+           COUNT(CASE WHEN status = 'skipped' THEN 1 END) AS skipped_items
+    FROM job_items WHERE job_id = ?
 """
 
 
@@ -832,13 +828,21 @@ class Repository:
             WHERE status = 'downloaded' AND viewkey IN ({placeholders})
             """,
             unique_keys,
+            touches_video_meta=False,
         )
         return len(unique_keys)
 
-    async def count_baseline_metadata_candidates(self, site: str = "") -> int:
+    async def count_baseline_metadata_candidates(
+        self, site: str = "", *, resume_job_id: Optional[int] = None,
+    ) -> int:
         site_filter = normalize_site(site) if (site or "").strip() else ""
         where_site = " AND LOWER(COALESCE(site, 'pornhub')) = ?" if site_filter else ""
         params: List[Any] = [site_filter] if site_filter else []
+        if resume_job_id is not None:
+            where_site += """ AND NOT EXISTS (
+                SELECT 1 FROM job_items WHERE job_id=? AND viewkey=videos.viewkey AND status IN ('done','skipped')
+            )"""
+            params.append(resume_job_id)
         row = await self.db.fetch_one(
             f"""
             SELECT COUNT(*) AS cnt
@@ -856,34 +860,48 @@ class Repository:
         *,
         resume_job_id: Optional[int] = None,
         site_only: bool = False,
+        after: Optional[Tuple[str, str]] = None,
+        existing_only: Optional[bool] = None,
     ) -> List[Dict[str, Any]]:
         site_filter = normalize_site(site) if (site or "").strip() else ""
         where_site = " AND LOWER(COALESCE(site, 'pornhub')) = ?" if site_filter else ""
-        sql = f"""
-            SELECT viewkey, site, title, uploader, target_type, quality, file_size, video_page_url
-            FROM videos
-            WHERE {_BASELINE_METADATA_FILTER} {where_site}
-        """
-        params: List[Any] = [site_filter] if site_filter else []
+        params: List[Any] = []
+        columns = "site" if site_only else "viewkey, site, title, uploader, target_type, quality, file_size, video_page_url, created_at"
+        if resume_job_id is not None and existing_only:
+            columns += """, (SELECT id FROM job_items WHERE job_id=? AND viewkey=videos.viewkey
+                              AND status='pending' LIMIT 1) AS item_id"""
+            params.append(resume_job_id)
+        sql = f"SELECT {columns} FROM videos WHERE {_BASELINE_METADATA_FILTER} {where_site}"
+        if site_filter:
+            params.append(site_filter)
+        if after is not None:
+            sql += " AND (created_at, viewkey) > (?, ?)"
+            params.extend(after)
+        order = "created_at ASC, viewkey ASC"
         if resume_job_id is not None:
-            sql += """
-              AND NOT EXISTS (
-                  SELECT 1 FROM job_items WHERE job_id = ? AND viewkey = videos.viewkey AND status IN ('done', 'skipped')
-              )
-              ORDER BY EXISTS (
-                  SELECT 1 FROM job_items WHERE job_id = ? AND viewkey = videos.viewkey
-              ) DESC, created_at ASC, viewkey ASC
-            """
-            params.extend((resume_job_id, resume_job_id))
-        else:
-            sql += " ORDER BY created_at ASC, viewkey ASC"
-        if limit > 0:
-            if resume_job_id is None:
-                sql += " LIMIT ?"
-                params.append(int(limit))
+            if existing_only is True:
+                sql += " AND item_id IS NOT NULL"
+            elif existing_only is False:
+                sql += " AND NOT EXISTS (SELECT 1 FROM job_items WHERE job_id=? AND viewkey=videos.viewkey)"
+                params.append(resume_job_id)
             else:
+                sql += """ AND NOT EXISTS (
+                    SELECT 1 FROM job_items WHERE job_id=? AND viewkey=videos.viewkey AND status IN ('done','skipped')
+                )"""
+                order = "EXISTS (SELECT 1 FROM job_items WHERE job_id=? AND viewkey=videos.viewkey) DESC, " + order
+                params.append(resume_job_id)
+                if not site_only or limit > 0:
+                    params.append(resume_job_id)
+        if not site_only or limit > 0:
+            sql += " ORDER BY " + order
+        if limit > 0:
+            # Cursor callers have already deducted completed records once at startup.
+            if resume_job_id is not None and existing_only is None:
                 sql += " LIMIT MAX(0, ? - (SELECT COUNT(*) FROM job_items WHERE job_id = ? AND status IN ('done', 'skipped')))"
                 params.extend((int(limit), resume_job_id))
+            else:
+                sql += " LIMIT ?"
+                params.append(int(limit))
         if site_only:
             sql = f"SELECT DISTINCT site FROM ({sql})"
         return await self.db.fetch_all(sql, params)
@@ -919,6 +937,37 @@ class Repository:
             params,
         )
         return True
+
+    async def apply_baseline_metadata_batch(self, updates: List[Dict[str, Any]]) -> None:
+        """Commit probe results and their item states together, without per-item readback."""
+        if not updates:
+            return
+        now = utc_now_iso()
+        videos, items = [], []
+        for update in updates:
+            quality = update.get("quality")
+            size = update.get("file_size")
+            published = update.get("published_at")
+            duration = update.get("duration_seconds")
+            if quality or size or published or duration:
+                videos.append((quality or None, size or None, published or None, duration or None, update["viewkey"]))
+            items.append((
+                update["status"], quality, size, self.redact_diagnostic(update.get("error_message", "")),
+                now, update["item_id"], update["viewkey"],
+            ))
+        async with self.db.transaction(touches_video_meta=bool(videos)) as conn:
+            if videos:
+                async with conn.executemany(
+                    """UPDATE videos SET quality=COALESCE(?, quality), file_size=COALESCE(?, file_size),
+                           published_at=COALESCE(?, published_at), duration_seconds=COALESCE(?, duration_seconds)
+                       WHERE viewkey=? AND status='baseline'""", videos,
+                ):
+                    pass
+            async with conn.executemany(
+                """UPDATE job_items SET status=?, quality=COALESCE(?, quality), bytes_total=COALESCE(?, bytes_total),
+                       error_message=?, updated_at=?, revision=revision+1 WHERE id=? AND viewkey=?""", items,
+            ):
+                pass
 
     _UPSERT_VIDEO_SQL = """
         INSERT INTO videos (
@@ -959,11 +1008,13 @@ class Repository:
                 ELSE videos.status
             END,
             local_path = CASE
+                WHEN excluded.status = 'baseline' AND videos.local_path != '' THEN videos.local_path
                 WHEN excluded.local_path != '' THEN excluded.local_path
                 WHEN excluded.status = 'uploaded' THEN ''
                 ELSE videos.local_path
             END,
             remote_path = CASE
+                WHEN excluded.status = 'baseline' AND videos.remote_path != '' THEN videos.remote_path
                 WHEN excluded.remote_path != '' THEN excluded.remote_path
                 WHEN ? = 1 AND excluded.status = 'downloaded' THEN ''
                 ELSE videos.remote_path
@@ -977,6 +1028,29 @@ class Repository:
             upload_requested = COALESCE(?, videos.upload_requested),
             published_at = CASE WHEN excluded.published_at != '' THEN excluded.published_at ELSE videos.published_at END,
             duration_seconds = CASE WHEN excluded.duration_seconds > 0 THEN excluded.duration_seconds ELSE videos.duration_seconds END
+        WHERE excluded.status != 'baseline'
+           OR (? != '' AND excluded.site != videos.site)
+           OR (excluded.title != '' AND excluded.title != videos.title)
+           OR (excluded.uploader != '' AND excluded.uploader != videos.uploader AND
+               (videos.uploader = '' OR (videos.status NOT IN ('downloaded','uploaded') AND
+                (excluded.target_type NOT IN ('favorites','liked') OR videos.target_type IN ('favorites','liked')))))
+           OR (excluded.uploader_display_name != '' AND excluded.uploader_display_name != videos.uploader_display_name AND
+               (videos.uploader_display_name = '' OR (videos.status NOT IN ('downloaded','uploaded') AND
+                (excluded.target_type NOT IN ('favorites','liked') OR videos.target_type IN ('favorites','liked')))))
+           OR (? != '' AND excluded.target_type != videos.target_type AND videos.status NOT IN ('downloaded','uploaded')
+               AND (excluded.target_type NOT IN ('favorites','liked') OR videos.target_type IN ('favorites','liked')
+                    OR videos.uploader = ''))
+           OR (excluded.quality != '' AND excluded.quality != videos.quality)
+           OR (? != '' AND excluded.video_page_url != videos.video_page_url)
+           OR videos.status NOT IN ('baseline','downloaded','uploaded')
+           OR (videos.local_path = '' AND excluded.local_path != '')
+           OR (videos.remote_path = '' AND excluded.remote_path != '')
+           OR (excluded.file_size > 0 AND excluded.file_size != videos.file_size)
+           OR (excluded.downloaded_at IS NOT NULL AND excluded.downloaded_at IS NOT videos.downloaded_at)
+           OR (excluded.uploaded_at IS NOT NULL AND excluded.uploaded_at IS NOT videos.uploaded_at)
+           OR COALESCE(?, videos.upload_requested) IS NOT videos.upload_requested
+           OR (excluded.published_at != '' AND excluded.published_at != videos.published_at)
+           OR (excluded.duration_seconds > 0 AND excluded.duration_seconds != videos.duration_seconds)
     """
 
     @staticmethod
@@ -1009,7 +1083,8 @@ class Repository:
         explicit_type = (target_type or "").strip().lower()
         insert_type = explicit_type or ("creator" if insert_site == "xhamster" else "model")
         insert_url = explicit_url or build_video_page_url(insert_site, viewkey)
-        force_flag = 1 if force_status else 0
+        # A baseline scan may enrich an existing saved video, never downgrade it.
+        force_flag = int(force_status and status != "baseline")
         return (
             viewkey,
             insert_site,
@@ -1044,6 +1119,11 @@ class Repository:
             force_flag,
             force_flag,
             force_flag,
+            None if upload_requested is None else int(upload_requested),
+            # Conflict guard distinguishes explicit metadata from insert defaults.
+            explicit_site,
+            explicit_type,
+            explicit_url,
             None if upload_requested is None else int(upload_requested),
         )
 
@@ -1200,6 +1280,7 @@ class Repository:
         await self.db.execute(
             "UPDATE videos SET local_path='' WHERE viewkey=? AND local_path=? AND status='uploaded'",
             (viewkey, local_path),
+            touches_video_meta=False,
         )
 
     async def delete_video(self, viewkey: str) -> bool:
@@ -1388,7 +1469,7 @@ class Repository:
 
         query_page = video_page_for_total(page, page_size, known_total) if clamp_page and known_total is not None else page
         offset = min((1 << 63) - 1, max(0, (query_page - 1) * page_size))
-        async with (self.db.read() if conn is None else nullcontext(conn)) as read_conn:
+        async with (self.db.history_read() if conn is None else nullcontext(conn)) as read_conn:
             effective_snapshot = (
                 snapshot_version
                 if snapshot_version is not None
@@ -1795,8 +1876,7 @@ class Repository:
                     ),
                 ):
                     pass
-                async with conn.execute(_RECALCULATE_JOB_COUNTS, (job_id,)):
-                    pass
+                await self._refresh_counts(conn, job_id)
             return await self.get_job(job_id, conn=conn)
 
     async def update_job(self, job_id: int, **fields: Any) -> Optional[Dict[str, Any]]:
@@ -1896,6 +1976,7 @@ class Repository:
         items: List[Dict[str, Any]],
         *,
         chunk_size: int = 200,
+        return_ids_only: bool = False,
     ) -> List[Dict[str, Any]]:
         if not items:
             return []
@@ -1946,8 +2027,9 @@ class Repository:
                     (last_id,) = await cursor.fetchone()
                 async with conn.executemany(sql, arguments):
                     pass
+                columns = "id, viewkey" if return_ids_only else "*"
                 rows = await self.db.fetch_all(
-                    "SELECT * FROM job_items WHERE job_id = ? AND id > ? ORDER BY id ASC",
+                    f"SELECT {columns} FROM job_items WHERE job_id = ? AND id > ? ORDER BY id ASC",
                     (job_id, last_id),
                     conn=conn,
                 )
@@ -2052,6 +2134,11 @@ class Repository:
             """,
             (job_id, auto_upload),
         )
+
+    async def job_exceeds_item_limit(self, job_id: int, limit: int, *, conn: aiosqlite.Connection) -> bool:
+        return await self.db.fetch_one(
+            "SELECT 1 FROM job_items WHERE job_id = ? LIMIT 1 OFFSET ?", (job_id, limit), conn=conn,
+        ) is not None
 
     async def get_job_detail(self, job_id: int) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
         async with self.db.read() as conn:
@@ -2163,15 +2250,19 @@ class Repository:
             "published_at",
             "duration_seconds",
         }
-        sets = ["updated_at = ?"]
+        sets = ["updated_at = ?", "revision = revision + 1"]
         params: List[Any] = [utc_now_iso()]
         for k, v in fields.items():
             if k in allowed:
                 sets.append(f"{k} = ?")
                 params.append(self.redact_diagnostic(v) if k == "error_message" else v)
         params.append(item_id)
-        await self.db.execute(f"UPDATE job_items SET {', '.join(sets)} WHERE id = ?", params)
-        return await self.get_job_item(item_id)
+        item = await self.db.execute_returning(
+            f"UPDATE job_items SET {', '.join(sets)} WHERE id = ? RETURNING *", params,
+        )
+        if item and item.get("error_message"):
+            item["error_message"] = self.redact_diagnostic(item["error_message"])
+        return item
 
     async def cancel_job_uploads(self, job_id: int, item_ids: Iterable[int], message: str) -> None:
         reason, now = self.redact_diagnostic(message), utc_now_iso()
@@ -2245,9 +2336,36 @@ class Repository:
                     pass
         return len(ids)
 
-    async def recalculate_job_counts(self, job_id: int) -> Optional[Dict[str, Any]]:
-        await self.db.execute(_RECALCULATE_JOB_COUNTS, (job_id,))
-        return await self.get_job(job_id)
+    async def _refresh_counts(
+        self, conn: aiosqlite.Connection, job_id: int, *,
+        only_changed: bool = False, minimum_total: int = 0,
+    ) -> Optional[Dict[str, Any]]:
+        job = await self.get_job(job_id, conn=conn)
+        if job is None:
+            return None
+        counts = await self.db.fetch_one(_RECALCULATE_JOB_COUNTS, (job_id,), conn=conn)
+        assert counts is not None
+        if job["kind"] == "enrich_metadata":
+            counts["uploaded_items"] = 0
+            counts["total_items"] = max(minimum_total, counts["total_items"])
+        if all(job[key] == value for key, value in counts.items()):
+            return None if only_changed else job
+        async with conn.execute(
+            """UPDATE jobs SET total_items=:total_items, done_items=:done_items,
+                   uploaded_items=:uploaded_items, failed_items=:failed_items, skipped_items=:skipped_items,
+                   revision=revision+1 WHERE id=:id RETURNING revision""",
+            {**counts, "id": job_id},
+        ) as cursor:
+            (job["revision"],) = await cursor.fetchone()
+        job.update(counts)
+        return job
+
+    async def recalculate_job_counts(
+        self, job_id: int, *, only_changed: bool = False, minimum_total: int = 0,
+    ) -> Optional[Dict[str, Any]]:
+        # Serialize against application writes, but take no SQLite write lock on a no-op.
+        async with self.db.transaction(touches_video_meta=False, deferred=True) as conn:
+            return await self._refresh_counts(conn, job_id, only_changed=only_changed, minimum_total=minimum_total)
 
     async def finish_job(
         self, job_id: int, status: str, error_message: str = "", *, cancel_items: bool = False,
@@ -2285,8 +2403,7 @@ class Repository:
             if cursor.rowcount and status == "completed":
                 status, message = "partial_failed", item_message
         if job_uses_item_counts(job):
-            async with conn.execute(_RECALCULATE_JOB_COUNTS, (job_id,)):
-                pass
+            await self._refresh_counts(conn, job_id)
         job["params"].pop("resume_mode", None)
         async with conn.execute(
             "UPDATE jobs SET status = ?, error_message = ?, finished_at = ?, params_json = ? WHERE id = ?",

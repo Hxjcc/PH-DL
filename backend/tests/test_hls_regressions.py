@@ -194,7 +194,7 @@ async def test_separate_hls_audio_returns_clear_non_retryable_error(tmp_path, mo
         result = await hls.download_hls_to_mp4(**hls_download_args(
             tmp_path, session=session, playlist_url=str(server.make_url("/master.m3u8")), max_attempts=3,
         ))
-    assert not result.success and "音视频分离" in result.error
+    assert not result.success and not result.retryable and "音视频分离" in result.error
     assert hits == ["/master.m3u8"]
 
 

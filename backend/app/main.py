@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import logging.handlers
+import queue
+import threading
 from contextlib import asynccontextmanager
 from typing import Optional
 
@@ -32,29 +35,75 @@ from .services.login_ops import LoginOperationManager
 from .services.playback import PlaybackService
 
 
-def _configure_logging(env: EnvSettings) -> None:
+_logging_lock = threading.Lock()
+
+
+class _LogQueueHandler(logging.handlers.QueueHandler):
+    def __init__(self, listener: logging.handlers.QueueListener, propagate: bool) -> None:
+        super().__init__(listener.queue)
+        self.listener = listener
+        self.users = 1
+        self.previous_propagate = propagate
+        self.dropped = 0
+
+    def enqueue(self, record: logging.LogRecord) -> None:
+        try:
+            self.queue.put_nowait(record)
+        except queue.Full:
+            # Never fall back to synchronous stderr when the disk is stalled.
+            self.dropped += 1
+
+
+class _LogListener(logging.handlers.QueueListener):
+    def enqueue_sentinel(self) -> None:
+        # stop() runs in a worker thread. Wait briefly for space even if the queue is full.
+        if self._thread is not None and not self._thread.is_alive():
+            return
+        try:
+            self.queue.put(self._sentinel, timeout=5.0)
+        except queue.Full:
+            pass
+
+
+def _configure_logging(env: EnvSettings) -> _LogQueueHandler:
     logger = logging.getLogger("phdl")
-    logger.setLevel(logging.INFO)
-    if logger.handlers:
-        return
+    with _logging_lock:
+        for handler in logger.handlers:
+            if isinstance(handler, _LogQueueHandler):
+                handler.users += 1
+                return handler
 
-    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
-    sh = logging.StreamHandler()
-    sh.setFormatter(fmt)
-    logger.addHandler(sh)
+        fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
+        sinks: list[logging.Handler] = [logging.StreamHandler()]
+        try:
+            sinks.append(logging.handlers.RotatingFileHandler(
+                env.logs_dir / "phdl.log", maxBytes=10 * 1024 * 1024, backupCount=3, encoding="utf-8",
+            ))
+        except OSError:
+            pass
+        for sink in sinks:
+            sink.setFormatter(fmt)
+        listener = _LogListener(queue.Queue(maxsize=2048), *sinks)
+        queued = _LogQueueHandler(listener, logger.propagate)
+        listener.start()
+        logger.setLevel(logging.INFO)
+        logger.propagate = False
+        logger.addHandler(queued)
+        return queued
 
-    try:
-        env.ensure_dirs()
-        fh = logging.handlers.RotatingFileHandler(
-            env.logs_dir / "phdl.log",
-            maxBytes=10 * 1024 * 1024,
-            backupCount=3,
-            encoding="utf-8",
-        )
-        fh.setFormatter(fmt)
-        logger.addHandler(fh)
-    except OSError:
-        pass
+
+def _stop_logging(handler: _LogQueueHandler) -> None:
+    logger = logging.getLogger("phdl")
+    with _logging_lock:
+        handler.users -= 1
+        if handler.users:
+            return
+        logger.removeHandler(handler)
+        logger.propagate = handler.previous_propagate
+        handler.listener.stop()
+        for sink in handler.listener.handlers:
+            sink.close()
+        handler.close()
 
 
 def create_app(env_settings: Optional[EnvSettings] = None) -> FastAPI:
@@ -65,8 +114,15 @@ def create_app(env_settings: Optional[EnvSettings] = None) -> FastAPI:
         if env.admin_password.strip() in {"", "admin", "change-me-strong-password"} and not env.allow_insecure_default_password:
             raise RuntimeError("PHDL_ADMIN_PASSWORD 必须设置为非空且非默认的管理员密码。")
         env.ensure_dirs()
-        _configure_logging(env)
+        handler = _configure_logging(env)
+        try:
+            async with running_services(app):
+                yield
+        finally:
+            await asyncio.to_thread(_stop_logging, handler)
 
+    @asynccontextmanager
+    async def running_services(app: FastAPI):
         db = Database(env.db_path)
         await db.connect()
         repo = Repository(db, rclone_bin=env.rclone_bin)

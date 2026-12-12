@@ -1,6 +1,6 @@
 """Unified SQLite database schema and versioned migrations."""
 
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 18
 
 TARGET_IDENTITY_TYPE = """
     CASE
@@ -373,6 +373,14 @@ MIGRATIONS: list[tuple[int, list[str]]] = [
             "COALESCE(downloaded_at, uploaded_at, created_at) DESC, viewkey DESC);",
             "CREATE INDEX IF NOT EXISTS idx_videos_site_uploader_published "
             "ON videos(site, LOWER(uploader), published_at DESC, "
+            "COALESCE(downloaded_at, uploaded_at, created_at) DESC, viewkey DESC);",
+        ],
+    ),
+    (
+        18,
+        [
+            "CREATE INDEX IF NOT EXISTS idx_videos_quality_published "
+            "ON videos(quality, published_at DESC, "
             "COALESCE(downloaded_at, uploaded_at, created_at) DESC, viewkey DESC);",
         ],
     ),

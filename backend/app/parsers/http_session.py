@@ -264,19 +264,21 @@ class TaskHttpContext:
         """Honor task-wide rate-limit cooldowns and smooth concurrent request bursts."""
         while True:
             remaining = self._cooldown_until - time.monotonic()
-            if remaining <= 0:
-                break
-            stagger = random.uniform(0.05, 0.45) if self.retry_delay_base > 0 else 0.0
-            await until_stopped(asyncio.sleep(remaining + stagger), self.cancel_event)
-
-        if self.min_request_interval > 0:
+            if remaining > 0:
+                stagger = random.uniform(0.05, 0.45) if self.retry_delay_base > 0 else 0.0
+                await until_stopped(asyncio.sleep(remaining + stagger), self.cancel_event)
+                continue
+            if self.min_request_interval <= 0:
+                return
             async with self._pacing_lock:
                 now = time.monotonic()
-                wait_s = max(0.0, self._next_dispatch_at - now)
-                step = self.min_request_interval * random.uniform(0.75, 1.25)
-                self._next_dispatch_at = max(now, self._next_dispatch_at) + step
-            if wait_s > 0:
-                await until_stopped(asyncio.sleep(wait_s), self.cancel_event)
+                if now < self._cooldown_until:
+                    continue
+                wait_s = self._next_dispatch_at - now
+                if wait_s <= 0:
+                    self._next_dispatch_at = now + self.min_request_interval * random.uniform(0.75, 1.25)
+                    return
+            await until_stopped(asyncio.sleep(wait_s), self.cancel_event)
 
     async def _extend_cooldown(
         self,

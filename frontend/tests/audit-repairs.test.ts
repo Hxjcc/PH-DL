@@ -282,7 +282,7 @@ test('a summary exports the original TXT using the full job only on demand', asy
   try {
     assert.equal(detail.mock.calls.length, 0)
     await download()
-    assert.deepEqual(detail.mock.calls, [[42, { page: 1, page_size: 1 }]])
+    assert.deepEqual(detail.mock.calls, [[42, { page: 1, page_size: 1, include_export: true }]])
     const blob = createUrl.mock.calls[0][0]
     assert.ok(blob instanceof Blob)
     assert.equal(await blob.text(), 'https://example.test/clip\n')

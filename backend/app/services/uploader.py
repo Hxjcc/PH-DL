@@ -15,13 +15,14 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Set, Tuple, TypeVar
 
 from ..cancel import StopRequested, until_stopped
 from ..config import RuntimeSettings
 from .filename import is_valid_video_file
 from .subprocesses import run_bounded_process
 
+_T = TypeVar("_T")
 FileSnapshot = Tuple[int, int, int, int, int]
 UploadProgressCallback = Callable[[str, int, int, float, str], None]  # (viewkey, bytes_sent, total, speed_bps, phase)
 UploadVerifiedCallback = Callable[[str, FileSnapshot, str, str], Awaitable[None]]  # (viewkey, snapshot, remote_path, remote_dir)
@@ -212,6 +213,47 @@ class UploadSessionCache:
     budget: Optional[UploadBudget] = None
     remote_buffer_options: Dict[str, Dict[str, str]] = field(default_factory=dict)
     hash_sem: Optional[asyncio.Semaphore] = field(default=None, repr=False)
+
+    cancel_event: Optional[asyncio.Event] = field(default=None, repr=False)
+    remote_type_tasks: Dict[str, asyncio.Task[Optional[str]]] = field(default_factory=dict, repr=False)
+    buffer_option_tasks: Dict[str, asyncio.Task[Dict[str, str]]] = field(default_factory=dict, repr=False)
+    mkdir_tasks: Dict[str, asyncio.Task[Tuple[int, str, str]]] = field(default_factory=dict, repr=False)
+
+    async def initialize(
+        self,
+        tasks: Dict[str, asyncio.Task[_T]],
+        key: str,
+        start: Callable[[], Awaitable[_T]],
+        stop: Optional[asyncio.Event],
+        *,
+        cached: Optional[Callable[[], Tuple[bool, _T]]] = None,
+    ) -> _T:
+        def finished(task: asyncio.Task[_T]) -> None:
+            if tasks.get(key) is task:
+                del tasks[key]
+            if not task.cancelled():
+                task.exception()  # The last waiter may already have stopped.
+
+        if stop is not None and stop.is_set():
+            raise StopRequested
+        async with self._lock:
+            if cached is not None:
+                hit, value = cached()
+                if hit:
+                    return value
+            task = tasks.get(key)
+            if task is None:
+                task = asyncio.create_task(start())
+                tasks[key] = task
+                task.add_done_callback(finished)
+        if stop is None:
+            return await asyncio.shield(task)
+        return await until_stopped(asyncio.shield(task), stop)
+
+    async def drain_initializers(self) -> None:
+        tasks = [*self.remote_type_tasks.values(), *self.buffer_option_tasks.values(), *self.mkdir_tasks.values()]
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
 
 class UploadBudget:
@@ -1208,69 +1250,84 @@ async def upload_file_batch(
     remote_key = remote_name.lower()
     budget = session_cache.budget if session_cache is not None else None
     remote_options: Dict[str, str] = {}
-    if session_cache is not None:
-        async with session_cache._lock:
-            if remote_key in session_cache.remote_types:
-                remote_type = session_cache.remote_types[remote_key]
-            else:
-                remote_type = await detect_remote_type(settings, cancel_event=cancel_event)
-                if cancel_event is None or not cancel_event.is_set():
-                    session_cache.remote_types[remote_key] = remote_type
-                    session_cache.remote_type = remote_type
-                    session_cache.remote_type_checked = True
-            if budget is not None and remote_type in _CHUNK_SIZE_DEFAULTS and remote_type != "pikpak":
-                if remote_key not in session_cache.remote_buffer_options:
-                    session_cache.remote_buffer_options[remote_key] = await _read_remote_buffer_options(
-                        rclone, remote_name, cancel_event,
-                    )
-                remote_options = session_cache.remote_buffer_options[remote_key]
-    else:
-        remote_type = await detect_remote_type(settings, cancel_event=cancel_event)
+    # Initializers belong to the upload session. Stopping one waiter must leave
+    # other workers waiting on the same remote or directory unaffected.
+    cache = session_cache or UploadSessionCache(cancel_event=cancel_event)
 
-    need_mkdir = True
-    if session_cache is not None:
-        async with session_cache._lock:
-            if remote_dir in session_cache.created_remote_dirs:
-                need_mkdir = False
-            else:
-                rc_mk, _, err_mk = await _run_cmd(
-                    [rclone, "mkdir", remote_dir, f"--log-level={settings.rclone_log_level}"],
-                    timeout=min(settings.rclone_timeout_seconds, 60),
-                    cancel_event=cancel_event,
-                )
-                if rc_mk != 0:
-                    result.failed_viewkeys.extend(entries)
-                    err_msg, fatal_msg = summarize_rclone_error(
-                        err_mk.splitlines(),
-                        rc=rc_mk,
-                        remote_type=remote_type,
-                        action="mkdir",
-                    )
-                    result.error = err_msg or f"rclone mkdir 失败 (code={rc_mk})"
-                    if fatal_msg:
-                        result.fatal_limit_error = fatal_msg
-                    return result
-                session_cache.created_remote_dirs.add(remote_dir)
-                need_mkdir = False
+    async def detect() -> Optional[str]:
+        kind = await detect_remote_type(settings, cancel_event=cache.cancel_event)
+        if cache.cancel_event is None or not cache.cancel_event.is_set():
+            cache.remote_types[remote_key] = kind
+            cache.remote_type = kind
+            cache.remote_type_checked = True
+        return kind
 
-    if need_mkdir:
-        rc_mk, _, err_mk = await _run_cmd(
+    async def read_options() -> Dict[str, str]:
+        options = await _read_remote_buffer_options(rclone, remote_name, cache.cancel_event)
+        if cache.cancel_event is None or not cache.cancel_event.is_set():
+            cache.remote_buffer_options[remote_key] = options
+        return options
+
+    async def mkdir() -> Tuple[int, str, str]:
+        outcome = await _run_cmd(
             [rclone, "mkdir", remote_dir, f"--log-level={settings.rclone_log_level}"],
             timeout=min(settings.rclone_timeout_seconds, 60),
-            cancel_event=cancel_event,
+            cancel_event=cache.cancel_event,
         )
-        if rc_mk != 0:
-            result.failed_viewkeys.extend(entries)
-            err_msg, fatal_msg = summarize_rclone_error(
-                err_mk.splitlines(),
-                rc=rc_mk,
-                remote_type=remote_type,
-                action="mkdir",
+        if outcome[0] == 0:
+            cache.created_remote_dirs.add(remote_dir)
+        return outcome
+
+    try:
+        if session_cache is None:
+            remote_type = await detect()
+        elif remote_key in cache.remote_types:
+            remote_type = cache.remote_types[remote_key]
+        else:
+            remote_type = await cache.initialize(
+                cache.remote_type_tasks,
+                remote_key,
+                detect,
+                cancel_event,
+                cached=lambda: (remote_key in cache.remote_types, cache.remote_types.get(remote_key)),
             )
-            result.error = err_msg or f"rclone mkdir 失败 (code={rc_mk})"
-            if fatal_msg:
+        if budget is not None and remote_type in _CHUNK_SIZE_DEFAULTS and remote_type != "pikpak":
+            if remote_key in cache.remote_buffer_options:
+                remote_options = cache.remote_buffer_options[remote_key]
+            else:
+                remote_options = await cache.initialize(
+                    cache.buffer_option_tasks,
+                    remote_key,
+                    read_options,
+                    cancel_event,
+                    cached=lambda: (
+                        remote_key in cache.remote_buffer_options,
+                        cache.remote_buffer_options.get(remote_key, {}),
+                    ),
+                )
+        if remote_dir not in cache.created_remote_dirs:
+            if session_cache is None:
+                rc_mk, _, err_mk = await mkdir()
+            else:
+                rc_mk, _, err_mk = await cache.initialize(
+                    cache.mkdir_tasks,
+                    remote_dir,
+                    mkdir,
+                    cancel_event,
+                    cached=lambda: (remote_dir in cache.created_remote_dirs, (0, "", "")),
+                )
+            if rc_mk != 0:
+                result.failed_viewkeys.extend(entries)
+                err_msg, fatal_msg = summarize_rclone_error(
+                    err_mk.splitlines(), rc=rc_mk, remote_type=remote_type, action="mkdir",
+                )
+                result.error = err_msg or f"rclone mkdir 失败 (code={rc_mk})"
                 result.fatal_limit_error = fatal_msg
-            return result
+                return result
+    except StopRequested:
+        result.failed_viewkeys.extend(entries)
+        result.error = "rclone 执行已取消"
+        return result
 
     def _make_stderr_handler(
         subset: Dict[str, Tuple[Path, str, str, FileSnapshot]],

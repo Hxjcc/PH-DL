@@ -126,6 +126,7 @@ class SubscriberQueue(asyncio.Queue[Dict[str, Any]]):
     def __init__(self) -> None:
         super().__init__(maxsize=500)
         self._needs_resync = False
+        self._resync_enqueued = False
 
     def publish(self, packet: Dict[str, Any]) -> None:
         if self.full():
@@ -136,16 +137,21 @@ class SubscriberQueue(asyncio.Queue[Dict[str, Any]]):
                     del self._queue[index]
                     break
             else:
-                self.get_nowait()
+                if self.get_nowait()["type"] == "resync_required":
+                    self.mark_resync_dequeued()
                 self._needs_resync = True
             self.task_done()
         self.put_nowait(packet)
 
     def enqueue_resync_if_needed(self) -> None:
-        if self._needs_resync and not self.full():
+        if self._needs_resync and not self._resync_enqueued and not self.full():
             # Deliver after the remaining backlog so older state cannot overtake the refresh.
             self.put_nowait({"type": "resync_required", "data": {}})
+            self._resync_enqueued = True
             self._needs_resync = False
+
+    def mark_resync_dequeued(self) -> None:
+        self._resync_enqueued = False
 
 
 class EventBus:

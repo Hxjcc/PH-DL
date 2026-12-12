@@ -81,6 +81,7 @@ interface AppState {
   _wsClient: Pick<EventStreamClient, 'connect' | 'disconnect'> | null
   _wsOpenedOnce: boolean
   _wsGraceTimer: Timer | null
+  _resyncTimer: Timer | null
   _overviewTimer: Timer | null
   _overviewRequestedAt: number
 }
@@ -100,7 +101,7 @@ interface RequestResults {
 }
 
 type RequestHandler<T> = (context: { isLatest: () => boolean }) => Promise<T>
-type JobDetailCache = Pick<AppState, 'jobItems' | 'jobItemMeta' | 'liveProgress' | 'authenticated'> & {
+type JobDetailCache = Pick<AppState, 'jobs' | 'jobItems' | 'jobItemMeta' | 'liveProgress' | 'authenticated'> & {
   loadJobDetail: (jobId: number, query?: JobDetailQuery) => Promise<JobDetailResponse>
 }
 
@@ -169,8 +170,8 @@ const deletedJobVersions = new Map<number, number>()
 let progressVersion = 0
 let deletionVersion = 0
 
-function defaultJobDetailQueryFor(job: Pick<JobRecord, 'total_items'> | null | undefined): Required<JobDetailQuery> | undefined {
-  if (Number(job?.total_items || 0) > JOB_PAGINATION_THRESHOLD) {
+function defaultJobDetailQueryFor(job: Pick<JobRecord, 'total_items' | 'status'> | null | undefined): Required<JobDetailQuery> | undefined {
+  if (job?.status === 'scanning' || Number(job?.total_items || 0) > JOB_PAGINATION_THRESHOLD) {
     return { page: 1, page_size: DEFAULT_JOB_ITEMS_PAGE_SIZE, status: 'all' }
   }
   return undefined
@@ -607,7 +608,7 @@ function scheduleJobItemsReload(store: JobDetailCache, jobId: number | undefined
     jobItemsReloadTimers.delete(jid)
     jobItemsReloadDeadlines.delete(jid)
     if (!store.authenticated || (!Array.isArray(store.jobItems[jid]) && !jobItemPins.has(jid))) return
-    const query = jobDetailQueries.get(jid)
+    const query = jobDetailQueries.get(jid) ?? defaultJobDetailQueryFor(store.jobs.find(job => job.id === jid))
     ;(query ? store.loadJobDetail(jid, query) : store.loadJobDetail(jid)).catch(() => {})
   }, delayMs)
   jobItemsReloadTimers.set(jid, timer)
@@ -868,6 +869,7 @@ export const useAppStore = defineStore('app', {
       _wsClient: null,
       _wsOpenedOnce: false,
       _wsGraceTimer: null,
+      _resyncTimer: null,
       _overviewTimer: null,
       _overviewRequestedAt: 0,
     }
@@ -1050,6 +1052,8 @@ export const useAppStore = defineStore('app', {
 
     _resetSessionState() {
       this._overviewRequestedAt = 0
+      clearTimeout(this._resyncTimer ?? undefined)
+      this._resyncTimer = null
       if (this._overviewTimer) {
         clearTimeout(this._overviewTimer)
         this._overviewTimer = null
@@ -2101,6 +2105,8 @@ export const useAppStore = defineStore('app', {
             this.refreshOverview()
             if (this.jobsLoaded || Object.keys(this.cancellingJobIds).length > 0) this.refreshJobs()
             if (reconnected) {
+              clearTimeout(this._resyncTimer ?? undefined)
+              this._resyncTimer = null
               this._refreshWorkspaceAfterResync()
             } else {
               for (const [jid, status] of jobItemAccessOrder) {
@@ -2169,14 +2175,19 @@ export const useAppStore = defineStore('app', {
           } else if (msg.type === 'jobs_deleted') {
             this.removeJobs(msg.data.job_ids)
           } else if (msg.type === 'resync_required') {
+            // Invalidate speculative responses immediately, but refresh once at the end of the window.
+            for (const jid of jobItemSliceGenerations.keys()) markJobItemPageSlicesStale(jid)
+            if (this._resyncTimer !== null) return
             const epoch = sessionEpoch
-            void Promise.allSettled([getInflight('jobs'), getInflight('overview')]).then(() => {
-              if (this.authenticated && epoch === sessionEpoch) {
-                void this.refreshJobs()
-                void this.refreshOverview()
-              }
-            })
-            this._refreshWorkspaceAfterResync()
+            this._resyncTimer = setTimeout(async () => {
+              this._resyncTimer = null
+              if (!this.authenticated || epoch !== sessionEpoch) return
+              this._refreshWorkspaceAfterResync()
+              await Promise.allSettled([getInflight('jobs'), getInflight('overview')])
+              if (!this.authenticated || epoch !== sessionEpoch) return
+              void this.refreshJobs()
+              void this.refreshOverview()
+            }, 1200)
           } else if (msg.type === 'item_progress') {
             if ('cleared' in msg.data && msg.data.cleared) {
               clearSingleLiveProgress(this, Number(msg.data.job_id || 0), Number(msg.data.item_id || 0))
@@ -2220,6 +2231,8 @@ export const useAppStore = defineStore('app', {
     },
 
     stopRealtime() {
+      clearTimeout(this._resyncTimer ?? undefined)
+      this._resyncTimer = null
       clearPendingLiveProgress()
       clearPendingSchedulerStatus()
       clearPendingItemUpdates()

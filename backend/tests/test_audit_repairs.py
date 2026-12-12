@@ -164,8 +164,9 @@ def test_jobs_overview_and_ws_send_summaries_while_detail_preserves_export(clien
     assert listed["has_export_text"] is True
     assert "params_json" not in listed and "export_text" not in listed
     detail = client.get(f"/api/jobs/{job_id}?page=1&page_size=1").json()["job"]
-    assert detail["params"]["urls"] == urls
-    assert detail["export_text"] == export_text
+    assert detail == listed
+    exported = client.get(f"/api/jobs/{job_id}?page=1&page_size=1&include_export=true").json()["job"]
+    assert exported == {**listed, "export_text": export_text}
 
 
 async def test_job_housekeeping_and_empty_backfill_keep_video_cache_version(engine):

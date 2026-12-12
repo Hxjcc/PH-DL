@@ -6,7 +6,7 @@ import asyncio
 import shutil
 import time
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -28,6 +28,7 @@ class UploadQueuedItem:
     enqueued_seq: int = 0
     published_at: str = ""
     site: str = "pornhub"
+    enqueued_at: float = field(default_factory=time.monotonic)
 
 
 class AdaptiveDiskScheduler:
@@ -172,6 +173,7 @@ class AdaptiveDiskScheduler:
         *,
         will_upload: bool,
         required_bytes: int = 0,
+        is_hls: bool = False,
         cancel_event: asyncio.Event,
         on_wait: Optional[Callable[[str], None]] = None,
         on_request_flush: Optional[Callable[[], None]] = None,
@@ -188,7 +190,13 @@ class AdaptiveDiskScheduler:
                         f"VPS 磁盘可用空间不足（{free / GIB:.2f} GB < {self.min_free_disk_gb:.2f} GB），已停止继续下载。",
                     )
             async with self._cond:
-                while not cancel_event.is_set() and self.active_downloads >= self.max_downloads:
+                while not cancel_event.is_set() and (
+                    self.active_downloads >= self.max_downloads
+                    or (is_hls and not req and self.keep_free_bytes and self.active_downloads
+                        and self.compute_waterline()[0] != "green")
+                ):
+                    if on_request_flush is not None:
+                        on_request_flush()
                     await self._wait_with_cancel(cancel_event, timeout=1.0)
                 if cancel_event.is_set():
                     return False, "已取消"
@@ -202,6 +210,9 @@ class AdaptiveDiskScheduler:
             async with self._cond:
                 while not cancel_event.is_set():
                     level, allowed, free, headroom = self.compute_waterline()
+                    if is_hls and not req and self.keep_free_bytes > 0 and level != "green":
+                        # Keep room for the raw stream and its MP4 until remux completes.
+                        allowed = min(allowed, 1)
                     too_many_pending = self.pending_upload_count >= self.max_pending_upload_files
                     space_blocked = req > 0 and self.keep_free_bytes > 0 and headroom < req
                     no_releasable_work = self.pending_upload_count == 0 and self.active_downloads == 0
@@ -292,10 +303,31 @@ class AdaptiveDiskScheduler:
             self._cond.notify_all()
         self.emit_status()
 
-    async def on_upload_queued(self, size_bytes: int) -> None:
+    async def acquire_pending_capacity(
+        self, cancel_event: asyncio.Event, on_request_flush: Optional[Callable[[], None]] = None,
+        *, size_bytes: int = 0,
+    ) -> bool:
+        """Atomically reserve queue capacity for new downloads and existing local files."""
         size = max(0, int(size_bytes))
-        self.record_video_size(size)
         async with self._cond:
+            while self.pending_upload_count >= self.max_pending_upload_files and not cancel_event.is_set():
+                if on_request_flush is not None:
+                    on_request_flush()
+                await self._wait_with_cancel(cancel_event)
+            if cancel_event.is_set():
+                return False
+            self.record_video_size(size)
+            self.pending_upload_count += 1
+            self.pending_upload_bytes += size
+            self._cond.notify_all()
+        self.emit_status()
+        return True
+
+    async def on_upload_queued(self, size_bytes: int) -> None:
+        """Non-blocking accounting helper for legacy callers; backpressured paths use acquire_pending_capacity."""
+        size = max(0, int(size_bytes))
+        async with self._cond:
+            self.record_video_size(size)
             self.pending_upload_count += 1
             self.pending_upload_bytes += size
             self._cond.notify_all()
@@ -353,6 +385,7 @@ class SmartUploadPool:
 
     SMALL_FILE_THRESHOLD_BYTES = 150 * MIB
     MAX_SMALL_BATCH = 3
+    MAX_BATCH_WAIT_SECONDS = 3.0
 
     def __init__(
         self,
@@ -413,9 +446,14 @@ class SmartUploadPool:
         if self._downloads_done or self._flush_requested or self.batch_trigger_size <= 1:
             return {(it.site, it.uploader_folder, it.download_dir) for it in self._items}
         counts: Dict[Tuple[str, str, Path], int] = defaultdict(int)
+        ready = set()
+        cutoff = time.monotonic() - self.MAX_BATCH_WAIT_SECONDS
         for it in self._items:
-            counts[(it.site, it.uploader_folder, it.download_dir)] += 1
-        return {k for k, c in counts.items() if c >= self.batch_trigger_size}
+            key = (it.site, it.uploader_folder, it.download_dir)
+            counts[key] += 1
+            if counts[key] >= self.batch_trigger_size or it.enqueued_at <= cutoff:
+                ready.add(key)
+        return ready
 
     async def take_next_chunk(self, cancel_event: asyncio.Event) -> Optional[List[UploadQueuedItem]]:
         """Block until a ready chunk is available, or return None when finished/cancelled."""
@@ -439,8 +477,10 @@ class SmartUploadPool:
                     else:
                         same_group.sort(key=lambda x: x.enqueued_seq)
 
-                    if self.chunk_size > 1:
-                        selected = same_group[: self.chunk_size]
+                    if anchor.file_size >= self.SMALL_FILE_THRESHOLD_BYTES:
+                        selected = [anchor]
+                    elif self.chunk_size > 1:
+                        selected = [it for it in same_group if it.file_size < self.SMALL_FILE_THRESHOLD_BYTES][:self.chunk_size]
                     elif (
                         self.allow_small_micro_batch
                         and not prefer_largest
