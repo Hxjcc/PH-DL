@@ -6,6 +6,7 @@ import { createRenderer, defineComponent, h, KeepAlive, nextTick, ref, ssrContex
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { api } from '../src/api/client'
 import JobCard from '../src/components/JobCard.vue'
+import Select from '../src/components/ui/Select.vue'
 import VideoPlaybackDialog from '../src/components/VideoPlaybackDialog.vue'
 import { useCloseOnExternalScroll } from '../src/composables/useCloseOnExternalScroll'
 import { useAppStore } from '../src/stores/app'
@@ -429,6 +430,70 @@ test('a hidden KeepAlive logs view keeps its rendered snapshot and catches up an
     await nextTick()
     assert.deepEqual(rendered.value.map(entry => entry.id), [1, 2])
     assert.equal(box.scrollTop, box.scrollHeight)
+  } finally {
+    app.unmount()
+  }
+})
+
+test('select virtualizes large option lists, centers the active item on open, and avoids closed-state SelectContent pre-mounting', async () => {
+  const options = [
+    { label: '全部上传者', value: '' },
+    ...Array.from({ length: 1000 }, (_, i) => ({ label: `Uploader ${i + 1}`, value: `u_${i + 1}` })),
+  ]
+  const emitted: string[] = []
+  let openRef!: Ref<boolean>
+  let isVirtualized!: Ref<boolean>
+  let renderedOptions!: Ref<Array<{ option: { label: string; encoded: string }; index: number }>>
+  let selectedLabel!: Ref<string>
+  let scrollTop!: Ref<number>
+  let selectOption!: (encoded: string) => void
+
+  const host = setupOnly(Select as unknown as Component, (bindings) => {
+    openRef = bindings.open as typeof openRef
+    isVirtualized = bindings.isVirtualized as typeof isVirtualized
+    renderedOptions = bindings.renderedOptions as typeof renderedOptions
+    selectedLabel = bindings.selectedLabel as typeof selectedLabel
+    scrollTop = bindings.scrollTop as typeof scrollTop
+    selectOption = bindings.selectOption as typeof selectOption
+  })
+  const app = createTestApp(
+    defineComponent({
+      setup: () => () =>
+        h(host, {
+          modelValue: 'u_500',
+          options,
+          'onUpdate:modelValue': (val: string) => emitted.push(`update:${val}`),
+          onChange: (val: string) => emitted.push(`change:${val}`),
+        }),
+    })
+  )
+  app.mount(node())
+  try {
+    assert.equal(isVirtualized.value, true)
+    assert.equal(selectedLabel.value, 'Uploader 500')
+    assert.ok(renderedOptions.value.length <= 24)
+
+    openRef.value = true
+    await nextTick()
+    assert.ok(scrollTop.value > 0)
+    assert.ok(renderedOptions.value.length <= 24)
+    assert.ok(renderedOptions.value.some((item) => item.option.encoded === 'u_500'))
+
+    // Clicking the already-selected option closes without firing redundant updates.
+    selectOption('u_500')
+    assert.equal(openRef.value, false)
+    assert.deepEqual(emitted, [])
+
+    // Selecting a new option emits update:modelValue + change and closes immediately.
+    openRef.value = true
+    await nextTick()
+    selectOption('u_750')
+    assert.equal(openRef.value, false)
+    assert.deepEqual(emitted, ['update:u_750', 'change:u_750'])
+
+    const source = readFileSync(new URL('../src/components/ui/Select.vue', import.meta.url), 'utf8')
+    assert.match(source, /PopoverContent/)
+    assert.doesNotMatch(source, /SelectContent/)
   } finally {
     app.unmount()
   }

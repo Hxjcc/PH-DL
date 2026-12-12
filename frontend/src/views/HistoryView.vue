@@ -71,6 +71,11 @@ const loading = ref(false)
 const fetching = ref(false)
 const refreshing = ref(false)
 const mobileFiltersOpen = ref(false)
+const mobileFiltersMounted = ref(false)
+function toggleMobileFilters() {
+  if (!mobileFiltersMounted.value) mobileFiltersMounted.value = true
+  mobileFiltersOpen.value = !mobileFiltersOpen.value
+}
 const enriching = ref(false)
 const batchDeleting = ref(false)
 const playingVideo = shallowRef<VideoRecord | null>(null)
@@ -100,7 +105,7 @@ const renderedMobileItems = computed(() =>
     : items.value.slice(0, INITIAL_MOBILE_ITEMS)
 )
 const total = ref(cached && initialIsDefault ? cached.total : 0)
-const facets = ref<HistoryFacets>(
+const facets = shallowRef<HistoryFacets>(
   cached
     ? {
         uploaders: [...(cached.facets?.uploaders || [])],
@@ -1082,7 +1087,7 @@ onViewDeactivated(() => {
               'h-10 px-3 shrink-0 gap-1.5',
               mobileFiltersOpen || activeFilterCount > 0 ? 'border-brand/40 bg-brand/8 text-brand' : '',
             ]"
-            @click="mobileFiltersOpen = !mobileFiltersOpen"
+            @click="toggleMobileFilters"
           >
             <SlidersHorizontal class="w-3.5 h-3.5" />
             <span>筛选</span>
@@ -1098,7 +1103,11 @@ onViewDeactivated(() => {
           </Button>
         </div>
 
-        <div v-if="isDesktop || mobileFiltersOpen" class="grid grid-cols-2 gap-2 md:contents">
+        <div
+          v-if="isDesktop || mobileFiltersMounted"
+          v-show="isDesktop || mobileFiltersOpen"
+          class="grid grid-cols-2 gap-2 md:contents"
+        >
           <Select
             v-model="filters.site"
             :options="siteOptions"
@@ -1257,7 +1266,7 @@ onViewDeactivated(() => {
 
           <div
             v-else
-            :class="['divide-y divide-border transition-opacity duration-150', fetching ? 'opacity-65' : '']"
+            :class="['divide-y divide-border transition-opacity duration-150 history-list-contain', fetching ? 'opacity-65' : '']"
           >
             <div
               v-for="(v, idx) in renderedMobileItems"

@@ -254,6 +254,10 @@
   contain-intrinsic-size: auto none auto 74px;
 }
 
+.history-list-contain {
+  contain: layout style;
+}
+
 .cv-deferred-history-card {
   content-visibility: auto;
   contain-intrinsic-size: auto none auto 112px;
@@ -485,6 +489,7 @@ html.theme-fallback-transition * {
 }
 
 .select-content {
+  contain: layout style paint;
   will-change: opacity;
 }
 
