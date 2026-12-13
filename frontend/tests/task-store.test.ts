@@ -1655,3 +1655,20 @@ test('logout transition callback clears session state only when invoked', async 
     assert.equal(store.authenticated, false)
   } finally { store._resetSessionState() }
 })
+
+test('sessionCache preserves valid target avatar_cache_url and strips untrusted paths', () => {
+  const storage = mockSessionStorage('/targets')
+  const store = seedRouteStore()
+  try {
+    store.setTargetsCache([
+      { ...target, id: 10, avatar_cache_url: '/api/targets/10/avatar/abcdef012345' },
+      { ...target, id: 11, username: 'other', avatar_cache_url: '/api/targets/11/avatar/../../etc/passwd' },
+    ])
+    store.persistCache()
+    storage.pagehide()
+    assert.ok(storage.raw)
+    const parsed = JSON.parse(storage.raw)
+    assert.equal(parsed.targetsCache[0].avatar_cache_url, '/api/targets/10/avatar/abcdef012345')
+    assert.equal(parsed.targetsCache[1].avatar_cache_url, undefined)
+  } finally { store._resetSessionState() }
+})

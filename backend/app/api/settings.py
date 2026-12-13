@@ -10,7 +10,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ValidationError
 
 from ..config import REDACTED_PLACEHOLDER, RuntimeSettings
@@ -366,7 +366,7 @@ async def test_notify(container: AppContainer = Depends(require_auth)):
 
 
 @router.get("/avatar")
-async def get_account_avatar(container: AppContainer = Depends(require_auth)):
+async def get_account_avatar(request: Request, container: AppContainer = Depends(require_auth)):
     found = _find_avatar_file(container.env.resolved_data_dir)
     if not found:
         raise HTTPException(status_code=404, detail="未设置自定义头像")
@@ -378,10 +378,22 @@ async def get_account_avatar(container: AppContainer = Depends(require_auth)):
         raise HTTPException(status_code=404, detail="头像文件读取失败") from err
     if len(content) > MAX_AVATAR_BYTES or _detect_avatar_image(content) is None:
         raise HTTPException(status_code=404, detail="头像文件无效")
+    settings = await container.repo.get_settings()
+    req_version = (request.query_params.get("v") or "").strip()
+    is_versioned = bool(req_version and req_version == settings.account_avatar_version)
+    headers = {
+        "Cache-Control": "private, max-age=31536000, immutable" if is_versioned else "private, max-age=86400",
+        "X-Content-Type-Options": "nosniff",
+    }
+    if settings.account_avatar_version:
+        etag = f'"{settings.account_avatar_version}"'
+        headers["ETag"] = etag
+        if request.headers.get("if-none-match", "").strip() == etag:
+            return Response(status_code=304, headers=headers)
     return Response(
         content=content,
         media_type=mime,
-        headers={"Cache-Control": "private, max-age=86400"},
+        headers=headers,
     )
 
 

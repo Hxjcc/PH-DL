@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from fastapi import Depends, Request
 
@@ -14,6 +14,7 @@ from ..engine.events import EventBus
 from ..engine.loop_monitor import EventLoopMonitor
 from ..engine.scheduler import UpdateScheduler
 from ..engine.task_manager import TaskManager
+from ..services.avatar_cache import AvatarCacheService
 from ..services.login_ops import LoginOperationManager
 from ..services.playback import PlaybackService
 
@@ -30,6 +31,7 @@ class AppContainer:
     scheduler: UpdateScheduler
     playback: PlaybackService
     logins: LoginOperationManager
+    avatars: AvatarCacheService = field(default_factory=AvatarCacheService)
 
 
 def get_container(request: Request) -> AppContainer:

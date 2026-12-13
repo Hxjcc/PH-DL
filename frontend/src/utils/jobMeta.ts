@@ -3,7 +3,7 @@ import { isXhamsterUrlText } from './targetInput'
 import type { JobItemRecord, JobRecord, JobStatusCounts, LiveProgressEntry, ScanProgress, SiteKey, TargetRecord } from '../types/api'
 
 type VisualJob = Partial<Pick<JobRecord, 'id' | 'kind' | 'params' | 'export_text' | 'has_export_text' | 'label' | 'trigger'>>
-type VisualTarget = Partial<Pick<TargetRecord, 'id' | 'username' | 'site' | 'target_type' | 'display_name' | 'avatar_url' | 'enabled'>>
+type VisualTarget = Partial<Pick<TargetRecord, 'id' | 'username' | 'site' | 'target_type' | 'display_name' | 'avatar_url' | 'avatar_cache_url' | 'enabled'>>
 type TargetLookup = {
   byId: Map<number, VisualTarget>
   byName: Map<string, VisualTarget>
@@ -222,10 +222,13 @@ function makeAvatarEntry(
               ''
           ).trim()
     const username = isLiked || isFavorites ? '' : String(target.username || '').trim()
-    const avatarUrl =
+    const directAvatarUrl =
       isLiked || isFavorites
         ? ''
         : String(target.avatar_url || lookupProfileField(profileAvatars, target.username, fallbackName) || '').trim()
+    const cachedAvatarUrl = isLiked || isFavorites ? '' : String(target.avatar_cache_url || '').trim()
+    const avatarUrl = cachedAvatarUrl || directAvatarUrl
+    const fallbackAvatarUrl = cachedAvatarUrl && directAvatarUrl && cachedAvatarUrl !== directAvatarUrl ? directAvatarUrl : ''
     return {
       key: `target-${target.id || `${site}:${username || name}`}`,
       name: name || username || '未知目标',
@@ -233,6 +236,7 @@ function makeAvatarEntry(
       site,
       targetType: target.target_type || '',
       avatarUrl,
+      fallbackAvatarUrl,
       isLiked,
       isFavorites,
     }
@@ -255,6 +259,7 @@ function makeAvatarEntry(
     site: site || 'pornhub',
     targetType: isLiked ? 'liked' : isFavorites ? 'favorites' : tType,
     avatarUrl,
+    fallbackAvatarUrl: '',
     isLiked,
     isFavorites,
   }

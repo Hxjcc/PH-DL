@@ -7,6 +7,8 @@ import { useAppStore } from '../stores/app'
 import type { SiteKey, SubscriptionItem, TargetRecord } from '../types/api'
 import { targetTypeMeta } from '../utils/format'
 import { prepareAvatarDataUrl } from '../utils/avatarImage'
+import { resolveTargetAvatarUrls } from '../utils/avatarCache'
+import SoftAvatar from './SoftAvatar.vue'
 import Dialog from './ui/Dialog.vue'
 import Input from './ui/Input.vue'
 import Select from './ui/Select.vue'
@@ -78,8 +80,8 @@ const sourceAvatar = computed(() => {
 })
 const trackedAvatars = computed(() => new Map(
   (store.targetsCache || [])
-    .filter((target) => target.avatar_url && String(target.site || 'pornhub') === activeSite.value)
-    .map((target) => [avatarKey(target.target_type, target.username), target.avatar_url])
+    .filter((target) => (target.avatar_cache_url || target.avatar_url) && String(target.site || 'pornhub') === activeSite.value)
+    .map((target) => [avatarKey(target.target_type, target.username), target])
 ))
 const availableItems = computed(() =>
   activeSite.value === 'xhamster'
@@ -287,8 +289,18 @@ function avatarKey(type: string, username: string) { return `${type}:${username.
 function canShowAvatar(url: string | undefined): url is string { return Boolean(url && !failedAvatarUrls.value.has(url)) }
 function avatarFor(sub: SubscriptionItem) {
   if (canShowAvatar(sub.avatar_url)) return sub.avatar_url
-  const trackedUrl = trackedAvatars.value.get(avatarKey(sub.type, sub.username))
+  const trackedUrl = trackedAvatars.value.get(avatarKey(sub.type, sub.username))?.avatar_url
   return canShowAvatar(trackedUrl) ? trackedUrl : ''
+}
+function avatarDisplayFor(sub: SubscriptionItem) {
+  const tracked = trackedAvatars.value.get(avatarKey(sub.type, sub.username))
+  if (tracked) {
+    const resolved = resolveTargetAvatarUrls(tracked)
+    if (resolved.primary) {
+      return { primary: resolved.primary, fallback: resolved.fallback || sub.avatar_url || '' }
+    }
+  }
+  return { primary: sub.avatar_url || '', fallback: '' }
 }
 function markAvatarFailed(event: Event) {
   const url = (event.currentTarget as HTMLImageElement).getAttribute('src')
@@ -452,8 +464,19 @@ function confirm() {
             @click="toggle(sub)"
           >
             <span class="relative shrink-0">
-              <img v-if="avatarFor(sub)" :key="avatarFor(sub)" :src="avatarFor(sub)" alt="" aria-hidden="true" class="w-9 h-9 sm:w-10 sm:h-10 rounded-full object-cover bg-secondary" loading="lazy" decoding="async" referrerpolicy="no-referrer" @error="markAvatarFailed" />
-              <span v-else class="flex w-9 h-9 sm:w-10 sm:h-10 items-center justify-center rounded-full bg-secondary text-sm font-semibold text-muted-foreground">{{ (sub.display_name || sub.username).slice(0, 1).toUpperCase() }}</span>
+              <SoftAvatar
+                :src="avatarDisplayFor(sub).primary"
+                :fallback-src="avatarDisplayFor(sub).fallback"
+                :width="40"
+                :height="40"
+                loading="lazy"
+                container-class="w-9 h-9 sm:w-10 sm:h-10 rounded-full"
+                fallback-class="bg-secondary text-sm font-semibold text-muted-foreground"
+              >
+                <template #fallback>
+                  <span>{{ (sub.display_name || sub.username).slice(0, 1).toUpperCase() }}</span>
+                </template>
+              </SoftAvatar>
               <span v-if="selected.has(subKey(sub))" class="absolute -bottom-0.5 -right-0.5 flex w-4 h-4 items-center justify-center rounded-full bg-primary text-primary-foreground ring-2 ring-card" aria-hidden="true">
                 <Check class="w-2.5 h-2.5" />
               </span>

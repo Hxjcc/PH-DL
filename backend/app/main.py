@@ -195,6 +195,7 @@ def create_app(env_settings: Optional[EnvSettings] = None) -> FastAPI:
         resources.push_async_callback(loop_monitor.stop)
         resources.push_async_callback(app.state.container.playback.aclose)
         resources.push_async_callback(app.state.container.logins.shutdown)
+        resources.push_async_callback(app.state.container.avatars.aclose)
 
         queued = await tasks.restore_queued_jobs()
         tasks.start()

@@ -175,6 +175,7 @@ export interface TargetRecord {
   target_type: TargetType
   display_name: string
   avatar_url: string
+  avatar_cache_url?: string
   enabled: boolean
   baseline_pending?: boolean
   preferred_quality: string

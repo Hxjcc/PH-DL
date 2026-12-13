@@ -681,3 +681,87 @@ def test_account_avatar_upload_serve_delete_and_batch_targets_with_quality(tmp_p
         assert by_name["multi-a"]["preferred_quality"] == "2160,1080"
         assert by_name["multi-b"]["target_type"] == "pornstar"
         assert by_name["multi-b"]["preferred_quality"] == "1080"
+
+
+def test_target_avatar_disk_cache_immutable_etag_and_cleanup(tmp_path: Path, monkeypatch):
+    import base64
+    from contextlib import asynccontextmanager
+    from app.services import avatar_cache
+
+    tiny_jpg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
+    tiny_png = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+p6m4AAAAASUVORK5CYII="
+    )
+    upstream_calls = {"n": 0}
+
+    class _FakeContent:
+        async def iter_chunked(self, size: int):
+            yield tiny_jpg
+
+    class _FakeResp:
+        status = 200
+        content = _FakeContent()
+
+    @asynccontextmanager
+    async def fake_open_media(session, url, **kwargs):
+        upstream_calls["n"] += 1
+        yield _FakeResp()
+
+    monkeypatch.setattr(avatar_cache, "open_media_response", fake_open_media)
+
+    with _make_client(tmp_path) as client:
+        assert client.post("/api/auth/login", json={"password": "super-secret-password"}).status_code == 200
+        container = client.app.state.container
+        ph_avatar = "https://ei.phncdn.com/pics/users/0001/avatar.jpg"
+
+        async def _seed():
+            t1 = await container.repo.upsert_target("cached-model", "model", avatar_url=ph_avatar)
+            t2 = await container.repo.upsert_target("other-host", "model", avatar_url="https://untrusted.example/a.jpg")
+            return t1["id"], t2["id"]
+
+        tid1, tid2 = client.portal.call(_seed)
+        targets = {t["id"]: t for t in client.get("/api/targets").json()["items"]}
+        cache_url = targets[tid1]["avatar_cache_url"]
+        assert cache_url.startswith(f"/api/targets/{tid1}/avatar/")
+        assert targets[tid1]["avatar_url"] == ph_avatar
+        assert targets[tid2]["avatar_cache_url"] == ""
+
+        # First fetch pulls upstream once and caches to disk with immutable headers.
+        first = client.get(cache_url)
+        assert first.status_code == 200
+        assert first.content == tiny_jpg
+        assert first.headers["content-type"] == "image/jpeg"
+        assert "immutable" in first.headers["cache-control"]
+        assert first.headers["x-content-type-options"] == "nosniff"
+        etag = first.headers["etag"]
+        assert upstream_calls["n"] == 1
+
+        # Second fetch serves directly from disk without hitting upstream again.
+        second = client.get(cache_url)
+        assert second.status_code == 200 and second.content == tiny_jpg
+        assert upstream_calls["n"] == 1
+
+        # Matching If-None-Match returns 304 Not Modified.
+        not_mod = client.get(cache_url, headers={"If-None-Match": etag})
+        assert not_mod.status_code == 304
+
+        # Wrong version returns 404 with no-store.
+        wrong = client.get(f"/api/targets/{tid1}/avatar/000000000000")
+        assert wrong.status_code == 404
+        assert wrong.headers["cache-control"] == "no-store"
+
+        # Deleting the target removes its cached avatar file from disk.
+        avatar_dir = container.env.resolved_data_dir / "target_avatars"
+        assert any(p.name.startswith(f"{tid1}_") for p in avatar_dir.iterdir())
+        assert client.delete(f"/api/targets/{tid1}").status_code == 200
+        assert not any(p.name.startswith(f"{tid1}_") for p in avatar_dir.iterdir())
+
+        # Versioned account avatar also uses immutable + ETag + 304.
+        png_data_url = "data:image/png;base64," + base64.b64encode(tiny_png).decode("ascii")
+        up = client.post("/api/settings/avatar", json={"data_url": png_data_url})
+        assert up.status_code == 200
+        acct_url = up.json()["avatar_url"]
+        acct_res = client.get(acct_url)
+        assert acct_res.status_code == 200
+        assert "immutable" in acct_res.headers["cache-control"]
+        assert client.get(acct_url, headers={"If-None-Match": acct_res.headers["etag"]}).status_code == 304

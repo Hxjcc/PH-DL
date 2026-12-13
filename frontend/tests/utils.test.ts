@@ -20,6 +20,14 @@ import {
 } from '../src/utils/jobMeta'
 import { appendLiveLog, mergeLogsSnapshot } from '../src/utils/logBuffer'
 import {
+  isAvatarDecoded,
+  markAvatarBroken,
+  markAvatarDecoded,
+  resetAvatarCacheForTests,
+  resolveEffectiveAvatarSrc,
+  resolveTargetAvatarUrls,
+} from '../src/utils/avatarCache'
+import {
   buildTargetProfileVideosUrl,
   extractTargetFromInput,
   isXhamsterUrlText,
@@ -947,4 +955,46 @@ test('video imports deduplicate only within the same site', () => {
   const ph = 'https://www.pornhub.com/view_video.php?viewkey=xhSame01'
   const xh = 'https://xhamster.com/videos/xhSame01'
   assert.deepEqual(parseVideoLinks([ph, xh, ph, xh].join('\n')), { urls: [ph, xh], duplicates: 2, invalid: 0 })
+})
+
+test('avatarCache prefers same-origin cache url, falls back on error, and tracks decoded state', () => {
+  resetAvatarCacheForTests()
+  try {
+    const urls = resolveTargetAvatarUrls({
+      avatar_url: 'https://ei.phncdn.com/pics/users/1/avatar.jpg',
+      avatar_cache_url: '/api/targets/1/avatar/0123456789ab',
+    })
+    assert.deepEqual(urls, {
+      primary: '/api/targets/1/avatar/0123456789ab',
+      fallback: 'https://ei.phncdn.com/pics/users/1/avatar.jpg',
+    })
+    assert.equal(resolveEffectiveAvatarSrc(urls.primary, urls.fallback), urls.primary)
+    assert.equal(isAvatarDecoded(urls.primary), false)
+
+    markAvatarDecoded(urls.primary)
+    assert.equal(isAvatarDecoded(urls.primary), true)
+
+    markAvatarBroken(urls.primary)
+    assert.equal(isAvatarDecoded(urls.primary), false)
+    assert.equal(resolveEffectiveAvatarSrc(urls.primary, urls.fallback), urls.fallback)
+
+    markAvatarBroken(urls.fallback)
+    assert.equal(resolveEffectiveAvatarSrc(urls.primary, urls.fallback), '')
+
+    const visual = resolveJobVisual(
+      { id: 1, kind: 'manual_target', params: { usernames: ['alice'], target_type: 'model' } },
+      [{
+        id: 1,
+        username: 'alice',
+        display_name: 'Alice',
+        target_type: 'model',
+        avatar_url: 'https://ei.phncdn.com/pics/users/1/avatar.jpg',
+        avatar_cache_url: '/api/targets/1/avatar/0123456789ab',
+      }],
+    )
+    assert.equal(visual.avatars[0].avatarUrl, '/api/targets/1/avatar/0123456789ab')
+    assert.equal(visual.avatars[0].fallbackAvatarUrl, 'https://ei.phncdn.com/pics/users/1/avatar.jpg')
+  } finally {
+    resetAvatarCacheForTests()
+  }
 })

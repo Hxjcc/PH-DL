@@ -40,6 +40,8 @@ import {
   saveListPreference,
 } from '../utils/listPreferences'
 import { isCompactViewport, scheduleAfterPaint } from '../utils/afterPaint'
+import { resolveTargetAvatarUrls, warmAvatarUrl } from '../utils/avatarCache'
+import SoftAvatar from '../components/SoftAvatar.vue'
 import Card from '../components/ui/Card.vue'
 import Button from '../components/ui/Button.vue'
 import Badge from '../components/ui/Badge.vue'
@@ -594,8 +596,6 @@ function targetInitial(t: TargetRecord) {
   return (name[0] || 'P').toUpperCase()
 }
 
-const MAX_WARMED_AVATARS = 120
-const warmedAvatars = new Map<string, HTMLImageElement>()
 let avatarWarmHandle: number | null = null
 let avatarWarmUsesIdle = false
 
@@ -610,32 +610,8 @@ function cancelAvatarWarmSchedule() {
   avatarWarmUsesIdle = false
 }
 
-function warmAvatarUrl(url: string | null | undefined) {
-  if (typeof Image === 'undefined') return
-  const src = String(url || '').trim()
-  if (!src) return
-  const existing = warmedAvatars.get(src)
-  if (existing) {
-    warmedAvatars.delete(src)
-    warmedAvatars.set(src, existing)
-    return
-  }
-  const img = new Image()
-  img.referrerPolicy = 'no-referrer'
-  img.decoding = 'async'
-  img.onerror = () => {
-    if (warmedAvatars.get(src) === img) warmedAvatars.delete(src)
-  }
-  img.src = src
-  if (typeof img.decode === 'function') {
-    void img.decode().catch(() => {})
-  }
-  warmedAvatars.set(src, img)
-  while (warmedAvatars.size > MAX_WARMED_AVATARS) {
-    const oldest = warmedAvatars.keys().next().value
-    if (!oldest) break
-    warmedAvatars.delete(oldest)
-  }
+function targetAvatarUrls(t: TargetRecord) {
+  return resolveTargetAvatarUrls(t)
 }
 
 function warmTargetPageAvatars(page: number) {
@@ -644,7 +620,33 @@ function warmTargetPageAvatars(page: number) {
   const start = (page - 1) * size
   const slice = filteredTargets.value.slice(start, start + size)
   for (const t of slice) {
-    if (t.avatar_url) warmAvatarUrl(t.avatar_url)
+    const { primary } = resolveTargetAvatarUrls(t)
+    if (primary) warmAvatarUrl(primary)
+  }
+}
+
+function scheduleWarmVisibleAvatars(list: readonly TargetRecord[] = pagedTargets.value) {
+  cancelAvatarWarmSchedule()
+  if (list.length === 0) return
+  const page = currentPage.value
+  const run = () => {
+    avatarWarmHandle = null
+    avatarWarmUsesIdle = false
+    const immediateLimit = Math.min(list.length, 48)
+    for (let i = 0; i < immediateLimit; i++) {
+      const { primary } = resolveTargetAvatarUrls(list[i])
+      if (primary) warmAvatarUrl(primary)
+    }
+    if (pageSize.value <= 0 || pageSize.value > 48 || totalPages.value <= 1) return
+    warmTargetPageAvatars(page + 1)
+    warmTargetPageAvatars(page - 1)
+  }
+  if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
+    avatarWarmUsesIdle = true
+    avatarWarmHandle = window.requestIdleCallback(run, { timeout: 600 })
+  } else if (typeof window !== 'undefined') {
+    avatarWarmUsesIdle = false
+    avatarWarmHandle = window.setTimeout(run, 150)
   }
 }
 
@@ -655,35 +657,10 @@ function isDeferredTargetCard(idx: number) {
 watch(
   pagedTargets,
   (list) => {
-    cancelAvatarWarmSchedule()
-    if (list.length === 0) return
-    const page = currentPage.value
-    const run = () => {
-      avatarWarmHandle = null
-      avatarWarmUsesIdle = false
-      const immediateLimit = Math.min(list.length, 48)
-      for (let i = 0; i < immediateLimit; i++) {
-        if (list[i]?.avatar_url) warmAvatarUrl(list[i].avatar_url)
-      }
-      if (pageSize.value <= 0 || pageSize.value > 48 || totalPages.value <= 1) return
-      warmTargetPageAvatars(page + 1)
-      warmTargetPageAvatars(page - 1)
-    }
-    if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
-      avatarWarmUsesIdle = true
-      avatarWarmHandle = window.requestIdleCallback(run, { timeout: 600 })
-    } else if (typeof window !== 'undefined') {
-      avatarWarmUsesIdle = false
-      avatarWarmHandle = window.setTimeout(run, 150)
-    }
+    scheduleWarmVisibleAvatars(list)
   },
   { immediate: true },
 )
-
-function handleAvatarError(t: TargetRecord) {
-  if (t.avatar_url) warmedAvatars.delete(t.avatar_url)
-  t.avatar_url = ''
-}
 
 let loadingTimer: ReturnType<typeof setTimeout> | null = null
 let activatedOnce = false
@@ -733,6 +710,7 @@ watch(
 
 onViewActivated(() => {
   scheduleFullTargetsRender()
+  scheduleWarmVisibleAvatars()
   const staleMs = store.wsConnected ? 30_000 : 5_000
   if (!activatedOnce) {
     activatedOnce = true
@@ -765,7 +743,6 @@ onViewDeactivated(() => {
 })
 onUnmounted(() => {
   clearLoadingTimer()
-  warmedAvatars.clear()
 })
 
 let scheduleSave = Promise.resolve(true)
@@ -1345,29 +1322,21 @@ async function handleDelete(t: TargetRecord) {
 
             <!-- Avatar + Name + Meta -->
             <div class="flex items-center gap-3.5 min-w-0">
-              <img
-                v-if="t.avatar_url"
-                :src="t.avatar_url"
-                :alt="targetDisplayName(t)"
-                width="44"
-                height="44"
-                class="w-11 h-11 rounded-full object-cover shrink-0 shadow-xs bg-secondary ring-1 ring-border/60"
+              <SoftAvatar
+                :src="targetAvatarUrls(t).primary"
+                :fallback-src="targetAvatarUrls(t).fallback"
+                :width="44"
+                :height="44"
                 :loading="isDeferredTargetCard(idx) ? 'lazy' : 'eager'"
-                :decoding="isDeferredTargetCard(idx) ? 'async' : 'sync'"
-                referrerpolicy="no-referrer"
-                @error="handleAvatarError(t)"
-              />
-              <div
-                v-else
-                :class="[
-                  'w-11 h-11 rounded-full bg-gradient-to-br text-white flex items-center justify-center font-semibold text-sm shrink-0 shadow-xs',
-                  avatarGradient(targetDisplayName(t)),
-                ]"
+                container-class="w-11 h-11 rounded-full shadow-xs ring-1 ring-border/60"
+                :fallback-class="`bg-gradient-to-br text-white font-semibold text-sm ${avatarGradient(targetDisplayName(t))}`"
               >
-                <Heart v-if="t.target_type === 'liked'" class="w-5 h-5 fill-white/90" />
-                <Bookmark v-else-if="t.site === 'xhamster' && t.target_type === 'favorites'" class="w-5 h-5 fill-white/90" />
-                <span v-else>{{ targetInitial(t) }}</span>
-              </div>
+                <template #fallback>
+                  <Heart v-if="t.target_type === 'liked'" class="w-5 h-5 fill-white/90" />
+                  <Bookmark v-else-if="t.site === 'xhamster' && t.target_type === 'favorites'" class="w-5 h-5 fill-white/90" />
+                  <span v-else>{{ targetInitial(t) }}</span>
+                </template>
+              </SoftAvatar>
 
               <div class="min-w-0 flex-1">
                 <div class="font-semibold text-[15px] text-foreground truncate" :title="targetDisplayName(t)">
@@ -1506,29 +1475,21 @@ async function handleDelete(t: TargetRecord) {
             :key="`m-${t.id}`"
             :class="['px-3 py-2.5 flex items-center gap-2.5', isDeferredTargetCard(idx) && 'cv-deferred-target-card']"
           >
-            <img
-              v-if="t.avatar_url"
-              :src="t.avatar_url"
-              :alt="targetDisplayName(t)"
-              width="36"
-              height="36"
-              class="w-9 h-9 rounded-full object-cover shrink-0 bg-secondary ring-1 ring-border/60"
+            <SoftAvatar
+              :src="targetAvatarUrls(t).primary"
+              :fallback-src="targetAvatarUrls(t).fallback"
+              :width="36"
+              :height="36"
               :loading="isDeferredTargetCard(idx) ? 'lazy' : 'eager'"
-              :decoding="isDeferredTargetCard(idx) ? 'async' : 'sync'"
-              referrerpolicy="no-referrer"
-              @error="handleAvatarError(t)"
-            />
-            <div
-              v-else
-              :class="[
-                'w-9 h-9 rounded-full bg-gradient-to-br text-white flex items-center justify-center font-semibold text-xs shrink-0',
-                avatarGradient(targetDisplayName(t)),
-              ]"
+              container-class="w-9 h-9 rounded-full ring-1 ring-border/60"
+              :fallback-class="`bg-gradient-to-br text-white font-semibold text-xs ${avatarGradient(targetDisplayName(t))}`"
             >
-              <Heart v-if="t.target_type === 'liked'" class="w-3.5 h-3.5 fill-white/90" />
-              <Bookmark v-else-if="t.site === 'xhamster' && t.target_type === 'favorites'" class="w-3.5 h-3.5 fill-white/90" />
-              <span v-else>{{ targetInitial(t) }}</span>
-            </div>
+              <template #fallback>
+                <Heart v-if="t.target_type === 'liked'" class="w-3.5 h-3.5 fill-white/90" />
+                <Bookmark v-else-if="t.site === 'xhamster' && t.target_type === 'favorites'" class="w-3.5 h-3.5 fill-white/90" />
+                <span v-else>{{ targetInitial(t) }}</span>
+              </template>
+            </SoftAvatar>
 
             <div class="min-w-0 flex-1">
               <div class="flex items-center gap-1.5 min-w-0">
@@ -1604,29 +1565,21 @@ async function handleDelete(t: TargetRecord) {
                 </td>
                 <td class="px-5 py-3.5">
                   <div class="flex items-center gap-3">
-                    <img
-                      v-if="t.avatar_url"
-                      :src="t.avatar_url"
-                      :alt="targetDisplayName(t)"
-                      width="32"
-                      height="32"
-                      class="w-8 h-8 rounded-full object-cover shrink-0 bg-secondary ring-1 ring-border/60"
+                    <SoftAvatar
+                      :src="targetAvatarUrls(t).primary"
+                      :fallback-src="targetAvatarUrls(t).fallback"
+                      :width="32"
+                      :height="32"
                       :loading="isDeferredTargetCard(idx) ? 'lazy' : 'eager'"
-                      :decoding="isDeferredTargetCard(idx) ? 'async' : 'sync'"
-                      referrerpolicy="no-referrer"
-                      @error="handleAvatarError(t)"
-                    />
-                    <div
-                      v-else
-                      :class="[
-                        'w-8 h-8 rounded-full bg-gradient-to-br text-white flex items-center justify-center font-semibold text-xs shrink-0',
-                        avatarGradient(targetDisplayName(t)),
-                      ]"
+                      container-class="w-8 h-8 rounded-full ring-1 ring-border/60"
+                      :fallback-class="`bg-gradient-to-br text-white font-semibold text-xs ${avatarGradient(targetDisplayName(t))}`"
                     >
-                      <Heart v-if="t.target_type === 'liked'" class="w-3.5 h-3.5 fill-white/90" />
-                      <Bookmark v-else-if="t.site === 'xhamster' && t.target_type === 'favorites'" class="w-3.5 h-3.5 fill-white/90" />
-                      <span v-else>{{ targetInitial(t) }}</span>
-                    </div>
+                      <template #fallback>
+                        <Heart v-if="t.target_type === 'liked'" class="w-3.5 h-3.5 fill-white/90" />
+                        <Bookmark v-else-if="t.site === 'xhamster' && t.target_type === 'favorites'" class="w-3.5 h-3.5 fill-white/90" />
+                        <span v-else>{{ targetInitial(t) }}</span>
+                      </template>
+                    </SoftAvatar>
                     <div class="min-w-0">
                       <div class="font-medium text-foreground truncate">{{ targetDisplayName(t) }}</div>
                       <div v-if="t.preferred_quality" class="text-[11px] text-muted-foreground mt-0.5">

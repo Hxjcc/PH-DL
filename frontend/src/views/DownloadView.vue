@@ -40,6 +40,8 @@ import { parseVideoLinks } from '../utils/videoLinks'
 import { extractTargetFromInput, parseTargetUsernames } from '../utils/targetInput'
 import { parseSpecificVideoDraft, serializeSpecificVideoSpecs } from '../utils/specificVideos'
 import { scheduleAfterPaint } from '../utils/afterPaint'
+import { resolveTargetAvatarUrls } from '../utils/avatarCache'
+import SoftAvatar from '../components/SoftAvatar.vue'
 import Card from '../components/ui/Card.vue'
 import Button from '../components/ui/Button.vue'
 import Badge from '../components/ui/Badge.vue'
@@ -60,7 +62,6 @@ const store = useAppStore()
 type SourceMode = NonNullable<CreateJobRequest['source_mode']>
 type PageMode = 'all' | 'range'
 type DownloadScope = PageMode | 'specific'
-type JobAvatar = ReturnType<typeof resolveJobVisual>['avatars'][number]
 
 interface DownloadForm {
   site: SiteKey
@@ -340,7 +341,6 @@ const legacyTempCount = computed(() => store.tempFiles.filter((file) => !file.ve
 
 const recentJobs = computed(() => store.jobs.slice(0, 6))
 const isRouteActive = ref(true)
-const brokenRecentAvatars = ref(new Set<string>())
 const RECENT_CATEGORY_ICONS = {
   download: Download,
   link: Link2,
@@ -351,17 +351,6 @@ const RECENT_CATEGORY_ICONS = {
   database: Database,
   rotate: RotateCcw,
   sparkles: Sparkles,
-}
-
-function isRecentAvatarValid(entry: JobAvatar | undefined) {
-  return Boolean(entry?.avatarUrl && !brokenRecentAvatars.value.has(entry.avatarUrl))
-}
-
-function markRecentAvatarBroken(url: string | undefined) {
-  if (!url || brokenRecentAvatars.value.has(url)) return
-  const next = new Set(brokenRecentAvatars.value)
-  next.add(url)
-  brokenRecentAvatars.value = next
 }
 
 let cachedRecentJobCards: {
@@ -402,33 +391,6 @@ const recentJobCards = computed(() => {
 })
 const QUICK_EAGER_COLS = 8
 
-const vSoftAvatarCleanups = new WeakMap<HTMLImageElement, () => void>()
-
-const vSoftAvatar = {
-  mounted(el: HTMLImageElement) {
-    if (el.complete && el.naturalWidth > 0) return
-    if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches) {
-      return
-    }
-    el.style.opacity = '0'
-    el.style.transition = 'opacity 180ms ease-out'
-    const reveal = () => {
-      el.style.opacity = '1'
-      vSoftAvatarCleanups.delete(el)
-    }
-    el.addEventListener('load', reveal, { once: true })
-    el.addEventListener('error', reveal, { once: true })
-    vSoftAvatarCleanups.set(el, () => {
-      el.removeEventListener('load', reveal)
-      el.removeEventListener('error', reveal)
-    })
-  },
-  beforeUnmount(el: HTMLImageElement) {
-    vSoftAvatarCleanups.get(el)?.()
-    vSoftAvatarCleanups.delete(el)
-  },
-}
-
 const quickTargets = computed(() =>
   (store.targetsCache || []).filter((target) => target.enabled)
 )
@@ -445,8 +407,8 @@ const quickTargetRows = computed<TargetRecord[][]>(() => {
   return [top, bottom]
 })
 
-function hasQuickAvatar(target: TargetRecord) {
-  return Boolean(target.avatar_url && !brokenRecentAvatars.value.has(target.avatar_url))
+function quickTargetAvatarUrls(target: TargetRecord) {
+  return resolveTargetAvatarUrls(target)
 }
 const quickTargetsByName = computed(() => {
   const map = new Map<string, TargetRecord>()
@@ -1149,7 +1111,7 @@ async function handleClearTemp() {
                           <Button
                             v-for="(target, colIdx) in row"
                             :key="target.id"
-                            v-memo="[target, isQuickTargetSelected(target), hasQuickAvatar(target), colIdx < QUICK_EAGER_COLS]"
+                            v-memo="[target, isQuickTargetSelected(target), colIdx < QUICK_EAGER_COLS]"
                             variant="outline"
                             size="xs"
                             :aria-pressed="isQuickTargetSelected(target)"
@@ -1162,25 +1124,19 @@ async function handleClearTemp() {
                             ]"
                             @click="fillQuickTarget(target)"
                           >
-                            <span class="relative w-4 h-4 rounded-full overflow-hidden bg-secondary ring-1 ring-inset ring-black/6 dark:ring-white/10 flex items-center justify-center text-[9px] shrink-0">
-                              <img
-                                v-if="hasQuickAvatar(target)"
-                                :key="target.avatar_url"
-                                v-soft-avatar
-                                :src="target.avatar_url"
-                                alt=""
-                                aria-hidden="true"
-                                width="16"
-                                height="16"
-                                class="block w-full h-full object-cover"
-                                :loading="colIdx < QUICK_EAGER_COLS ? 'eager' : 'lazy'"
-                                :decoding="colIdx < QUICK_EAGER_COLS ? 'sync' : 'async'"
-                                :fetchpriority="colIdx < QUICK_EAGER_COLS ? undefined : 'low'"
-                                referrerpolicy="no-referrer"
-                                @error="markRecentAvatarBroken(target.avatar_url)"
-                              />
-                              <span v-else>{{ targetName(target).slice(0, 1).toUpperCase() }}</span>
-                            </span>
+                            <SoftAvatar
+                              :src="quickTargetAvatarUrls(target).primary"
+                              :fallback-src="quickTargetAvatarUrls(target).fallback"
+                              :width="16"
+                              :height="16"
+                              :loading="colIdx < QUICK_EAGER_COLS ? 'eager' : 'lazy'"
+                              :fetchpriority="colIdx < QUICK_EAGER_COLS ? undefined : 'low'"
+                              container-class="w-4 h-4 rounded-full ring-1 ring-inset ring-black/6 dark:ring-white/10 text-[9px]"
+                            >
+                              <template #fallback>
+                                <span>{{ targetName(target).slice(0, 1).toUpperCase() }}</span>
+                              </template>
+                            </SoftAvatar>
                             <span class="max-w-24 truncate">{{ targetName(target) }}</span>
                             <SiteBadge :site="target.site" size="xs" />
                           </Button>
@@ -1510,33 +1466,20 @@ async function handleClearTemp() {
                     >
                       <Bookmark class="w-3.5 h-3.5 fill-white/95" />
                     </div>
-                    <div
-                      v-else-if="isRecentAvatarValid(entry.visual.avatars[0])"
-                      class="relative w-8 h-8 rounded-full overflow-hidden bg-secondary ring-1 ring-border/70"
-                    >
-                      <img
-                        :key="entry.visual.avatars[0].avatarUrl"
-                        v-soft-avatar
-                        :src="entry.visual.avatars[0].avatarUrl"
-                        :alt="entry.visual.avatars[0].name"
-                        width="32"
-                        height="32"
-                        class="block w-full h-full object-cover"
-                        loading="eager"
-                        decoding="sync"
-                        referrerpolicy="no-referrer"
-                        @error="markRecentAvatarBroken(entry.visual.avatars[0].avatarUrl)"
-                      />
-                    </div>
-                    <div
+                    <SoftAvatar
                       v-else
-                      :class="[
-                        'relative w-8 h-8 rounded-full overflow-hidden bg-gradient-to-br text-white flex items-center justify-center text-[11px] font-semibold ring-1 ring-border/70',
-                        avatarGradient(entry.visual.avatars[0].name),
-                      ]"
+                      :src="entry.visual.avatars[0].avatarUrl"
+                      :fallback-src="entry.visual.avatars[0].fallbackAvatarUrl"
+                      :width="32"
+                      :height="32"
+                      loading="eager"
+                      container-class="w-8 h-8 rounded-full ring-1 ring-border/70"
+                      :fallback-class="`bg-gradient-to-br text-white text-[11px] font-semibold ${avatarGradient(entry.visual.avatars[0].name)}`"
                     >
-                      <span>{{ entry.visual.avatars[0].name.slice(0, 1).toUpperCase() }}</span>
-                    </div>
+                      <template #fallback>
+                        <span>{{ entry.visual.avatars[0].name.slice(0, 1).toUpperCase() }}</span>
+                      </template>
+                    </SoftAvatar>
                   </template>
                   <div
                     v-else

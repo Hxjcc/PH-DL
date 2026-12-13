@@ -100,8 +100,17 @@ function isPublicHttpUrl(value: string): boolean {
   }
 }
 
+const TARGET_AVATAR_CACHE_RE = /^\/api\/targets\/\d+\/avatar\/[0-9a-f]{12}$/
+
 function cachedAvatarUrl(value: string): string {
-  return isPublicHttpUrl(value) && !value.includes('?') ? value : ''
+  const cleaned = String(value || '').trim()
+  if (TARGET_AVATAR_CACHE_RE.test(cleaned)) return cleaned
+  return isPublicHttpUrl(cleaned) && !cleaned.includes('?') ? cleaned : ''
+}
+
+function cachedTargetAvatarCacheUrl(value: string | undefined): string {
+  const cleaned = String(value || '').trim()
+  return TARGET_AVATAR_CACHE_RE.test(cleaned) ? cleaned : ''
 }
 
 function cachedVideoPageUrl(value: string): string {
@@ -174,6 +183,7 @@ function cachedOverview(overview: OverviewResponse): OverviewResponse {
 }
 
 function cachedTarget(target: TargetRecord): TargetRecord {
+  const cacheUrl = cachedTargetAvatarCacheUrl(target.avatar_cache_url)
   return {
     ...pick(target, [
       'id', 'site', 'username', 'target_type', 'display_name', 'enabled', 'baseline_pending', 'preferred_quality', 'created_at',
@@ -181,6 +191,7 @@ function cachedTarget(target: TargetRecord): TargetRecord {
       'video_saved_count', 'video_baseline_count',
     ]),
     avatar_url: cachedAvatarUrl(target.avatar_url),
+    ...(cacheUrl ? { avatar_cache_url: cacheUrl } : {}),
     last_error: '',
   }
 }

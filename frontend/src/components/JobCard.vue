@@ -53,6 +53,7 @@ import ConfirmPopover from './ui/ConfirmPopover.vue'
 import AnimatedCollapse from './ui/AnimatedCollapse.vue'
 import Spinner from './ui/Spinner.vue'
 import SiteBadge from './SiteBadge.vue'
+import SoftAvatar from './SoftAvatar.vue'
 
 const CATEGORY_ICONS = {
   download: DownloadIcon,
@@ -115,7 +116,6 @@ const ITEMS_PER_PAGE = 50
 const INITIAL_RENDER_ITEMS = 12
 const itemPage = ref(1)
 const itemListScrollRef = ref<HTMLElement | null>(null)
-const brokenAvatars = ref(new Set<string>())
 
 const isActive = computed(() => ['queued', 'scanning', 'running'].includes(props.job.status))
 const isCancelling = computed(() => isActive.value && store.isJobCancelling(props.job.id))
@@ -158,17 +158,6 @@ const visibleItemUploaderMap = computed(() => {
   }
   return map
 })
-
-function isAvatarValid(entry: JobVisual['avatars'][number] | undefined) {
-  return Boolean(entry?.avatarUrl && !brokenAvatars.value.has(entry.avatarUrl))
-}
-
-function markAvatarBroken(url: string | undefined) {
-  if (!url || brokenAvatars.value.has(url)) return
-  const next = new Set(brokenAvatars.value)
-  next.add(url)
-  brokenAvatars.value = next
-}
 
 function capsuleClass(cap: JobVisual['capsules'][number]) {
   if (cap.tone === 'emerald') {
@@ -875,26 +864,19 @@ async function downloadExportTxt() {
               >
                 <Bookmark class="w-4 h-4 fill-white/95" />
               </div>
-              <img
-                v-else-if="isAvatarValid(visual.avatars[0])"
-                :src="visual.avatars[0].avatarUrl"
-                :alt="visual.avatars[0].name"
-                width="40"
-                height="40"
-                class="w-9 h-9 sm:w-10 sm:h-10 rounded-full object-cover bg-secondary ring-1 ring-border/70 shadow-2xs"
-                decoding="sync"
-                referrerpolicy="no-referrer"
-                @error="markAvatarBroken(visual.avatars[0].avatarUrl)"
-              />
-              <div
+              <SoftAvatar
                 v-else
-                :class="[
-                  'w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-gradient-to-br text-white flex items-center justify-center text-xs font-semibold shadow-xs',
-                  avatarGradient(visual.avatars[0].name),
-                ]"
+                :src="visual.avatars[0].avatarUrl"
+                :fallback-src="visual.avatars[0].fallbackAvatarUrl"
+                :width="40"
+                :height="40"
+                container-class="w-9 h-9 sm:w-10 sm:h-10 rounded-full ring-1 ring-border/70 shadow-2xs"
+                :fallback-class="`bg-gradient-to-br text-white text-xs font-semibold shadow-xs ${avatarGradient(visual.avatars[0].name)}`"
               >
-                {{ visual.avatars[0].name.slice(0, 1).toUpperCase() }}
-              </div>
+                <template #fallback>
+                  <span>{{ visual.avatars[0].name.slice(0, 1).toUpperCase() }}</span>
+                </template>
+              </SoftAvatar>
               <span
                 class="absolute -bottom-0.5 -right-0.5 w-[18px] h-[18px] rounded-full bg-card ring-1 ring-border flex items-center justify-center shadow-2xs"
                 :title="visual.category.label"
@@ -907,30 +889,18 @@ async function downloadExportTxt() {
             <template v-else-if="visual.avatars.length > 1">
               <div class="w-9 h-9 sm:w-10 sm:h-10 relative">
                 <template v-for="(av, idx) in visual.avatars.slice(0, 2)" :key="av.key">
-                  <img
-                    v-if="isAvatarValid(av)"
+                  <SoftAvatar
                     :src="av.avatarUrl"
-                    :alt="av.name"
-                    width="24"
-                    height="24"
-                    :class="[
-                      'w-5.5 h-5.5 sm:w-6 sm:h-6 rounded-full object-cover bg-secondary ring-2 ring-card absolute',
-                      idx === 0 ? 'top-0 left-0 z-10' : 'bottom-0 right-0',
-                    ]"
-                    decoding="sync"
-                    referrerpolicy="no-referrer"
-                    @error="markAvatarBroken(av.avatarUrl)"
-                  />
-                  <div
-                    v-else
-                    :class="[
-                      'w-5.5 h-5.5 sm:w-6 sm:h-6 rounded-full bg-gradient-to-br text-white flex items-center justify-center text-[10px] font-semibold ring-2 ring-card absolute',
-                      avatarGradient(av.name),
-                      idx === 0 ? 'top-0 left-0 z-10' : 'bottom-0 right-0',
-                    ]"
+                    :fallback-src="av.fallbackAvatarUrl"
+                    :width="24"
+                    :height="24"
+                    :container-class="`w-5.5 h-5.5 sm:w-6 sm:h-6 rounded-full ring-2 ring-card absolute ${idx === 0 ? 'top-0 left-0 z-10' : 'bottom-0 right-0'}`"
+                    :fallback-class="`bg-gradient-to-br text-white text-[10px] font-semibold ${avatarGradient(av.name)}`"
                   >
-                    {{ av.name.slice(0, 1).toUpperCase() }}
-                  </div>
+                    <template #fallback>
+                      <span>{{ av.name.slice(0, 1).toUpperCase() }}</span>
+                    </template>
+                  </SoftAvatar>
                 </template>
               </div>
             </template>

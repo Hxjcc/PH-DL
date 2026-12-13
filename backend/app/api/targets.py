@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 import sqlite3
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
 from ..db.repo import normalize_site
@@ -14,6 +15,12 @@ from ..parsers.list_scanner import parse_page_specs
 from ..parsers.http_session import TaskHttpContext
 from ..parsers.target import resolve_target_type
 from ..parsers.xhamster import resolve_xhamster_target_with_profile
+from ..services.avatar_cache import (
+    AVATAR_VERSION_RE,
+    attach_avatar_cache_url,
+    find_cached_target_avatar,
+    remove_target_avatar_files,
+)
 from .deps import AppContainer, require_auth
 
 router = APIRouter(prefix="/api/targets", tags=["targets"])
@@ -80,7 +87,33 @@ class RunUpdateRequest(BaseModel):
 @router.get("")
 async def list_targets(container: AppContainer = Depends(require_auth)):
     items = await container.repo.list_targets()
-    return {"items": items}
+    return {"items": [attach_avatar_cache_url(item) for item in items]}
+
+
+@router.get("/{target_id}/avatar/{version}")
+async def get_target_avatar(
+    target_id: int,
+    version: str,
+    request: Request,
+    container: AppContainer = Depends(require_auth),
+):
+    if target_id <= 0 or not AVATAR_VERSION_RE.fullmatch(version or ""):
+        return Response(status_code=404, headers={"Cache-Control": "no-store"})
+    etag = f'"{version}"'
+    cache_headers = {
+        "Cache-Control": "private, max-age=31536000, immutable",
+        "ETag": etag,
+        "X-Content-Type-Options": "nosniff",
+    }
+    data_dir = container.env.resolved_data_dir
+    if request.headers.get("if-none-match", "").strip() == etag:
+        if await asyncio.to_thread(find_cached_target_avatar, data_dir, target_id, version):
+            return Response(status_code=304, headers=cache_headers)
+    fetched = await container.avatars.get_target_avatar(data_dir, target_id, version, repo=container.repo)
+    if fetched is None:
+        return Response(status_code=404, headers={"Cache-Control": "no-store"})
+    raw, mime = fetched
+    return Response(content=raw, media_type=mime, headers=cache_headers)
 
 
 @router.post("")
@@ -157,7 +190,7 @@ async def create_target(
         )
 
     container.events.broadcast("overview_changed", {})
-    return {"target": target, "baseline_job": baseline_job}
+    return {"target": attach_avatar_cache_url(target), "baseline_job": baseline_job}
 
 
 @router.post("/batch")
@@ -296,7 +329,7 @@ async def batch_create_targets(
     container.events.broadcast("overview_changed", {})
     return {
         "created_count": len(created),
-        "targets": created,
+        "targets": [attach_avatar_cache_url(item) for item in created],
         "baseline_jobs": jobs,
         "skipped_channels": skipped_channels,
     }
@@ -354,7 +387,7 @@ async def update_target(
     # History has its own invalidation above. Avoid a second fetch in updated clients.
     container.events.broadcast("targets_changed", {"affects_history": False})
     container.events.broadcast("overview_changed", {})
-    return {"target": updated}
+    return {"target": attach_avatar_cache_url(updated)}
 
 
 @router.delete("/{target_id}")
@@ -362,6 +395,7 @@ async def delete_target(target_id: int, container: AppContainer = Depends(requir
     ok = await container.repo.delete_target(target_id)
     if not ok:
         raise HTTPException(status_code=404, detail="目标不存在")
+    await asyncio.to_thread(remove_target_avatar_files, container.env.resolved_data_dir, target_id)
     container.events.broadcast("history_changed", {})
     container.events.broadcast("targets_changed", {"affects_history": False})
     container.events.broadcast("overview_changed", {})
