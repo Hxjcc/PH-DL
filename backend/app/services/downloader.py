@@ -583,6 +583,7 @@ async def probe_download_size(
     proxy_url: Optional[str] = None,
     timeout: float = 20.0,
     site: Optional[str] = None,
+    status_out: Optional[List[int]] = None,
 ) -> Optional[int]:
     """Read total media size with a one-byte Range request without downloading the file."""
     if not download_url:
@@ -603,6 +604,8 @@ async def probe_download_size(
             proxy=effective_request_proxy(session, proxy_url),
             timeout=aiohttp.ClientTimeout(total=timeout),
         ) as response:
+            if status_out is not None:
+                status_out.append(int(response.status))
             if response.status == 206:
                 content_range = _SATISFIED_RANGE.fullmatch(response.headers.get("Content-Range", "").strip())
                 if content_range and content_range.group(1, 2) == ("0", "0"):
@@ -695,7 +698,13 @@ async def download_mp4_with_resume(
         if on_progress:
             on_progress(downloaded_bytes, total_bytes, speed_bps)
 
-    def incomplete(error: str, *, cancelled: bool = False, disk_wait_bytes: int = 0) -> DownloadOutcome:
+    def incomplete(
+        error: str,
+        *,
+        cancelled: bool = False,
+        disk_wait_bytes: int = 0,
+        retryable: bool = True,
+    ) -> DownloadOutcome:
         try:
             size = _size(part)
             checkpoint = read_download_checkpoint(part) if size else None
@@ -716,6 +725,7 @@ async def download_mp4_with_resume(
             download_url=url,
             error=error,
             disk_wait_bytes=max(0, int(disk_wait_bytes)),
+            retryable=retryable,
         )
 
     def new_part() -> Path:
@@ -990,6 +1000,7 @@ async def download_mp4_with_resume(
 
     attempts = max(1, int(max_attempts))
     last_error = "下载失败"
+    refreshed_for_gone = False
     try:
         if stop.is_set():
             raise StopRequested
@@ -1033,7 +1044,17 @@ async def download_mp4_with_resume(
                 force_fresh = True
             except aiohttp.ClientResponseError as err:
                 last_error = f"HTTP {err.status}"
-                if attempt < attempts - 1 and err.status in _EXPIRED_MEDIA_CODES:
+                if err.status in {404, 410}:
+                    if refreshed_for_gone:
+                        return incomplete(f"源站媒体文件已失效 (HTTP {err.status})", retryable=False)
+                    if attempt < attempts - 1:
+                        emit("INFO", f"{title}: 媒体源返回 HTTP {err.status}，重新解析直链确认")
+                        refreshed = await until_stopped(refresh_link(), stop)
+                        if refreshed:
+                            refreshed_for_gone = True
+                        else:
+                            return incomplete(f"源站媒体文件已失效 (HTTP {err.status})", retryable=False)
+                elif attempt < attempts - 1 and err.status in _EXPIRED_MEDIA_CODES:
                     emit("INFO", f"{title}: 直链疑似过期，重新解析直链")
                     await until_stopped(refresh_link(), stop)
             except (aiohttp.ClientError, asyncio.TimeoutError) as err:

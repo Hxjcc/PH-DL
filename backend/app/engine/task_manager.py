@@ -4355,11 +4355,12 @@ class TaskManager:
             csite: str,
         ):
             if csite == "xhamster" or is_hls_url(detail.download_url or ""):
-                return candidate, detail, None, False, True
+                return candidate, detail, None, False, True, 0
             async with size_sem:
                 if ctx.cancel_event.is_set():
-                    return candidate, detail, None, True, False
+                    return candidate, detail, None, True, False, 0
                 site_cookie = self._ctx_for_site(ctx, csite).cookie_string()
+                status_out: List[int] = []
                 try:
                     size = await until_stopped(
                         probe_download_size(
@@ -4370,12 +4371,14 @@ class TaskManager:
                             proxy_url=settings.normalized_proxy,
                             timeout=settings.request_timeout,
                             site=csite,
+                            status_out=status_out,
                         ),
                         ctx.cancel_event,
                     )
                 except StopRequested:
-                    return candidate, detail, None, True, False
-                return candidate, detail, size, False, False
+                    return candidate, detail, None, True, False, 0
+                probe_status = status_out[-1] if status_out else 0
+                return candidate, detail, size, False, False, probe_status
 
         chunk_size = max(20, min(50, int(settings.max_concurrent_video_details) * 2))
         detail_failures = 0
@@ -4449,30 +4452,35 @@ class TaskManager:
                             for candidate, detail, csite in ready
                         ]
                     )
-                    for candidate, detail, file_size, cancelled, is_hls in probe_results:
+                    for candidate, detail, file_size, cancelled, is_hls, probe_status in probe_results:
                         if cancelled or ctx.cancel_event.is_set():
                             continue
                         quality_val = (detail.quality or "").strip()
                         if is_hls:
                             item_ok = bool(quality_val)
+                            status_val = "done" if item_ok else "failed"
                             err_msg = "" if item_ok else "无法解析视频画质"
                             if item_ok:
                                 completed_count += 1
                             else:
                                 detail_failures += 1
+                        elif file_size:
+                            status_val = "done"
+                            err_msg = ""
+                            completed_count += 1
+                        elif probe_status in {404, 410} and quality_val:
+                            status_val = "skipped"
+                            err_msg = f"画质已保存，但源站媒体文件已失效 (HTTP {probe_status})"
                         else:
-                            item_ok = bool(file_size)
-                            err_msg = "" if item_ok else "画质已保存，但无法确认媒体文件大小"
-                            if item_ok:
-                                completed_count += 1
-                            else:
-                                size_failures += 1
+                            status_val = "failed"
+                            err_msg = "画质已保存，但无法确认媒体文件大小"
+                            size_failures += 1
                         updates.append({
                             "item_id": item_ids[candidate["viewkey"]], "viewkey": candidate["viewkey"],
                             "quality": quality_val, "file_size": max(0, int(file_size or 0)),
                             "published_at": (detail.published_at or "").strip(),
                             "duration_seconds": max(0, int(detail.duration_seconds or 0)),
-                            "status": "done" if item_ok else "failed", "error_message": err_msg,
+                            "status": status_val, "error_message": err_msg,
                         })
 
                 if ctx.cancel_event.is_set():

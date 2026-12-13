@@ -999,3 +999,53 @@ async def test_check_cookie_valid_rejects_pow_challenge_and_redirects(monkeypatc
 
     r5 = await cookie_mod.check_cookie_valid("sess=abc")
     assert r5.valid is True
+
+
+async def test_detail_page_disabled_and_geoblocked_fast_skip_without_reload(monkeypatch):
+    ctx = TaskHttpContext()
+    calls = 0
+
+    disabled_html = (
+        "<html><head><title>Video Disabled - Pornhub.com</title></head><body>"
+        '<div class="removed"><div class="notice video-notice"><p><span>This video has been disabled</span></p></div></div>'
+        "</body></html>"
+    )
+
+    async def fake_disabled(url, **kwargs):
+        nonlocal calls
+        calls += 1
+        return PowFetchResult(text=disabled_html, final_url=url, status_code=200, challenge_solves=0, retried=False), None
+
+    monkeypatch.setattr(ctx, "fetch_with_pow", fake_disabled)
+    detail = await fetch_single_video_detail(
+        ctx,
+        "https://www.pornhub.com/view_video.php?viewkey=disabled01",
+        SelectorSettings(),
+    )
+    assert calls == 1
+    assert detail.download_url is None
+    assert detail.filtered_out is True
+    assert detail.error == "视频已被禁用/下架"
+
+    geo_calls = 0
+    geo_html = (
+        "<html><head><title>Clip - Pornhub.com</title></head><body>"
+        '<script>var flashvars_1 = {"video_title": "Clip", "video_unavailable_country": true, "mediaDefinitions": []};</script>'
+        "</body></html>"
+    )
+
+    async def fake_geo(url, **kwargs):
+        nonlocal geo_calls
+        geo_calls += 1
+        return PowFetchResult(text=geo_html, final_url=url, status_code=200, challenge_solves=0, retried=False), None
+
+    monkeypatch.setattr(ctx, "fetch_with_pow", fake_geo)
+    geo_detail = await fetch_single_video_detail(
+        ctx,
+        "https://www.pornhub.com/view_video.php?viewkey=geo01",
+        SelectorSettings(),
+    )
+    assert geo_calls == 1
+    assert geo_detail.download_url is None
+    assert geo_detail.filtered_out is False
+    assert geo_detail.error == "当前地区不可用 (地区限制)"

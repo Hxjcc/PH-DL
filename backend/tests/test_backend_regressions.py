@@ -1320,3 +1320,110 @@ async def test_queued_resume_cancel_updates_ledger_and_drops_stale_tokens(job_en
     assert current["params"]["resume_count"] == 70 and "resume_mode" not in current["params"]
     assert current["status"] == "cancelled" and row["status"] == "cancelled"
     assert row["bytes_downloaded"] == 0 and manager.queued_count == 0 and manager._queue.qsize() <= 64
+
+
+async def test_enrich_metadata_skips_disabled_and_410_dead_cdn_while_failing_transient_probe(job_engine, monkeypatch):
+    manager, repo, _ = job_engine
+    await repo.update_settings_patch({"ph_cookie": "sess=valid", "uploader_enabled": False})
+    for vk in ("vk_disabled", "vk_gone410", "vk_timeout"):
+        await repo.upsert_video(
+            vk,
+            title=f"Title {vk}",
+            uploader="alice",
+            target_type="model",
+            video_page_url=page(vk),
+            status="baseline",
+        )
+
+    async def fake_cookie(*_a, **_kw):
+        return CookieCheckResult(valid=True, message="ok")
+
+    async def fake_details(_ctx, items, _selectors, **_kw):
+        out = []
+        for url, _, _ in items:
+            vk = url.rsplit("=", 1)[1]
+            if vk == "vk_disabled":
+                out.append(VideoDetail(viewkey=vk, title="Disabled", page_url=url, referer_url=url, error="视频已被禁用/下架", filtered_out=True))
+            else:
+                out.append(VideoDetail(viewkey=vk, title=f"Title {vk}", page_url=url, referer_url=url, download_url=f"https://cdn.example/{vk}.mp4", quality="2160p"))
+        return out
+
+    async def fake_probe(_session, url, *, status_out=None, **_kw):
+        if "vk_gone410" in url:
+            if status_out is not None:
+                status_out.append(410)
+            return None
+        return None
+
+    monkeypatch.setattr(engine, "check_cookie_valid", fake_cookie)
+    monkeypatch.setattr(engine, "fetch_video_details_batch", fake_details)
+    monkeypatch.setattr(engine, "probe_download_size", fake_probe)
+
+    job = await run_job(manager, repo, "enrich_metadata")
+    items = {row["viewkey"]: row for row in await repo.list_job_items(job["id"])}
+    assert items["vk_disabled"]["status"] == "skipped"
+    assert items["vk_disabled"]["error_message"] == "视频已被禁用/下架"
+    assert items["vk_gone410"]["status"] == "skipped"
+    assert "HTTP 410" in items["vk_gone410"]["error_message"]
+    assert (await repo.get_video("vk_gone410"))["quality"] == "2160p"
+    assert items["vk_timeout"]["status"] == "failed"
+    assert items["vk_timeout"]["error_message"] == "画质已保存，但无法确认媒体文件大小"
+    assert job["failed_items"] == 1 and job["skipped_items"] == 2
+
+
+async def test_download_mp4_fast_fails_non_retryable_when_refreshed_url_still_returns_410(tmp_path, monkeypatch):
+    import aiohttp
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    cdn_hits = 0
+    refresh_hits = 0
+
+    async def handle(_request):
+        nonlocal cdn_hits
+        cdn_hits += 1
+        return web.Response(status=410, text="Gone")
+
+    app = web.Application()
+    app.router.add_get("/video.mp4", handle)
+
+    async with TestServer(app) as server, aiohttp.ClientSession() as session:
+        media_url = str(server.make_url("/video.mp4"))
+
+        async def fake_refresh(*_a, **_kw):
+            nonlocal refresh_hits
+            refresh_hits += 1
+            return VideoDetail(
+                viewkey="vk410",
+                title="Gone Clip",
+                page_url="https://www.pornhub.com/view_video.php?viewkey=vk410",
+                referer_url="https://www.pornhub.com/view_video.php?viewkey=vk410",
+                download_url=media_url + f"?v={refresh_hits}",
+                quality="1080p",
+            )
+
+        monkeypatch.setattr(downloader, "fetch_single_video_detail", fake_refresh)
+        monkeypatch.setattr(downloader, "open_media_response", lambda s, u, **kw: s.get(u, headers=kw.get("headers"), timeout=kw.get("timeout")))
+
+        outcome = await downloader.download_mp4_with_resume(
+            session=session,
+            parse_ctx=TaskHttpContext(),
+            selectors=SelectorSettings(),
+            viewkey="vk410",
+            title="Gone Clip",
+            download_url=media_url,
+            page_url="https://www.pornhub.com/view_video.php?viewkey=vk410",
+            referer_url="https://www.pornhub.com/view_video.php?viewkey=vk410",
+            quality="1080p",
+            download_dir=tmp_path / "dl",
+            temp_dir=tmp_path / "tmp",
+            max_attempts=3,
+            retry_delay_base=0.0,
+            retry_delay_max=0.0,
+        )
+
+    assert outcome.success is False
+    assert outcome.retryable is False
+    assert "HTTP 410" in outcome.error
+    assert refresh_hits == 1
+    assert cdn_hits == 2

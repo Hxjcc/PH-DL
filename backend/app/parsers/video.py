@@ -35,6 +35,78 @@ _ISO_DURATION_RE = re.compile(
     r"^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$",
     re.IGNORECASE,
 )
+_PH_NOTICE_BLOCK_RE = re.compile(
+    r'<div[^>]*class=["\'][^"\']*\b(?:removed|video-notice|geoBlocked|videoUnavailable)\b[^"\']*["\'][^>]*>(.*?)</div>',
+    re.IGNORECASE | re.DOTALL,
+)
+_PH_TITLE_TAG_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+_HTML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
+
+
+def _detect_pornhub_unavailable_reason(
+    html: str,
+    vdata: Optional[Dict[str, Any]] = None,
+) -> Optional[Tuple[str, bool]]:
+    """Detect PornHub HTTP 200 pages whose video is disabled/removed/private/geo-blocked.
+
+    Returns ``(message, permanent_skip)`` where ``permanent_skip=True`` maps to
+    ``filtered_out=True`` so download/enrichment jobs skip instead of failing and retrying.
+    """
+    if isinstance(vdata, dict):
+        if vdata.get("video_unavailable_country") is True:
+            return "当前地区不可用 (地区限制)", False
+        if vdata.get("video_unavailable") is True:
+            return "视频已下架或不可用", True
+
+    if not html:
+        return None
+
+    for match in _PH_NOTICE_BLOCK_RE.finditer(html):
+        snippet = html_lib.unescape(_HTML_TAG_STRIP_RE.sub(" ", match.group(1) or ""))
+        notice = " ".join(snippet.split()).strip().lower()
+        if not notice:
+            continue
+        if "disabled" in notice:
+            return "视频已被禁用/下架", True
+        if any(
+            tok in notice
+            for tok in (
+                "has been removed",
+                "been removed",
+                "has been deleted",
+                "removed at the request",
+                "video removed",
+            )
+        ):
+            return "视频已下架/删除", True
+        if any(tok in notice for tok in ("flagged for verification", "pending review", "pending verification")):
+            return "视频审核中，暂不可用", True
+        if "private" in notice:
+            return "私密视频，无权访问", True
+        if any(
+            tok in notice
+            for tok in (
+                "not available in your country",
+                "unavailable in your country",
+                "geo-blocked",
+                "geoblocked",
+            )
+        ):
+            return "当前地区不可用 (地区限制)", False
+        if "unavailable" in notice:
+            return "视频不可用/已下架", True
+
+    title_match = _PH_TITLE_TAG_RE.search(html)
+    if title_match:
+        page_title = " ".join(html_lib.unescape(title_match.group(1) or "").split()).strip().lower()
+        if page_title.startswith("video disabled"):
+            return "视频已被禁用/下架", True
+        if page_title.startswith("video removed"):
+            return "视频已下架/删除", True
+        if page_title.startswith("video unavailable"):
+            return "视频不可用/已下架", True
+
+    return None
 
 
 def parse_duration_seconds(raw: Any) -> int:
@@ -651,6 +723,16 @@ async def fetch_single_video_detail(
                 elif is_mp4_media_option(item):
                     mp4_options.extend(_mp4_option_list([item], final_url))
 
+        unavailable_info: Optional[Tuple[str, bool]] = None
+        if not mp4_options and (
+            not remote_url
+            or (
+                isinstance(vdata, dict)
+                and (vdata.get("video_unavailable") is True or vdata.get("video_unavailable_country") is True)
+            )
+        ):
+            unavailable_info = _detect_pornhub_unavailable_reason(html, vdata)
+
         html = vdata = media_defs = item = None
         media_lookup_failed = False
         if remote_url:
@@ -679,6 +761,25 @@ async def fetch_single_video_detail(
                 media_lookup_failed = True
 
         if not mp4_options:
+            if unavailable_info is not None:
+                unavail_reason, permanent_skip = unavailable_info
+                return VideoDetail(
+                    viewkey=vkey,
+                    title=title,
+                    page_url=page_url,
+                    referer_url=final_url,
+                    uploader_username=uploader_name,
+                    uploader_type=uploader_type,
+                    uploader_display_name=uploader_display_name,
+                    uploader_avatar_url=uploader_avatar_url,
+                    page_num=page_num,
+                    item_num=item_num,
+                    error=unavail_reason,
+                    filtered_out=permanent_skip,
+                    published_at=published_at,
+                    duration_seconds=duration_seconds,
+                    subscribe_action=subscribe_action,
+                )
             if not retried_reload and not ctx.cancel_event.is_set():
                 retried_reload = True
                 html, final_url, err = await _fetch_page()
