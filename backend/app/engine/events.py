@@ -10,6 +10,7 @@ from collections import OrderedDict, deque
 from datetime import datetime, timezone
 from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 
+from ..db.schema import JOB_SUMMARY_URL_LIMIT
 from ..parsers.xhamster import detect_site_from_url
 from ..redaction import redact_diagnostic
 from ..services.hls_downloader import is_hls_url
@@ -22,7 +23,6 @@ _NET_TX_MIN_SPAN_SECONDS = 0.5
 _NET_TX_SAMPLE_INTERVAL_SECONDS = 0.2
 _NET_TX_ACK_RATIO = 0.02
 _UPLOAD_RESCALE_INTERVAL_SECONDS = 0.25
-_JOB_SUMMARY_URL_LIMIT = 64
 
 
 def read_linux_net_bytes(proc_net_dev_path: str = "/proc/net/dev") -> Optional[Tuple[int, int]]:
@@ -109,7 +109,8 @@ class NetTxRateMeter:
 
 def public_job_item(item: Dict[str, Any]) -> Dict[str, Any]:
     temp_path = item.get("temp_path") or ""
-    is_hls = (
+    fmt = item.get("video_format")
+    is_hls = fmt == "hls" if fmt else (
         (isinstance(temp_path, str) and temp_path.lower().endswith(".hls"))
         or is_hls_url(item.get("download_url"))
     )
@@ -211,7 +212,7 @@ class EventBus:
         elif key is not None:
             self._job_url_sites.move_to_end(key)
         summary_params = dict(params, url_count=len(urls), url_sites=list(sites))
-        if len(urls) > _JOB_SUMMARY_URL_LIMIT:
+        if len(urls) > JOB_SUMMARY_URL_LIMIT:
             summary_params.pop("urls")
         summary["params"] = summary_params
         return summary
@@ -500,8 +501,9 @@ class EventBus:
             return []
         return list(self._logs)[-limit:]
 
-    def clear_logs(self) -> None:
+    def clear_logs(self) -> Dict[str, Any]:
         self._logs.clear()
+        return {"boot_id": self._boot_id, "through_id": self._log_seq}
 
     def live_progress_snapshot(self) -> Dict[int, Dict[str, Any]]:
         return dict(self._live_progress)

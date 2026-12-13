@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import secrets
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
@@ -14,15 +15,11 @@ from ..config import RuntimeSettings, parse_hhmm
 from ..parsers.video import build_video_page_url
 from ..redaction import redact_diagnostic
 from .database import Database
-from .schema import TARGET_IDENTITY_TYPE
+from .schema import BASELINE_METADATA_FILTER, TARGET_IDENTITY_TYPE, job_params_summary_json
 
 STATUS_RANK = {"baseline": 1, "downloaded": 2, "uploaded": 3}
 _SCAN_JOB_KINDS = frozenset({"manual_target", "manual_urls", "auto_update", "check_updates", "baseline_sync", "resume_temp"})
-_BASELINE_METADATA_FILTER = """
-    status = 'baseline' AND (video_page_url != '') = 1
-    AND metadata_unavailable = 0
-    AND (quality = '' OR (site != 'xhamster' AND file_size <= 0))
-"""
+_BASELINE_METADATA_FILTER = BASELINE_METADATA_FILTER
 _RECALCULATE_JOB_COUNTS = """
     SELECT COUNT(*) AS total_items,
            COUNT(CASE WHEN status IN ('done', 'downloaded', 'uploading') THEN 1 END) AS done_items,
@@ -746,6 +743,24 @@ class Repository:
             touches_video_meta=False,
         )
 
+    async def reconcile_download_gaps(
+        self, job_id: int, target_by_key: Dict[str, int], previously_incomplete: Set[int],
+    ) -> None:
+        """Only actual download failures missing from the ledger require another full scan."""
+        failed = await self.db.fetch_all(
+            """SELECT i.viewkey FROM job_items i
+               WHERE i.job_id=? AND i.status='failed'
+                 AND NOT EXISTS (SELECT 1 FROM videos v WHERE v.viewkey=i.viewkey AND v.site=i.site)""",
+            (job_id,),
+        )
+        incomplete = {target_by_key[row["viewkey"]] for row in failed if row["viewkey"] in target_by_key}
+        changed = previously_incomplete ^ incomplete
+        if changed:
+            await self.db.executemany(
+                "UPDATE targets SET download_gap=? WHERE id=?",
+                [(int(tid in incomplete), tid) for tid in changed],
+            )
+
     async def delete_target(self, target_id: int) -> bool:
         existing = await self.get_target(target_id)
         if not existing:
@@ -778,18 +793,24 @@ class Repository:
         rows = await self.db.fetch_all("SELECT viewkey FROM videos WHERE status IN ('downloaded', 'uploaded')")
         return {r["viewkey"] for r in rows}
 
-    async def list_pending_upload_videos(self, limit: int = 100) -> List[Dict[str, Any]]:
+    async def list_pending_upload_videos(
+        self, limit: int = 100, *, after: Optional[Tuple[str, str]] = None,
+    ) -> List[Dict[str, Any]]:
         """Downloaded videos whose local file may still need to be uploaded."""
         sql = """
             SELECT viewkey, site, title, uploader, target_type, quality, local_path,
-                   file_size, video_page_url, downloaded_at, published_at, duration_seconds
+                   file_size, video_page_url, downloaded_at, published_at, duration_seconds,
+                   COALESCE(downloaded_at, created_at) AS queued_at
             FROM videos
             WHERE status = 'downloaded'
               AND upload_requested = 1
               AND local_path != ''
-            ORDER BY COALESCE(downloaded_at, created_at) ASC, viewkey ASC
         """
         params: List[Any] = []
+        if after is not None:
+            sql += " AND (COALESCE(downloaded_at, created_at), viewkey) > (?, ?)"
+            params.extend(after)
+        sql += " ORDER BY COALESCE(downloaded_at, created_at), viewkey"
         if limit > 0:
             sql += " LIMIT ?"
             params.append(int(limit))
@@ -986,7 +1007,6 @@ class Repository:
             upload_requested, published_at, duration_seconds
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(viewkey) DO UPDATE SET
-            site = CASE WHEN ? != '' THEN ? ELSE videos.site END,
             title = CASE WHEN excluded.title != '' THEN excluded.title ELSE videos.title END,
             uploader = CASE
                 WHEN excluded.uploader = '' THEN videos.uploader
@@ -1039,8 +1059,8 @@ class Repository:
             published_at = CASE WHEN excluded.published_at != '' THEN excluded.published_at ELSE videos.published_at END,
             duration_seconds = CASE WHEN excluded.duration_seconds > 0 THEN excluded.duration_seconds ELSE videos.duration_seconds END,
             metadata_unavailable = CASE WHEN excluded.status != 'baseline' THEN 0 ELSE videos.metadata_unavailable END
-        WHERE excluded.status != 'baseline'
-           OR (? != '' AND excluded.site != videos.site)
+        WHERE videos.site = excluded.site AND (
+           excluded.status != 'baseline'
            OR (excluded.title != '' AND excluded.title != videos.title)
            OR (excluded.uploader != '' AND excluded.uploader != videos.uploader AND
                (videos.uploader = '' OR (videos.status NOT IN ('downloaded','uploaded') AND
@@ -1062,6 +1082,7 @@ class Repository:
            OR COALESCE(?, videos.upload_requested) IS NOT videos.upload_requested
            OR (excluded.published_at != '' AND excluded.published_at != videos.published_at)
            OR (excluded.duration_seconds > 0 AND excluded.duration_seconds != videos.duration_seconds)
+        )
     """
 
     @staticmethod
@@ -1115,8 +1136,6 @@ class Repository:
             int(bool(upload_requested)),
             (published_at or "").strip(),
             max(0, int(duration_seconds or 0)),
-            explicit_site,
-            explicit_site,
             explicit_type,
             force_flag,
             explicit_type,
@@ -1132,7 +1151,6 @@ class Repository:
             force_flag,
             None if upload_requested is None else int(upload_requested),
             # Conflict guard distinguishes explicit metadata from insert defaults.
-            explicit_site,
             explicit_type,
             explicit_url,
             None if upload_requested is None else int(upload_requested),
@@ -1182,7 +1200,27 @@ class Repository:
             published_at=published_at,
             duration_seconds=duration_seconds,
         )
-        await self.db.execute(self._UPSERT_VIDEO_SQL, params)
+        changed = await self.db.execute(self._UPSERT_VIDEO_SQL, params, return_rowcount=True)
+        if not changed:
+            await self._warn_video_site_conflicts([params])
+
+    async def _warn_video_site_conflicts(self, rows: List[tuple[Any, ...]]) -> None:
+        # Check only keys with a possible collision. Ordinary idempotent writes stay quiet.
+        for start in range(0, len(rows), 400):
+            chunk = rows[start : start + 400]
+            keys = [row[0] for row in chunk]
+            placeholders = ",".join("?" for _ in keys)
+            async with self.db.read() as conn:
+                current = await self.db.fetch_all(
+                    f"SELECT viewkey, site FROM videos WHERE viewkey IN ({placeholders})", keys, conn=conn,
+                )
+            sites = {row["viewkey"]: row["site"] for row in current}
+            for row in chunk:
+                key, site = row[:2]
+                if key in sites and sites[key] != site:
+                    logging.getLogger("phdl").warning(
+                        "视频标识跨站冲突，保留原记录 %s (%s)，跳过 %s", key, sites[key], site,
+                    )
 
     async def upsert_videos_batch(
         self,
@@ -1225,7 +1263,9 @@ class Repository:
             return 0
         step = max(1, int(chunk_size))
         for start in range(0, len(param_rows), step):
-            await self.db.executemany(self._UPSERT_VIDEO_SQL, param_rows[start : start + step])
+            chunk = param_rows[start : start + step]
+            if await self.db.executemany(self._UPSERT_VIDEO_SQL, chunk) < len(chunk):
+                await self._warn_video_site_conflicts(chunk)
         return len(param_rows)
 
     async def update_videos_uploader_display_name(
@@ -1251,8 +1291,10 @@ class Repository:
         if not viewkey:
             return
         now = utc_now_iso()
+        existing = await self.get_video(viewkey)
         await self.upsert_video(
             viewkey,
+            site=(existing or {}).get("site", ""),
             status="uploaded",
             local_path="",
             remote_path=remote_path,
@@ -1766,10 +1808,10 @@ class Repository:
     ) -> Dict[str, Any]:
         job_id = await self.db.execute(
             """
-            INSERT INTO jobs (kind, trigger, status, label, params_json, created_at)
-            VALUES (?, ?, 'queued', ?, ?, ?)
+            INSERT INTO jobs (kind, trigger, status, label, params_json, params_summary_json, created_at)
+            VALUES (?, ?, 'queued', ?, ?, ?, ?)
             """,
-            (kind, trigger, label, json.dumps(params, ensure_ascii=False), utc_now_iso()),
+            (kind, trigger, label, json.dumps(params, ensure_ascii=False), job_params_summary_json(params), utc_now_iso()),
         )
         return (await self.get_job(job_id)) or {}
 
@@ -1796,6 +1838,7 @@ class Repository:
     async def get_job(self, job_id: int, *, conn: Optional[aiosqlite.Connection] = None) -> Optional[Dict[str, Any]]:
         row = await self.db.fetch_one("SELECT * FROM jobs WHERE id = ?", (job_id,), conn=conn)
         if row:
+            row.pop("params_summary_json", None)
             row["params"] = _parse_job_params(row["params_json"])
             err = row.get("error_message")
             if err:
@@ -1805,14 +1848,18 @@ class Repository:
     async def list_jobs(self, limit: int = 30) -> List[Dict[str, Any]]:
         rows = await self.db.fetch_all(
             """
-            SELECT * FROM jobs
+            SELECT id, kind, trigger, status, label, created_at, started_at, finished_at,
+                   total_items, done_items, uploaded_items, failed_items, skipped_items, error_message, revision,
+                   (export_text != '') AS has_export_text, COALESCE(params_summary_json, params_json) AS params_json
+            FROM jobs
             ORDER BY CASE WHEN status IN ('running', 'scanning') THEN 0 WHEN status = 'queued' THEN 1 ELSE 2 END,
                      COALESCE(finished_at, created_at) DESC, id DESC LIMIT ?
             """,
             (max(1, min(limit, 200)),),
         )
         for row in rows:
-            row["params"] = _parse_job_params(row["params_json"])
+            row["params"] = _parse_job_params(row.pop("params_json"))
+            row["has_export_text"] = bool(row["has_export_text"])
             err = row.get("error_message")
             if err:
                 row["error_message"] = self.redact_diagnostic(err)
@@ -1821,6 +1868,15 @@ class Repository:
     async def list_queued_job_ids(self) -> List[int]:
         rows = await self.db.fetch_all("SELECT id FROM jobs WHERE status='queued' ORDER BY id")
         return [int(row["id"]) for row in rows]
+
+    async def queued_checkpoint_owner(self) -> Optional[int]:
+        row = await self.db.fetch_one(
+            """SELECT id FROM jobs WHERE status='queued' AND (
+                kind IN ('resume_temp', 'retry_items') OR
+                CASE WHEN json_valid(params_json) THEN json_extract(params_json, '$.resume_mode') IS NOT NULL END
+            ) ORDER BY id LIMIT 1""",
+        )
+        return int(row["id"]) if row else None
 
     async def claim_queued_job(self, job_id: int) -> Optional[Dict[str, Any]]:
         changed = await self.db.execute_returning(
@@ -1862,10 +1918,10 @@ class Repository:
             async with conn.execute(
                 f"""
                 UPDATE jobs SET status = 'queued', error_message = '', started_at = NULL, finished_at = NULL,
-                                params_json = ? {export_reset}
+                                params_json = ?, params_summary_json = ? {export_reset}
                 WHERE id = ? AND status NOT IN ('queued', 'scanning', 'running') RETURNING id
                 """,
-                (json.dumps(params, ensure_ascii=False), job_id),
+                (json.dumps(params, ensure_ascii=False), job_params_summary_json(params), job_id),
             ) as cursor:
                 if await cursor.fetchone() is None:
                     return None
@@ -1922,8 +1978,8 @@ class Repository:
                 return None
             merged = {**job["params"], **patch}
             async with conn.execute(
-                "UPDATE jobs SET params_json = ? WHERE id = ?",
-                (json.dumps(merged, ensure_ascii=False), job_id),
+                "UPDATE jobs SET params_json = ?, params_summary_json = ? WHERE id = ?",
+                (json.dumps(merged, ensure_ascii=False), job_params_summary_json(merged), job_id),
             ):
                 pass
             return await self.get_job(job_id, conn=conn)
@@ -1999,8 +2055,8 @@ class Repository:
                 job_id, site, viewkey, title, uploader, target_type, page_url,
                 download_url, referer_url, quality, status, temp_path, local_path,
                 bytes_downloaded, bytes_total, updated_at, upload_requested, error_message,
-                published_at, duration_seconds
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                published_at, duration_seconds, video_format
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """
         for start in range(0, len(items), step):
             batch = items[start : start + step]
@@ -2032,6 +2088,7 @@ class Repository:
                         self.redact_diagnostic(spec.get("error_message", "")),
                         str(spec.get("published_at") or "").strip(),
                         max(0, int(spec.get("duration_seconds") or 0)),
+                        spec.get("video_format") or "",
                     ))
                 # BEGIN IMMEDIATE excludes intervening inserts from other writers.
                 async with conn.execute("SELECT COALESCE(MAX(id), 0) FROM job_items") as cursor:
@@ -2070,6 +2127,7 @@ class Repository:
         error_message: str = "",
         published_at: str = "",
         duration_seconds: int = 0,
+        video_format: str = "",
     ) -> Dict[str, Any]:
         item_site = normalize_site(site) if (site or "").strip() else (_infer_site_from_url(page_url) or "pornhub")
         item_id = await self.db.execute(
@@ -2078,8 +2136,8 @@ class Repository:
                 job_id, site, viewkey, title, uploader, target_type, page_url,
                 download_url, referer_url, quality, status, temp_path, local_path,
                 bytes_downloaded, updated_at, upload_requested, error_message,
-                published_at, duration_seconds
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                published_at, duration_seconds, video_format
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 job_id,
@@ -2101,6 +2159,7 @@ class Repository:
                 error_message,
                 (published_at or "").strip(),
                 max(0, int(duration_seconds or 0)),
+                video_format,
             ),
         )
         return (await self.get_job_item(item_id)) or {}
@@ -2259,6 +2318,7 @@ class Repository:
             "error_message",
             "upload_requested",
             "published_at",
+            "video_format",
             "duration_seconds",
         }
         sets = ["updated_at = ?", "revision = revision + 1"]
@@ -2417,8 +2477,9 @@ class Repository:
             await self._refresh_counts(conn, job_id)
         job["params"].pop("resume_mode", None)
         async with conn.execute(
-            "UPDATE jobs SET status = ?, error_message = ?, finished_at = ?, params_json = ? WHERE id = ?",
-            (status, message, now, json.dumps(job["params"], ensure_ascii=False), job_id),
+            "UPDATE jobs SET status = ?, error_message = ?, finished_at = ?, params_json = ?, "
+            "params_summary_json = ? WHERE id = ?",
+            (status, message, now, json.dumps(job["params"], ensure_ascii=False), job_params_summary_json(job["params"]), job_id),
         ):
             pass
         if status == "completed" and job["kind"] == "baseline_sync":

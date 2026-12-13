@@ -1342,3 +1342,190 @@ test('stale item_progress ticks cannot resurrect finished uploads and loadJobDet
     store._resetSessionState()
   }
 })
+
+test('initial WS with cached jobs and reconnect supersede stale list requests', async () => {
+  vi.useFakeTimers()
+  mockSessionStorage('/jobs')
+  const store = seedRouteStore()
+  const active = job(1, 'running', 1)
+  store.jobs = [active]
+  let resolve!: (value: { items: typeof active[] }) => void
+  const list = vi.spyOn(api, 'listJobs')
+    .mockImplementationOnce(() => new Promise(ready => { resolve = ready }))
+    .mockResolvedValue({ items: [job(1, 'completed', 2)] })
+  vi.spyOn(api, 'overview').mockResolvedValue(overview)
+  vi.spyOn(api, 'listTargets').mockResolvedValue({ items: [] })
+  vi.spyOn(api, 'listTempFiles').mockResolvedValue({ items: [] })
+  vi.spyOn(api, 'listVideos').mockResolvedValue(history)
+  startTestEventStream(store)
+  try {
+    const client = store._wsClient as EventStreamClient
+    client.ws!.onopen?.(new Event('open'))
+    await vi.advanceTimersByTimeAsync(0)
+    assert.equal(list.mock.calls.length, 1)
+    client.ws!.onclose?.({ code: 1006 } as CloseEvent)
+    await vi.advanceTimersByTimeAsync(1000)
+    client.ws!.onopen?.(new Event('open'))
+    await vi.advanceTimersByTimeAsync(0)
+    assert.equal(list.mock.calls.length, 2)
+    resolve({ items: [active] })
+    await vi.advanceTimersByTimeAsync(0)
+    assert.equal(store.jobs[0].status, 'completed')
+  } finally { store.handleUnauthorized() }
+})
+
+test('a later run releases only the previous cancellation latch', async () => {
+  vi.useFakeTimers()
+  mockSessionStorage('/jobs')
+  const store = seedRouteStore()
+  const previous = job(1, 'running', 2)
+  store.jobs = [previous]
+  store.overview = { ...overview, running: true, current_job: previous }
+  const send = startTestEventStream(store)
+  try {
+    store.markJobCancelling(1, true)
+    send({ type: 'snapshot', data: { logs: [], cancelling_jobs: [], live_progress: {}, scheduler_status: {}, scan_status: {} } })
+    assert.ok(store.isJobCancelling(1))
+    const next = job(1, 'running', 6, 1)
+    vi.spyOn(api, 'listJobs').mockResolvedValue({ items: [next] })
+    await store.refreshJobs()
+    store._applyOverview({ ...overview, running: true, current_job: next, cancelling_job_id: null })
+    assert.equal(store.isJobCancelling(1), false)
+    assert.equal(store.overview.cancelling_job_id, null)
+    send({ type: 'item_progress', ts: '', data: {
+      job_id: 1, item_id: 4, phase: 'downloading', bytes_downloaded: 4, bytes_total: 10, speed_bps: 5,
+    } })
+    await vi.advanceTimersByTimeAsync(150)
+    assert.equal(store.liveProgress[4]?.bytes_downloaded, 4)
+    store.markJobCancelling(1, true)
+    send({ type: 'job_updated', ts: '', data: job(1, 'running', 7, 2) })
+    assert.equal(store.isJobCancelling(1), false)
+  } finally { store.handleUnauthorized() }
+})
+
+test('a lower revision cannot replace a pending item or erase newer upload progress', async () => {
+  vi.useFakeTimers()
+  const store = useAppStore(createPinia())
+  const active = job(1, 'running', 4)
+  vi.spyOn(api, 'getJob').mockResolvedValue({ job: active, items: [
+    makeJobItem(1, 1, { status: 'pending', revision: 1 }),
+    makeJobItem(2, 1, { status: 'uploading', revision: 4 }),
+  ] })
+  try {
+    await store.loadJobDetail(1)
+    store.liveProgress[2] = { job_id: 1, item_id: 2, bytes_downloaded: 3, bytes_total: 8, phase: 'uploading', speed_bps: 2 }
+    store._upsertItem(makeJobItem(1, 1, { status: 'done', revision: 3 }))
+    store._upsertItem(makeJobItem(1, 1, { status: 'downloading', revision: 2 }))
+    store._upsertItem(makeJobItem(2, 1, { status: 'failed', revision: 3 }))
+    await vi.advanceTimersByTimeAsync(120)
+    assert.deepEqual(store.jobItems[1]?.map(i => i.revision), [3, 4])
+    assert.deepEqual(store.jobItemMeta[1]?.status_counts, { done: 1, uploading: 1 })
+    assert.equal(store.liveProgress[2]?.bytes_downloaded, 3)
+  } finally { store.handleUnauthorized() }
+})
+
+test('terminal guard has one expiry timer even for an idle burst of thousands', async () => {
+  vi.useFakeTimers()
+  mockSessionStorage('/jobs')
+  const store = useAppStore(createPinia())
+  const send = startTestEventStream(store)
+  const progress = (id: number) => send({ type: 'item_progress', ts: '', data: {
+    item_id: id, job_id: 1, phase: 'downloading', bytes_downloaded: 2, bytes_total: 6, speed_bps: 2,
+  } })
+  try {
+    await vi.advanceTimersByTimeAsync(2000)
+    for (let i = 1; i <= 5000; i++) store._upsertItem(makeJobItem(i, 1, { status: 'done' }))
+    assert.equal(vi.getTimerCount(), 1)
+    progress(5000)
+    progress(1)
+    await vi.advanceTimersByTimeAsync(2999)
+    assert.equal(store.liveProgress[5000], undefined)
+    assert.ok(store.liveProgress[1], 'the oldest guard is evicted at capacity')
+    await vi.advanceTimersByTimeAsync(1)
+    assert.equal(vi.getTimerCount(), 0)
+    progress(5000)
+    await vi.advanceTimersByTimeAsync(150)
+    assert.ok(store.liveProgress[5000])
+  } finally { store.handleUnauthorized() }
+})
+
+test('saving settings supersedes an older settings GET', async () => {
+  const store = seedRouteStore()
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  vi.spyOn(api, 'getSettings').mockImplementation(async () => {
+    await gate
+    return { settings, cookie_status: accountCookie, xh_cookie_status: accountCookie }
+  })
+  try {
+    const request = store.refreshSettings()
+    await Promise.resolve()
+    store.setSettingsCache({ ...settings, schedule_time: '08:00' })
+    release()
+    await request
+    assert.equal(store.settingsCache?.schedule_time, '08:00')
+  } finally { store.handleUnauthorized() }
+})
+
+test.each([true, false])('delayed filter prefetch checks membership changes, structural=%s', async structural => {
+  vi.useFakeTimers()
+  mockSessionStorage('/jobs')
+  const store = seedRouteStore()
+  const active = { ...job(1, 'running', 1), total_items: 601 }
+  store.jobs = [active]
+  const query = { page: 1, page_size: 50, status: 'uploading' }
+  const row = makeJobItem(7, 1, { status: 'uploading', revision: 4 })
+  const page = {
+    job: active, items: [row], ...query, paginated: true,
+    total: 1, total_all: 601, status_counts: { uploading: 1, pending: 600 },
+  }
+  let resolve!: (value: JobDetailResponse) => void
+  vi.spyOn(api, 'getJob')
+    .mockResolvedValueOnce({ ...page, status: 'all', total: 601 })
+    .mockImplementationOnce(() => new Promise(r => { resolve = r }))
+  const send = startTestEventStream(store)
+  try {
+    await store.loadJobDetail(1, { ...query, status: 'all' })
+    const slow = store.prefetchJobDetailSlice(1, query)
+    if (structural) send({ type: 'item_updated', ts: '', data: { ...row, status: 'done', revision: 5 } })
+    else send({ type: 'item_progress', ts: '', data: {
+      job_id: 1, item_id: 7, bytes_downloaded: 30, bytes_total: 100, speed_bps: 5, phase: 'uploading',
+    } })
+    await vi.advanceTimersByTimeAsync(150)
+    resolve(page)
+    await slow
+    assert.equal(store.activateJobDetailSlice(1, query).fresh, !structural)
+    if (structural) assert.equal(store.jobItems[1]?.[0].status, 'done')
+  } finally { store.handleUnauthorized() }
+})
+
+test('clear watermark prevents late log replay and keeps new events across tabs', async () => {
+  vi.useFakeTimers()
+  mockSessionStorage('/logs')
+  const store = seedRouteStore()
+  const send = startTestEventStream(store)
+  const entry = { ...log, boot_id: 'first', id: 7 }
+  const mark = { boot_id: 'first', through_id: 7 }
+  let resolve!: (v: { items: typeof entry[] }) => void
+  vi.spyOn(api, 'getLogs').mockImplementationOnce(() => new Promise(r => { resolve = r }))
+  try {
+    const old = store.refreshLogs()
+    await Promise.resolve()
+    send({ type: 'log', ts: '', data: entry })
+    send({ type: 'logs_cleared', ts: '', data: mark })
+    send({ type: 'log', ts: '', data: { ...entry, id: 8 } })
+    send({ type: 'log', ts: '', data: entry })
+    resolve({ items: [entry] })
+    await old
+    store._applyLogsSnapshot([entry])
+    assert.deepEqual(store.logs.map(e => e.id), [8])
+    send({ type: 'log', ts: '', data: { ...entry, boot_id: 'second', id: 1 } })
+    assert.deepEqual(store.logs.map(e => e.id), [1])
+    const targets = vi.spyOn(api, 'listTargets').mockResolvedValue({ items: [] })
+    send({ type: 'targets_changed', ts: '', data: { affects_history: false } })
+    await vi.advanceTimersByTimeAsync(1)
+    assert.equal(targets.mock.calls.length, 1)
+    assert.deepEqual(store.targetsCache, [])
+    assert.equal(store.historyRevision, 0)
+  } finally { store.handleUnauthorized() }
+})

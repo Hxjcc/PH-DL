@@ -207,8 +207,8 @@ async def test_set_cookie_removals_mask_base_and_pow_until_cookie_is_reissued():
 async def test_scan_distinguishes_unrecognized_200_from_recognized_empty_page(monkeypatch, site, recognized):
     ctx = TaskHttpContext(site=site, retry_delay_base=0.0)
     list_url = "https://xhamster.com/creators/user/videos" if site == "xhamster" else "https://www.pornhub.com/model/user/videos"
-    empty_html = '<script>window.initials={"videoThumbs":[]};</script>' if site == "xhamster" else '<header id="headerMainMenu"></header>'
-    html = empty_html if recognized else "<html><body>Scheduled maintenance</body></html>"
+    empty_html = '<script>window.initials={"videoThumbs":[]};</script>' if site == "xhamster" else '<div id="profileContent"></div>'
+    html = empty_html if recognized else '<header id="headerMainMenu"><div id="logo"></div></header>Maintenance'
 
     async def fetch(url, **kwargs):
         return PowFetchResult(html, url, 200, 0, False), None

@@ -2863,3 +2863,52 @@ async def test_xhamster_union_scan_emits_monotonic_page_progress(monkeypatch):
     )
     assert [lv.viewkey for lv in listed] == ["xhC0101", "xhU0202", "xhS0303", "xhS0404"]
     assert progress == [(1, 1, 1), (2, 2, 2), (3, 2, 4)]
+
+
+@pytest.mark.parametrize(("spec", "expected"), [("1-2", []), ("1-3", ["xhPub03"]), ("", ["xhPub01", "xhPub03"])])
+async def test_xhamster_explicit_positions_keep_locked_slots(monkeypatch, spec, expected):
+    ctx = TaskHttpContext(site="xhamster")
+    html = "<script>window.initials=" + json.dumps({
+        "maxVideoPages": 1, "videoListComponent": {"videoThumbProps": [
+            {"idHashSlug": "xhPub01"}, {"idHashSlug": "xhLock2", "icon": "lock"}, {"idHashSlug": "xhPub03"},
+        ]},
+    }) + ";</script>"
+
+    async def fetch(url, **kwargs):
+        return PowFetchResult(html, url, 200, 0, False), None
+
+    monkeypatch.setattr(ctx, "fetch_with_pow", fetch)
+    rows = await scan_xhamster_list_pages(
+        ctx, "https://xhamster.com/users/sampleuser/videos", target_type="users",
+        videos_spec=spec, delay_max=0, include_bound_user=False, include_shorts=False,
+    )
+    assert [row.viewkey for row in rows] == expected
+    if spec == "1-3":
+        assert rows[0].item_num == rows[0].total_on_page == 3
+
+
+async def test_download_prefers_same_height_mp4_over_separate_audio_but_playback_keeps_hls(monkeypatch):
+    page = "https://xhamster.com/videos/fixture-xhClip01"
+    master = "https://media.xhcdn.com/clip/master.m3u8"
+    mp4 = "https://media.xhcdn.com/clip/720p/video.mp4"
+    html = "<script>window.initials=" + json.dumps({
+        "videoModel": {"title": "Fixture"},
+        "xplayerSettings": {"sources": {
+            "hls": {"h264": {"url": master}},
+            "standard": {"h264": [{"url": mp4}]},
+        }},
+    }) + ";</script>"
+    playlist = (
+        '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Default",DEFAULT=YES,URI="audio.m3u8"\n'
+        '#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720,AUDIO="a"\n720p.m3u8\n'
+    )
+    ctx = TaskHttpContext(site="xhamster")
+
+    async def fetch(url, **kwargs):
+        return PowFetchResult(html if url == page else playlist, url, 200, 0, False), None
+
+    monkeypatch.setattr(ctx, "fetch_with_pow", fetch)
+    download = await fetch_xhamster_video_detail(ctx, page, preferred_qualities={"720"})
+    assert download.download_url == mp4 and download.video_format == "mp4"
+    playback = await fetch_xhamster_video_detail(ctx, page, preferred_qualities={"720"}, include_mp4_sources=True)
+    assert playback.download_url == master and playback.hls_sources[0].audio_url.endswith("/audio.m3u8")

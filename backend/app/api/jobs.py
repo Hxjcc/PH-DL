@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from ..db.repo import normalize_site
+from ..engine.task_manager import TempFilesInUse
 from ..engine.events import public_job_item
 from ..parsers.list_scanner import parse_page_specs, parse_page_video_specs
 from ..parsers.video import collect_video_urls
@@ -76,9 +77,10 @@ async def resume_temp_files(container: AppContainer = Depends(require_auth)):
 
 @router.delete("/temp-files")
 async def clear_temp_files(container: AppContainer = Depends(require_auth)):
-    removed = await container.tasks.clear_idle_temp_files()
-    if removed is None:
-        raise HTTPException(status_code=409, detail="有任务正在运行，请先停止后再清理临时文件")
+    try:
+        removed = await container.tasks.clear_idle_temp_files()
+    except TempFilesInUse as err:
+        raise HTTPException(status_code=409, detail=str(err)) from err
     container.events.broadcast("overview_changed", {})
     return {"removed": removed}
 

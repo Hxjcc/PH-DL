@@ -15,7 +15,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Set, Tuple, TypeVar
+from typing import Any, AsyncIterator, Awaitable, Callable, Coroutine, Dict, List, Optional, Set, Tuple, TypeVar
 
 from ..cancel import StopRequested, until_stopped
 from ..config import RuntimeSettings
@@ -1200,6 +1200,18 @@ async def test_rclone_connection(settings: RuntimeSettings) -> Tuple[bool, str]:
     return ok, msg
 
 
+async def _gather_upload_tasks(*operations: Coroutine[Any, Any, _T]) -> list[_T]:
+    tasks = [asyncio.create_task(operation) for operation in operations]
+    try:
+        return await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            if not task.done() and not task.cancelling():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+
 async def upload_file_batch(
     download_dir: Path,
     uploader_folder: str,
@@ -1756,7 +1768,7 @@ async def upload_file_batch(
                     )
                 ]
             elif len(verify_items) > 1:
-                outcomes = await asyncio.gather(
+                outcomes = await _gather_upload_tasks(
                     *(
                         _verify_and_notify(
                             vk,
@@ -1806,7 +1818,7 @@ async def upload_file_batch(
             if len(renamed_items) == 1:
                 renamed_outcomes = [await _copy_and_verify_renamed(*renamed_items[0])]
             else:
-                renamed_outcomes = await asyncio.gather(
+                renamed_outcomes = await _gather_upload_tasks(
                     *(_copy_and_verify_renamed(vk, entry) for vk, entry in renamed_items)
                 )
 

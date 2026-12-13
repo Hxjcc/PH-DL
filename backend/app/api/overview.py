@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 
 from ..db.repo import normalize_site
 from ..parsers.http_session import TaskHttpContext
-from ..parsers.target import fetch_subscriptions
+from ..parsers.target import SubscriptionFetchError, fetch_subscriptions
 from ..parsers.xhamster import fetch_xhamster_subscriptions_detailed
 from .deps import AppContainer, require_auth
 
@@ -109,8 +109,14 @@ async def get_subscriptions(
             timeout=settings.request_timeout,
             max_retries=settings.max_retries_page_fetch,
         ) as ctx:
-            subs = await fetch_xhamster_subscriptions_detailed(ctx, timeout=settings.request_timeout)
+            try:
+                subs = await fetch_xhamster_subscriptions_detailed(ctx, timeout=settings.request_timeout)
+            except SubscriptionFetchError as err:
+                raise HTTPException(status_code=502, detail=str(err)) from err
+        warning = getattr(subs, "warning", "")
         return {
+            "complete": not warning,
+            "warning": warning,
             "site": "xhamster",
             "username": (settings.xh_logged_in_username or settings.xh_username).strip(),
             "subscriptions": [
@@ -144,14 +150,15 @@ async def get_subscriptions(
         timeout=settings.request_timeout,
         max_retries=settings.max_retries_page_fetch,
     ) as ctx:
-        subs = await fetch_subscriptions(
-            ctx,
-            source_user,
-            settings.selectors,
-            timeout=settings.request_timeout,
-        )
+        try:
+            subs = await fetch_subscriptions(ctx, source_user, settings.selectors, timeout=settings.request_timeout)
+        except SubscriptionFetchError as err:
+            raise HTTPException(status_code=502, detail=str(err)) from err
 
+    warning = getattr(subs, "warning", "")
     return {
+        "complete": not warning,
+        "warning": warning,
         "site": "pornhub",
         "username": source_user,
         "subscriptions": [

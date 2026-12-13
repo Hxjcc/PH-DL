@@ -36,6 +36,7 @@ const store = useAppStore()
 const activeSite = ref<SiteKey>('pornhub')
 const loading = ref(false)
 const error = ref('')
+const warning = ref('')
 const sourceUser = ref('')
 const searchInput = ref<{ focus: (options?: FocusOptions) => void } | null>(null)
 const avatarInput = ref<HTMLInputElement | null>(null)
@@ -190,6 +191,7 @@ async function loadSubs(force = false) {
   const version = requestVersion
   const targetSite = activeSite.value
   error.value = ''
+  warning.value = ''
   const cached = !force && store.getCachedSubscriptions(sourceUser.value, targetSite)
   if (cached) {
     items.value = cached.subscriptions
@@ -207,6 +209,7 @@ async function loadSubs(force = false) {
     const res = await store.loadSubscriptions(sourceUser.value, force, targetSite, request.signal)
     if (version !== requestVersion || !props.open || activeSite.value !== targetSite) return
     items.value = res.subscriptions
+    if (res.complete === false) warning.value = res.warning || '订阅列表未全部获取，请重试。'
     const availableKeys = new Set(res.subscriptions.map(subKey))
     selected.value = new Set([...selected.value].filter((key) => availableKeys.has(key)))
     sourceUser.value = res.username
@@ -372,6 +375,11 @@ function confirm() {
           <RefreshCw v-else class="w-3.5 h-3.5" />
           {{ loading ? '获取中' : '刷新订阅' }}
         </Button>
+      </div>
+
+      <div v-if="warning" role="alert" class="flex items-center justify-between gap-2 rounded-xl border border-amber-500/25 bg-amber-500/8 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+        <span>{{ warning }}</span>
+        <Button variant="outline" size="xs" :disabled="loading" @click="loadSubs(true)">重试</Button>
       </div>
 
       <div class="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2">

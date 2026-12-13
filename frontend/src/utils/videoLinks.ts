@@ -66,9 +66,11 @@ export function parseVideoLinks(text: string): { urls: string[]; invalid: number
         if (host === 'pornhub.com' || host.endsWith('.pornhub.com')) {
           key = line.match(phVideoKeyPattern)?.[1] || ''
           valid = Boolean(key)
+          if (valid) key = 'pornhub:' + key
         } else if (xhHostPattern.test(host)) {
           key = extractXhamsterVideoKey(parsed.pathname)
           valid = Boolean(key)
+          if (valid) key = 'xhamster:' + key
         }
       } catch {}
     }

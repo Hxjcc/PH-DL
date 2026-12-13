@@ -7,7 +7,7 @@ import json
 import re
 import urllib.parse
 from dataclasses import dataclass
-from typing import List, Optional, Set, Tuple
+from typing import List, Optional, Set, Tuple, TypeVar
 
 from selectolax.lexbor import LexborHTMLParser as HTMLParser
 
@@ -234,6 +234,18 @@ async def resolve_target_type(
     return None
 
 
+_Subscription = TypeVar("_Subscription")
+
+
+class SubscriptionList(list[_Subscription]):
+    """A list for existing parser callers, with an optional partial-result warning."""
+    warning: str = ""
+
+
+class SubscriptionFetchError(RuntimeError):
+    pass
+
+
 async def fetch_subscriptions(
     ctx: TaskHttpContext,
     username: str,
@@ -243,7 +255,7 @@ async def fetch_subscriptions(
     """Fetch subscriptions as (target_type, username, display_name, avatar_url)."""
     subs_url = f"https://www.pornhub.com/users/{urllib.parse.quote(username.strip().lower(), safe='')}/subscriptions"
     page_num = 1
-    results: List[Tuple[str, str, str, str]] = []
+    results: SubscriptionList[Tuple[str, str, str, str]] = SubscriptionList()
     seen_profiles: Set[Tuple[str, str]] = set()
 
     main_sels = selectors.split_list("subs_page_main_container")
@@ -254,22 +266,36 @@ async def fetch_subscriptions(
         "Pragma": "no-cache",
     }
 
+    def incomplete(message: str) -> None:
+        if page_num == 1:
+            raise SubscriptionFetchError(message)
+        results.warning = message
+
     while page_num <= 50:
         if ctx.cancel_event.is_set():
+            incomplete("订阅列表获取已取消")
             break
         current_url = f"{subs_url}?page={page_num}"
-        res, _ = await ctx.fetch_with_pow(
-            current_url,
-            headers=no_cache_headers,
-            timeout=max(5.0, float(timeout)),
-            log_label=f"订阅第 {page_num} 页",
-        )
+        try:
+            res, _ = await ctx.fetch_with_pow(
+                current_url,
+                headers=no_cache_headers,
+                timeout=max(5.0, float(timeout)),
+                log_label=f"订阅第 {page_num} 页",
+            )
+        except OSError:
+            incomplete(f"订阅第 {page_num} 页连接中断或超时，请重试")
+            break
+        if res is not None and res.status_code == 404 and page_num > 1:
+            break
         if res is None or res.status_code >= 400:
+            incomplete(f"订阅第 {page_num} 页获取失败，请重试")
             break
 
         tree = HTMLParser(res.text)
         container = select_one(tree, main_sels)
         if not container:
+            incomplete(f"订阅第 {page_num} 页未识别到订阅列表，请重试")
             break
 
         found_on_page: List[Tuple[str, str, str, str]] = []
@@ -315,5 +341,7 @@ async def fetch_subscriptions(
             break
         results.extend(found_on_page)
         page_num += 1
+    else:
+        results.warning = "订阅列表达到 50 页上限，结果可能不完整"
 
     return results

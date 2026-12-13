@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Iterable, Optional, TypeVar
 
 import aiosqlite
 
-from .schema import MIGRATIONS, SCHEMA_SQL, SCHEMA_VERSION
+from .schema import JOB_SUMMARY_URL_LIMIT, MIGRATIONS, SCHEMA_SQL, SCHEMA_VERSION, job_params_summary_json
 
 T = TypeVar("T")
 
@@ -63,6 +64,11 @@ class Database:
         self._conn = await aiosqlite.connect(str(self.db_path), timeout=30.0, isolation_level=None)
         self._conn.row_factory = aiosqlite.Row
         try:
+            current = await self._get_user_version()
+            if current > SCHEMA_VERSION:
+                raise RuntimeError(
+                    f"数据库版本为 {current}，当前程序最高支持 {SCHEMA_VERSION}，请升级程序或恢复匹配备份。"
+                )
             for pragma in (
                 "journal_mode=WAL",
                 "synchronous=NORMAL",
@@ -118,6 +124,19 @@ class Database:
                 for statement in statements:
                     async with conn.execute(statement):
                         pass
+                if target_version == 20:
+                    # Backfill one large legacy job at a time, in the same migration transaction.
+                    async with conn.execute(
+                        "SELECT id, params_json FROM jobs WHERE CASE WHEN json_valid(params_json) "
+                        "THEN json_array_length(params_json, '$.urls') > ? ELSE 0 END",
+                        (JOB_SUMMARY_URL_LIMIT,),
+                    ) as legacy:
+                        while row := await legacy.fetchone():
+                            summary = job_params_summary_json(json.loads(row["params_json"]))
+                            async with conn.execute(
+                                "UPDATE jobs SET params_summary_json=? WHERE id=?", (summary, row["id"]),
+                            ):
+                                pass
                 async with conn.execute(f"PRAGMA user_version = {int(target_version)}"):
                     pass
             current = target_version
@@ -189,6 +208,7 @@ class Database:
 
     async def execute(
         self, sql: str, params: Iterable[Any] = (), *, touches_video_meta: Optional[bool] = None,
+        return_rowcount: bool = False,
     ) -> int:
         changed = True
 
@@ -196,7 +216,7 @@ class Database:
             nonlocal changed
             async with self.conn.execute(sql, tuple(params)) as cursor:
                 changed = cursor.rowcount != 0
-                return int(cursor.lastrowid or 0)
+                return cursor.rowcount if return_rowcount else int(cursor.lastrowid or 0)
 
         should_bump = _sql_touches_video_meta(sql) if touches_video_meta is None else touches_video_meta
         async with self._write_lock:
@@ -214,11 +234,11 @@ class Database:
                 if _sql_touches_video_meta(sql):
                     self.bump_video_meta_version()
 
-    async def executemany(self, sql: str, param_seq: Iterable[Iterable[Any]]) -> None:
+    async def executemany(self, sql: str, param_seq: Iterable[Iterable[Any]]) -> int:
         touches_meta = _sql_touches_video_meta(sql)
         async with self.transaction(touches_video_meta=touches_meta) as conn:
-            async with conn.executemany(sql, (tuple(p) for p in param_seq)):
-                pass
+            async with conn.executemany(sql, (tuple(p) for p in param_seq)) as cursor:
+                return cursor.rowcount
 
     def history_read(self) -> AbstractAsyncContextManager[aiosqlite.Connection]:
         return self.read(history=True)

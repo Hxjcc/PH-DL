@@ -1,6 +1,34 @@
 """Unified SQLite database schema and versioned migrations."""
 
-SCHEMA_VERSION = 19
+import json
+
+SCHEMA_VERSION = 20
+JOB_SUMMARY_URL_LIMIT = 64
+BASELINE_METADATA_FILTER = """
+    status = 'baseline' AND (video_page_url != '') = 1
+    AND metadata_unavailable = 0
+    AND (quality = '' OR (site != 'xhamster' AND file_size <= 0))
+"""
+
+
+def job_params_summary_json(params: dict) -> str | None:
+    """Keep compact jobs in params_json only. Large URL lists have a separate read projection."""
+    urls = params.get("urls")
+    if not isinstance(urls, list) or len(urls) <= JOB_SUMMARY_URL_LIMIT:
+        return None
+    from ..parsers.xhamster import detect_site_from_url
+
+    summary = dict(params)
+    del summary["urls"]
+    sites = set()
+    for url in urls:
+        if isinstance(url, str) and url:
+            sites.add(detect_site_from_url(url))
+            if len(sites) == 2:
+                break
+    summary.update(url_count=len(urls), url_sites=sorted(sites))
+    return json.dumps(summary, ensure_ascii=False)
+
 
 TARGET_IDENTITY_TYPE = """
     CASE
@@ -398,6 +426,16 @@ MIGRATIONS: list[tuple[int, list[str]]] = [
             "DROP INDEX IF EXISTS idx_videos_stats_cover;",
             "CREATE INDEX IF NOT EXISTS idx_videos_stats_cover "
             "ON videos(site, status, published_at, quality, file_size, metadata_unavailable, (video_page_url != ''));",
+        ],
+    ),
+    (
+        20,
+        [
+            "ALTER TABLE job_items ADD COLUMN video_format TEXT NOT NULL DEFAULT '';",
+            "ALTER TABLE jobs ADD COLUMN params_summary_json TEXT;",
+            "ALTER TABLE targets ADD COLUMN download_gap INTEGER NOT NULL DEFAULT 0;",
+            "CREATE INDEX IF NOT EXISTS idx_videos_metadata_cursor ON videos(status, created_at, viewkey) "
+            f"WHERE {BASELINE_METADATA_FILTER};",
         ],
     ),
 ]

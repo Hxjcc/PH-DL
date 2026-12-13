@@ -335,6 +335,7 @@ let activatedOnce = false
 let routeActive = false
 let syncingOwnHistoryCache = false
 let activeAbortController: AbortController | null = null
+let lastApplied: { key: string; revision: number; loadedAt: number } | null = null
 
 function currentQueryCacheKey(overrides: Partial<Pick<VideoFilters, 'site' | 'uploader' | 'page'>> = {}) {
   return buildHistoryQueryKey({
@@ -473,6 +474,7 @@ function applyVideoList(nextItems: VideoRecord[], nextTotal: number, page?: numb
     filters.page = page
     syncHistoryQueryToUrl()
   }
+  lastApplied = { key: currentQueryCacheKey(), revision: store.historyRevision, loadedAt: Date.now() }
   hasLoadedList.value = true
   items.value = nextItems
   total.value = nextTotal
@@ -498,6 +500,8 @@ function applyVideoList(nextItems: VideoRecord[], nextTotal: number, page?: numb
 
 async function loadVideos({ silent = false, includeMeta = true, useCache = false } = {}) {
   if (!routeActive) return
+  // A load interrupted by deactivation must be retried on the next activation.
+  lastApplied = null
   clearTimeout(historyRefreshTimer ?? undefined)
   historyRefreshTimer = null
   if (useCache && !hasLoadedMeta()) {
@@ -990,6 +994,13 @@ onViewActivated(() => {
       loadVideos({ silent: true, includeMeta: true })
     } else {
       scheduleAdjacentPrefetch()
+    }
+    return
+  }
+  if (!isDefaultFilters()) {
+    if (!lastApplied || lastApplied.key !== currentQueryCacheKey() ||
+      lastApplied.revision !== store.historyRevision || Date.now() - lastApplied.loadedAt > staleMs) {
+      void loadVideos({ silent: items.value.length > 0, includeMeta: true })
     }
     return
   }

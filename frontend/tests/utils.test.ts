@@ -942,3 +942,9 @@ test('historyCache normalizes uploader casing, keeps matching inflight hover pre
   assert.equal(readHistoryQueryCache(keyBob), null)
   assert.equal(readHistoryMetaCache('pornhub'), null)
 })
+
+test('video imports deduplicate only within the same site', () => {
+  const ph = 'https://www.pornhub.com/view_video.php?viewkey=xhSame01'
+  const xh = 'https://xhamster.com/videos/xhSame01'
+  assert.deepEqual(parseVideoLinks([ph, xh, ph, xh].join('\n')), { urls: [ph, xh], duplicates: 2, invalid: 0 })
+})

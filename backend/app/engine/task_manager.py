@@ -63,6 +63,7 @@ from ..services.cookie import (
 )
 from ..services.downloader import (
     DownloadDiskBudget,
+    _await_file_io,
     download_mp4_with_resume,
     probe_download_size,
     read_download_checkpoint,
@@ -242,6 +243,10 @@ REMOTE_UPLOAD_LIMIT_COOLDOWN_SECONDS = 6 * 3600.0
 REMOTE_STORAGE_FULL_COOLDOWN_SECONDS = 24 * 3600.0
 
 
+class TempFilesInUse(RuntimeError):
+    """An active or queued task owns the checkpoints."""
+
+
 class TaskManager:
     """In-process async job orchestrator replacing CLI subprocess execution."""
 
@@ -256,6 +261,7 @@ class TaskManager:
         self._queue_lock = asyncio.Lock()
         self._worker_task: Optional[asyncio.Task] = None
         self._stopping = False
+        self._worker_degraded = False
         self._current_job_id: Optional[int] = None
         self._current_cancel_event: Optional[asyncio.Event] = None
         self._cancelling_job_id: Optional[int] = None
@@ -268,6 +274,7 @@ class TaskManager:
         self._current_xh_ctx: Optional[TaskHttpContext] = None
         self._remote_cooldowns: Dict[str, Tuple[float, str]] = {}
         self._rr_remote_cursor: int = 0
+        self._pending_upload_cursor: Optional[Tuple[str, str]] = None
 
     def clear_remote_cooldowns(self, remotes: Optional[Iterable[str]] = None) -> None:
         """Reset in-memory quota cooldowns for specified remotes (or all when ``remotes`` is None)."""
@@ -379,16 +386,46 @@ class TaskManager:
     def start(self) -> None:
         if self._worker_task is None or self._worker_task.done():
             self._stopping = False
-            self._worker_task = asyncio.create_task(self._worker_loop(), name="phdl-task-worker")
+            self._worker_degraded = False
+            self._worker_task = asyncio.create_task(self._supervise_worker(), name="phdl-task-worker")
+
+    async def _supervise_worker(self) -> None:
+        while not self._stopping:
+            try:
+                await self._worker_loop()
+                return
+            except Exception as err:
+                self._worker_degraded = True
+                self.events.emit_log("ERROR", f"任务队列异常，等待存储恢复: {err}")
+
+            delay = 0.5
+            while not self._stopping:
+                await asyncio.sleep(delay)
+                if self._stopping:
+                    return
+                try:
+                    # The previous consumer has unwound, including all pipeline workers.
+                    await self.repo.recover_interrupted_jobs()
+                    await self.restore_queued_jobs()
+                except Exception as err:
+                    self.events.emit_log("WARNING", f"任务队列恢复失败: {err}")
+                    delay = min(30.0, delay * 2)
+                    continue
+                self._worker_degraded = False
+                self.events.broadcast("resync_required", {})
+                break
+
+    async def _restore_queued_locked(self) -> int:
+        restored = 0
+        for job_id in await self.repo.list_queued_job_ids():
+            if job_id not in self._pending_tokens and job_id != self._current_job_id:
+                self._enqueue(job_id)
+                restored += 1
+        return restored
 
     async def restore_queued_jobs(self) -> int:
-        restored = 0
         async with self._queue_lock:
-            for job_id in await self.repo.list_queued_job_ids():
-                if job_id not in self._pending_tokens and job_id != self._current_job_id:
-                    self._enqueue(job_id)
-                    restored += 1
-        return restored
+            return await self._restore_queued_locked()
 
     async def stop(self) -> None:
         self._stopping = True
@@ -411,7 +448,9 @@ class TaskManager:
 
     @property
     def worker_healthy(self) -> bool:
-        return self._stopping or (self._worker_task is not None and not self._worker_task.done())
+        return self._stopping or (
+            not self._worker_degraded and self._worker_task is not None and not self._worker_task.done()
+        )
 
     @property
     def current_job_id(self) -> Optional[int]:
@@ -468,6 +507,36 @@ class TaskManager:
         self._pending_tokens[job_id] = self._enqueue_seq
         self._queue.put_nowait((job_id, self._enqueue_seq))
 
+    async def _persist_queued_locked(
+        self, write: Awaitable[Optional[Dict[str, Any]]],
+    ) -> Optional[Dict[str, Any]]:
+        """Keep the queue lock until the durable write and token registration have settled."""
+        async def persist() -> Optional[Dict[str, Any]]:
+            try:
+                job = await write
+                if job is not None:
+                    self._enqueue(int(job["id"]))
+                return job
+            except BaseException:
+                # Even a read-back failure can follow a successful commit.
+                await self._restore_queued_locked()
+                raise
+
+        task = asyncio.create_task(persist())
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            if not task.cancelled():
+                task.exception()
+            raise
+
     async def enqueue_job(
         self,
         kind: str,
@@ -476,9 +545,11 @@ class TaskManager:
         trigger: str = "manual",
     ) -> Dict[str, Any]:
         async with self._queue_lock:
-            job = await self.repo.create_job(kind=kind, label=label, params=params, trigger=trigger)
+            job = await self._persist_queued_locked(
+                self.repo.create_job(kind=kind, label=label, params=params, trigger=trigger)
+            )
+            assert job is not None
             job_id = int(job["id"])
-            self._enqueue(job_id)
         self.events.broadcast("job_updated", job)
         self.events.broadcast("overview_changed", {})
         self.events.emit_log("INFO", f"任务已入队: {label}", job_id=job_id)
@@ -486,10 +557,9 @@ class TaskManager:
 
     async def enqueue_scheduled_job(self, date: str) -> Optional[int]:
         async with self._queue_lock:
-            job = await self.repo.create_scheduled_job(date)
+            job = await self._persist_queued_locked(self.repo.create_scheduled_job(date))
             if job is None:
                 return None
-            self._enqueue(job["id"])
         self.events.broadcast("job_updated", job)
         self.events.broadcast("overview_changed", {})
         return job["id"]
@@ -568,14 +638,13 @@ class TaskManager:
                 ):
                     item_resets = await asyncio.to_thread(self._resume_item_resets, retryable)
 
-            requeued = await self.repo.requeue_job_in_place(
+            requeued = await self._persist_queued_locked(self.repo.requeue_job_in_place(
                 job_id, params_patch={"resume_mode": mode}, clear_export_text=export_only, item_resets=item_resets,
-            )
+            ))
             if requeued is None:
                 if await self.repo.get_job(job_id) is None:
                     return None, "源任务不存在", 404
                 return None, active_error, 409
-            self._enqueue(job_id)
 
         self.events.broadcast("job_updated", requeued)
         self.events.broadcast("job_items_changed", {"job_id": job_id})
@@ -1211,6 +1280,7 @@ class TaskManager:
             min_free_disk_gb=settings.min_free_disk_gb,
             max_pending_upload_files=settings.max_pending_upload_files,
             disk_usage_fn=lambda p: shutil.disk_usage(p),
+            telemetry_ttl=0.5,
             on_status=lambda snap: None if ctx.cancel_event.is_set() else self.events.emit_scheduler_status(job_id, snap),
         )
         upload_pool = SmartUploadPool(
@@ -1463,9 +1533,9 @@ class TaskManager:
                         self.events.stop_item_upload_speed(entry.item_id)
                         local_path = str(entry.local_path)
                         removed_local = False
-                        if not ctx.cancel_event.is_set() and await asyncio.to_thread(
+                        if not ctx.cancel_event.is_set() and await _await_file_io(asyncio.create_task(asyncio.to_thread(
                             delete_verified_source, entry.local_path, snapshot
-                        ):
+                        ))):
                             await self.repo.clear_uploaded_local_path(entry.viewkey, local_path)
                             removed_local = True
                         elif not ctx.cancel_event.is_set():
@@ -1773,6 +1843,8 @@ class TaskManager:
                     row = items_by_id.get(iid)
                     vk = item_vkey_map.get(iid, "")
                     ledger = ledgers_by_vkey.get(vk) if vk else None
+                    if row and ledger and normalize_site(ledger.get("site")) != _item_site(row):
+                        ledger = None
                     requested = _resolve_item_qualities(iid)
                     item_quality = normalized_quality((row or {}).get("quality") or "")
 
@@ -1884,6 +1956,13 @@ class TaskManager:
                         else (self.env.temp_dir / uploader_folder)
                     )
                     partial_path = Path(item["temp_path"]) if item.get("temp_path") else None
+                    video_format = item.get("video_format") or ""
+                    if partial_path is not None and video_format and (
+                        partial_path.name.endswith(".hls") != (video_format == "hls")
+                    ):
+                        # Never feed a checkpoint from the previous engine to the new one.
+                        partial_path = None
+                        await self.repo.update_job_item(item_id, temp_path="", bytes_downloaded=0, bytes_total=0)
                     if partial_path is not None and not partial_path.is_symlink() and is_within_directory(partial_path, self.env.temp_dir):
                         tmp_dir = partial_path.parent
                     else:
@@ -1895,7 +1974,14 @@ class TaskManager:
                         return
                     will_upload = auto_upload and item.get("upload_requested") != 0
                     requested = _resolve_item_qualities(item_id)
-                    ledger = await self.repo.get_video(vkey) if vkey and not redownload else None
+                    ledger = await self.repo.get_video(vkey) if vkey else None
+                    if ledger and normalize_site(ledger.get("site")) != item_site:
+                        reason = "视频标识与另一站点的记录冲突，已保留原记录"
+                        self.events.emit_log("WARNING", f"{vkey}: {reason}", job_id=job_id)
+                        _emit_item_updated(await self.repo.update_job_item(item_id, status="failed", error_message=reason))
+                        return
+                    if redownload:
+                        ledger = None
                     if ctx.cancel_event.is_set():
                         return
                     quality = normalized_quality(item["quality"])
@@ -2001,7 +2087,7 @@ class TaskManager:
 
                     handoff_slot_to_upload = False
                     while True:
-                        use_hls = is_hls_url(item["download_url"]) or (
+                        use_hls = video_format == "hls" if video_format else is_hls_url(item["download_url"]) or (
                             partial_path is not None and partial_path.name.endswith(".hls")
                         )
                         ok_slot, slot_err = await scheduler.acquire_download_slot(
@@ -2345,8 +2431,11 @@ class TaskManager:
                                             spec_vk = extract_viewkey_from_url(spec.page_url) or ""
                                             if spec_vk:
                                                 live_ledger = await self.repo.get_video(spec_vk)
-                                                if _uploaded_ledger_satisfies_request(
-                                                    live_ledger, _resolve_item_qualities(iid), page_url=spec.page_url
+                                                if (
+                                                    live_ledger and normalize_site(live_ledger.get("site")) == spec.site
+                                                    and _uploaded_ledger_satisfies_request(
+                                                        live_ledger, _resolve_item_qualities(iid), page_url=spec.page_url,
+                                                    )
                                                 ):
                                                     row_live = await self.repo.get_job_item(iid)
                                                     temp_val = str((row_live or {}).get("temp_path") or "")
@@ -2477,6 +2566,7 @@ class TaskManager:
                                                 "uploader": resolved_uploader,
                                                 "target_type": resolved_type,
                                                 "download_url": detail.download_url,
+                                                "video_format": detail.video_format,
                                                 "referer_url": detail.referer_url,
                                                 "quality": detail.quality,
                                             }
@@ -2665,6 +2755,7 @@ class TaskManager:
                     "target_type": utype,
                     "page_url": detail.page_url,
                     "download_url": detail.download_url or "",
+                    "video_format": detail.video_format,
                     "referer_url": detail.referer_url,
                     "quality": detail.quality,
                     "status": "failed" if error else "pending",
@@ -3706,22 +3797,36 @@ class TaskManager:
             # Reconcile files left behind by a previous cancelled/failed upload
             # instead of silently skipping them forever via the dedup ledger.
             cleared_ghosts = 0
-            valid_pending: List[Dict[str, Any]] = []
-            for _ in range(5):
-                pending_videos = await self.repo.list_pending_upload_videos(limit=100)
-                missing_vkeys: List[str] = []
-                valid_pending = []
-                for video in pending_videos:
+
+            def check_pending(batch: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[str]]:
+                present, missing = [], []
+                for video in batch:
                     local_path = str(video.get("local_path") or "").strip()
-                    if not local_path or not Path(local_path).is_file():
-                        if video.get("viewkey"):
-                            missing_vkeys.append(str(video["viewkey"]))
-                        continue
-                    valid_pending.append(video)
+                    if local_path and Path(local_path).is_file():
+                        present.append(video)
+                    elif video.get("viewkey"):
+                        missing.append(str(video["viewkey"]))
+                return present, missing
+
+            # Rotate whole windows even if no upload succeeded in the preceding job.
+            valid_pending: List[Dict[str, Any]] = []
+            cursor = self._pending_upload_cursor
+            for _ in range(5):
+                pending_videos = await self.repo.list_pending_upload_videos(limit=100, after=cursor)
+                if not pending_videos and cursor is not None:
+                    cursor = None
+                    pending_videos = await self.repo.list_pending_upload_videos(limit=100)
+                valid_pending, missing_vkeys = await asyncio.to_thread(check_pending, pending_videos)
+                if ctx.cancel_event.is_set():
+                    return
                 if missing_vkeys:
                     cleared_ghosts += await self.repo.clear_missing_pending_uploads(missing_vkeys)
                 if not missing_vkeys or len(pending_videos) < 100:
                     break
+            self._pending_upload_cursor = (
+                (pending_videos[-1]["queued_at"], pending_videos[-1]["viewkey"])
+                if len(pending_videos) == 100 else None
+            )
 
             if cleared_ghosts:
                 self.events.emit_log(
@@ -3775,6 +3880,8 @@ class TaskManager:
         item_qual_map: Dict[int, Optional[Set[str]]] = dict.fromkeys(pending_upload_ids)
         check_notes: List[str] = []
         target_error_count = 0
+        target_by_new_key: Dict[str, int] = {}
+        checked_gaps: Set[int] = set()
 
         target_concurrency = max(1, min(6, int(getattr(settings, "update_target_concurrency", 2) or 1)))
         raw_scan_mode = str(params.get("scan_mode") or getattr(settings, "update_scan_mode", "catch_up") or "catch_up").strip().lower()
@@ -3895,7 +4002,7 @@ class TaskManager:
                     and "；" not in previous_error
                     and int(target.get("last_new_count") or 0) == 0
                 )
-                needs_rescan = (
+                needs_rescan = (auto_download and bool(target.get("download_gap"))) or (
                     bool(previous_error)
                     and "基线" not in previous_error
                     and not only_page1_failed
@@ -3945,6 +4052,12 @@ class TaskManager:
                     d for d in details
                     if not d.viewkey or (d.viewkey not in known_vkeys and d.viewkey not in canonical_known and d.viewkey not in discovered_vkeys)
                 ]
+                missing_details = [d for d in candidates if d.error == "404 无效/已删除视频"]
+                if missing_details:
+                    self.events.emit_log(
+                        "WARNING", f"目标 '{display}' 跳过 {len(missing_details)} 个详情页 404 的视频。", job_id=job_id,
+                    )
+                    candidates = [d for d in candidates if d.error != "404 无效/已删除视频"]
                 valid_new = [d for d in candidates if d.download_url and d.viewkey and not d.error]
                 valid_new.sort(key=lambda d: (d.page_num, d.item_num))
                 discovered_vkeys.update(d.viewkey for d in valid_new)
@@ -3954,6 +4067,10 @@ class TaskManager:
                     errors.append(f"{len(detail_failures)} 个视频解析失败")
                 if errors:
                     target_error_count += 1
+                if auto_download:
+                    target_by_new_key.update((d.viewkey, tid) for d in valid_new)
+                    if target.get("download_gap") and not errors:
+                        checked_gaps.add(tid)
                 await self.repo.mark_target_checked(
                     tid,
                     len(valid_new),
@@ -4088,6 +4205,8 @@ class TaskManager:
                     uploader_display_names=auto_display_names,
                 )
                 if not ctx.cancel_event.is_set():
+                    if target_by_new_key or checked_gaps:
+                        await self.repo.reconcile_download_gaps(job_id, target_by_new_key, checked_gaps)
                     if pending_upload_ids and not new_item_ids:
                         self.events.emit_log(
                             "INFO",
@@ -4099,6 +4218,8 @@ class TaskManager:
                     if settings.serverchan_enabled:
                         self.events.emit_log("INFO" if ok else "WARNING", f"ServerChan 通知: {msg}", job_id=job_id)
             else:
+                if checked_gaps:
+                    await self.repo.reconcile_download_gaps(job_id, target_by_new_key, checked_gaps)
                 if target_error_count == 0:
                     self.events.emit_log("INFO", "本次自动追更未发现新视频。", job_id=job_id)
                 if settings.notify_if_no_updates and target_error_count == 0:
@@ -5025,10 +5146,13 @@ class TaskManager:
         self._temp_count_cache = None
         return removed
 
-    async def clear_idle_temp_files(self) -> Optional[int]:
+    async def clear_idle_temp_files(self) -> int:
         async with self._queue_lock:
             if self._current_job_id is not None:
-                return None
+                raise TempFilesInUse(f"任务 #{self._current_job_id} 正在运行，请先停止后再清理临时文件")
+            owner = await self.repo.queued_checkpoint_owner()
+            if owner is not None:
+                raise TempFilesInUse(f"续传或重试任务 #{owner} 已排队，请先取消排队再清理临时文件")
             cleanup = asyncio.create_task(asyncio.to_thread(self.clear_temp_files))
             try:
                 return await asyncio.shield(cleanup)

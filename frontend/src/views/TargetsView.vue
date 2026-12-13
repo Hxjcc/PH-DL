@@ -128,6 +128,13 @@ const baselinePagesValid = ref(true)
 const baselineSubmitting = ref(false)
 const editModalOpen = ref(false)
 const editingSubmitting = ref(false)
+let editDialogSeq = 0
+
+function closeEditDialog() {
+  editDialogSeq++
+  editModalOpen.value = false
+  editingSubmitting.value = false
+}
 const editForm = reactive<{
   id: number | null
   site: SiteKey
@@ -753,7 +760,7 @@ onViewDeactivated(() => {
   clearLoadingTimer()
   addModalOpen.value = false
   baselineModalOpen.value = false
-  editModalOpen.value = false
+  closeEditDialog()
   subsModalOpen.value = false
 })
 onUnmounted(() => {
@@ -761,34 +768,40 @@ onUnmounted(() => {
   warmedAvatars.clear()
 })
 
-async function saveSchedule() {
-  if (!schedule.time) return false
-  try {
-    const res = await api.saveSettings({
-      schedule_enabled: schedule.enabled,
-      schedule_time: schedule.time,
-      update_scan_mode: schedule.scan_mode,
-    })
-    if (res?.settings) {
-      store.setSettingsCache(res.settings)
-    }
-    store.notify('追更策略已保存', 'success')
-    await store.refreshOverview()
-    return true
-  } catch (err: unknown) {
-    store.notify(getErrorMessage(err), 'error')
-    return false
+let scheduleSave = Promise.resolve(true)
+let scheduleSaveSeq = 0
+
+function saveSchedule() {
+  if (!schedule.time) return Promise.resolve(false)
+  const seq = ++scheduleSaveSeq
+  const patch = {
+    schedule_enabled: schedule.enabled,
+    schedule_time: schedule.time,
+    update_scan_mode: schedule.scan_mode,
   }
+  scheduleSave = scheduleSave.then(async () => {
+    try {
+      const res = await api.saveSettings(patch)
+      if (seq === scheduleSaveSeq) {
+        if (res?.settings) store.setSettingsCache(res.settings)
+        store.notify('追更策略已保存', 'success')
+        void store.refreshOverview()
+      }
+      return true
+    } catch (err: unknown) {
+      if (seq === scheduleSaveSeq) store.notify(getErrorMessage(err), 'error')
+      return false
+    }
+  })
+  return scheduleSave
 }
 
 async function setScanMode(mode: RuntimeSettings['update_scan_mode']) {
   if (schedule.scan_mode === mode) return
   const prev = schedule.scan_mode
   schedule.scan_mode = mode
-  const ok = await saveSchedule()
-  if (!ok) {
-    schedule.scan_mode = prev
-  }
+  const request = saveSchedule()
+  if (!await request && request === scheduleSave) schedule.scan_mode = prev
 }
 
 const parsedNewUsernames = computed(() => parseTargetUsernames(newTarget.username))
@@ -916,6 +929,8 @@ function openBaselineDialog(target: TargetRecord) {
 }
 
 function openEditDialog(target: TargetRecord) {
+  editDialogSeq++
+  editingSubmitting.value = false
   editForm.id = target.id
   editForm.site = target.site || 'pornhub'
   editForm.username = target.username
@@ -950,6 +965,8 @@ function isEditQualitySelected(q: string) {
 
 async function handleSaveTargetEdit() {
   if (!editForm.id || editingSubmitting.value) return
+  const targetId = editForm.id
+  const seq = editDialogSeq
   const payload: UpdateTargetRequest = {
     display_name: editForm.display_name.trim(),
     preferred_quality: editForm.preferred_quality.trim(),
@@ -971,11 +988,11 @@ async function handleSaveTargetEdit() {
   }
   editingSubmitting.value = true
   try {
-    const res = await api.updateTarget(editForm.id, payload)
+    const res = await api.updateTarget(targetId, payload)
     if (identityChanged) {
       await loadData({ silent: true })
     } else {
-      const idx = targets.value.findIndex((x) => x.id === editForm.id)
+      const idx = targets.value.findIndex((x) => x.id === (res?.target?.id ?? targetId))
       if (idx >= 0 && res?.target) {
         targets.value[idx] = { ...targets.value[idx], ...res.target }
         store.setTargetsCache(targets.value)
@@ -983,12 +1000,13 @@ async function handleSaveTargetEdit() {
         await loadData({ silent: true })
       }
     }
-    editModalOpen.value = false
+    if (seq !== editDialogSeq) return
+    closeEditDialog()
     store.notify(identityChanged ? '监控目标标识与历史归属已更新' : '监控目标配置已更新', 'success')
   } catch (err: unknown) {
-    store.notify(getErrorMessage(err), 'error')
+    if (seq === editDialogSeq) store.notify(getErrorMessage(err), 'error')
   } finally {
-    editingSubmitting.value = false
+    if (seq === editDialogSeq) editingSubmitting.value = false
   }
 }
 
@@ -1861,7 +1879,7 @@ async function handleDelete(t: TargetRecord) {
       :open="editModalOpen"
       title="编辑监控目标"
       description="修改用户名、目标类型、显示名称或画质偏好；改名时自动同步历史归属"
-      @close="editModalOpen = false"
+      @close="closeEditDialog"
     >
       <form id="edit-target-form" class="space-y-4" @submit.prevent="handleSaveTargetEdit">
         <div class="flex items-center gap-2 text-xs text-muted-foreground">
@@ -1933,7 +1951,7 @@ async function handleDelete(t: TargetRecord) {
         </div>
       </form>
       <template #footer>
-        <Button variant="outline" size="sm" @click="editModalOpen = false">取消</Button>
+        <Button variant="outline" size="sm" @click="closeEditDialog">取消</Button>
         <Button type="submit" form="edit-target-form" size="sm" :disabled="editingSubmitting">
           <Loader2 v-if="editingSubmitting" class="w-3.5 h-3.5 animate-spin" />
           {{ editingSubmitting ? '保存中...' : '保存修改' }}

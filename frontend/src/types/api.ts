@@ -75,6 +75,7 @@ export interface JobItemRecord {
   target_type: TargetType | ''
   page_url: string
   download_url: string
+  video_format?: 'mp4' | 'hls' | ''
   is_hls?: boolean
   referer_url: string
   quality: string
@@ -153,6 +154,11 @@ export interface SchedulerStatus {
   max_downloads?: number
 }
 
+export interface LogClearWatermark {
+  boot_id: string
+  through_id: number
+}
+
 export interface LogEntry {
   id: number
   boot_id?: string
@@ -195,6 +201,8 @@ export interface SubscriptionItem {
 }
 
 export interface SubscriptionsResponse {
+  complete?: boolean
+  warning?: string
   site: SiteKey
   username: string
   subscriptions: SubscriptionItem[]
@@ -470,6 +478,7 @@ interface WsSnapshot {
 
 interface WsEventData {
   log: LogEntry
+  logs_cleared: LogClearWatermark
   job_updated: JobRecord
   job_cancelling: { job_id: number; cancelling: boolean }
   item_updated: JobItemRecord

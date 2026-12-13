@@ -16,6 +16,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from app.api.jobs import get_job_detail
+from app.api.videos import list_videos
 from app.config import EnvSettings, RuntimeSettings
 from app.db.database import Database
 from app.db.repo import Repository
@@ -606,3 +607,255 @@ async def test_event_bus_coalesces_upload_rescale_broadcasts_and_cleans_timers()
     bus.unsubscribe(sub)
     assert not bus._upload_rescale_timers
     bus.clear_job_progress(2)
+
+
+def test_full_log_queue_stop_drops_one_and_closes_only_after_sink_returns():
+    entered, release, closed = threading.Event(), threading.Event(), threading.Event()
+
+    class Sink(logging.Handler):
+        def emit(self, record):
+            entered.set()
+            release.wait(5)
+
+        def close(self):
+            closed.set()
+            super().close()
+
+    listener = _LogListener(queue.Queue(1), Sink())
+    producer = _LogQueueHandler(listener, False)
+    listener.enqueue_timeout = listener.stop_timeout = 0.02
+    listener.start()
+    thread = listener._thread
+    try:
+        producer.enqueue(logging.makeLogRecord({"msg": "blocked"}))
+        assert entered.wait(1)
+        producer.enqueue(logging.makeLogRecord({"msg": "queued"}))
+        started = time.monotonic()
+        listener.stop()
+        assert time.monotonic() - started < 1
+        assert thread.is_alive() and not closed.is_set()
+        assert producer.dropped == 1
+    finally:
+        release.set()
+        thread.join(2)
+        producer.close()
+    assert closed.is_set() and not thread.is_alive()
+    assert listener.queue.unfinished_tasks == 0
+
+
+@pytest.mark.parametrize("fault", ["recover_interrupted_jobs", "restore_queued_jobs", "start", "aclose"])
+async def test_lifespan_closes_all_db_connections_on_failure(tmp_path, monkeypatch, fault):
+    from app.services.playback import PlaybackService
+
+    dbs = []
+    connect = Database.connect
+
+    async def capture(db):
+        await connect(db)
+        dbs.append(db)
+
+    async def fail(*args):
+        raise RuntimeError("fixture failure")
+
+    monkeypatch.setattr(Database, "connect", capture)
+    if fault == "start":
+        def fail_start(self):
+            raise RuntimeError("fixture failure")
+        monkeypatch.setattr(PlaybackService, "start", fail_start)
+    elif fault == "aclose":
+        close = PlaybackService.aclose
+
+        async def close_then_fail(self):
+            await close(self)
+            await fail()
+        monkeypatch.setattr(PlaybackService, "aclose", close_then_fail)
+    else:
+        owner = Repository if fault == "recover_interrupted_jobs" else task_manager.TaskManager
+        monkeypatch.setattr(owner, fault, fail)
+    app = create_app(EnvSettings(data_dir=tmp_path, admin_password="test-admin-password"))
+    with pytest.raises(RuntimeError, match="fixture failure"):
+        async with app.router.lifespan_context(app):
+            assert fault == "aclose"
+    db, = dbs
+    assert db._conn is db._read_conn is db._history_read_conn is None
+
+
+async def test_future_schema_is_rejected_before_any_ddl(tmp_path):
+    path = tmp_path / "future.db"
+    with closing(sqlite3.connect(path)) as con:
+        con.execute("CREATE TABLE future(value TEXT)")
+        con.execute("INSERT INTO future VALUES ('keep')")
+        con.execute(f"PRAGMA user_version={SCHEMA_VERSION + 1}")
+        con.commit()
+        schema = con.execute("SELECT * FROM sqlite_schema").fetchall()
+    db = Database(path)
+    with pytest.raises(RuntimeError, match=rf"{SCHEMA_VERSION + 1}.*{SCHEMA_VERSION}"):
+        await db.connect()
+    assert db._conn is None
+    with closing(sqlite3.connect(path)) as con:
+        assert con.execute("SELECT * FROM sqlite_schema").fetchall() == schema
+        assert con.execute("SELECT * FROM future").fetchall() == [("keep",)]
+        assert con.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION + 1
+
+
+async def test_history_with_metadata_uses_independent_reader(repo):
+    await repo.upsert_video("fixture", uploader="alice")
+    async with repo.db.read():
+        result = await asyncio.wait_for(list_videos(
+            site="", search="", uploader="", status="", quality="", time_range="",
+            sort_by="activity", page=1, page_size=30, include_meta=True, container=SimpleNamespace(repo=repo),
+        ), 2)
+    assert result["total"] == result["stats"]["total"] == 1
+    assert result["facets"]["uploaders"] == ["alice"]
+
+
+@pytest.mark.parametrize("renamed", [False, True])
+async def test_failed_verified_callback_drains_its_siblings(tmp_path, monkeypatch, renamed):
+    from unittest.mock import AsyncMock
+
+    files = {key: tmp_path / f"{key}.mp4" for key in ("a", "b")}
+    for path in files.values():
+        path.write_bytes(mp4_payload())
+    monkeypatch.setattr(uploader, "detect_remote_type", AsyncMock(return_value="local"))
+    monkeypatch.setattr(uploader, "_run_cmd", AsyncMock(return_value=(0, "", "")))
+    monkeypatch.setattr(uploader, "_verify_remote_file_detailed", AsyncMock(return_value=uploader._RemoteVerification(True)))
+    entered = asyncio.Event()
+    calls = []
+
+    async def verified(key, *args):
+        if key == "a":
+            await entered.wait()
+            raise RuntimeError("commit failed")
+        try:
+            entered.set()
+            await asyncio.sleep(10)
+            calls.append("late write")
+        finally:
+            await asyncio.sleep(0)
+            calls.append("closed")
+
+    before = asyncio.all_tasks()
+    with pytest.raises(RuntimeError, match="commit failed"):
+        await asyncio.wait_for(uploader.upload_file_batch(
+            tmp_path, "sample", files, RuntimeSettings(min_file_size_bytes=16),
+            on_file_verified=verified, remote_names_by_viewkey={"a": "x.mp4", "b": "y.mp4"} if renamed else {},
+        ), 3)
+    assert calls == ["closed"]
+    await asyncio.sleep(0)
+    assert not (asyncio.all_tasks() - before)
+
+
+async def test_large_job_list_returns_compact_summaries_including_legacy_rows(tmp_path):
+    import json
+    import tracemalloc
+
+    urls = [f"https://www.pornhub.com/view_video.php?viewkey={i}" for i in range(2999)] + [
+        "https://xhamster.com/videos/fixture-xhClip01",
+    ]
+    path = tmp_path / "jobs.db"
+    with closing(sqlite3.connect(path)) as con:
+        con.executescript(SCHEMA_SQL)
+        for version, statements in MIGRATIONS:
+            if version < 20:
+                for sql in statements:
+                    con.execute(sql)
+        con.execute("PRAGMA user_version=19")
+        con.execute("INSERT INTO jobs(kind, params_json, created_at) VALUES('manual_urls', ?, '')", (json.dumps({"urls": urls}),))
+        con.commit()
+    db = Database(path)
+    await db.connect()
+    try:
+        repo = Repository(db)
+        exports = "\n".join(urls)
+        for i in range(12):
+            job = await repo.create_job("manual_urls", str(i), {"urls": urls})
+            await repo.update_job(job["id"], export_text=exports)
+        await repo.merge_job_params(job["id"], {"batch_name": "edited"})
+        short = await repo.create_job("manual_urls", "short", {"urls": urls[:64]})
+        tracemalloc.start()
+        try:
+            rows = await repo.list_jobs()
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert peak < len(exports) * 12
+        assert len(rows) == 14 and all("export_text" not in r and "params_json" not in r for r in rows)
+        by_id = {r["id"]: r for r in rows}
+        for row in rows:
+            if row["id"] == short["id"]:
+                assert row["params"]["urls"] == urls[:64]
+            else:
+                assert row["params"]["url_count"] == 3000 and "urls" not in row["params"]
+                assert row["params"]["url_sites"] == ["pornhub", "xhamster"]
+        assert by_id[job["id"]]["params"]["batch_name"] == "edited"
+        assert by_id[job["id"]]["has_export_text"] is True
+        assert (await repo.get_job(job["id"]))["export_text"] == exports
+    finally:
+        await db.close()
+
+
+async def test_cross_site_input_and_ledger_guard(repo, caplog):
+    from app.parsers.video import collect_video_urls
+
+    key = "xhSame01"
+    ph = f"https://www.pornhub.com/view_video.php?viewkey={key}"
+    xh = f"https://xhamster.com/videos/{key}"
+    assert collect_video_urls([ph, xh, ph, xh]) == ([ph, xh], 0)
+    await repo.upsert_video(key, site="pornhub", status="uploaded", title="first", remote_path="r:a")
+    original = await repo.get_video(key)
+    for batch in (False, True):
+        caplog.clear()
+        patch = dict(site="xhamster", title="other", video_page_url=xh, status="downloaded", force_status=True)
+        if batch:
+            await repo.upsert_videos_batch([dict(viewkey=key, **patch)])
+        else:
+            await repo.upsert_video(key, **patch)
+        assert await repo.get_video(key) == original
+        assert key in caplog.text and "跨站冲突" in caplog.text
+
+
+async def test_partial_metadata_cursor_plan_and_paging(repo):
+    from app.db.schema import BASELINE_METADATA_FILTER
+
+    await repo.upsert_videos_batch([
+        {"viewkey": f"v{i:04}", "site": "pornhub", "status": "baseline" if i % 3 else "uploaded"}
+        for i in range(1001)
+    ])
+    sql = f"""SELECT viewkey, site, title, uploader, target_type, quality, file_size, video_page_url, created_at
+        FROM videos WHERE {BASELINE_METADATA_FILTER} AND (created_at, viewkey) > (?, ?)
+        ORDER BY created_at, viewkey LIMIT 300"""
+    plan = await repo.db.fetch_all("EXPLAIN QUERY PLAN " + sql, ("", ""))
+    assert "idx_videos_metadata_cursor" in str(plan)
+    assert "TEMP B-TREE FOR ORDER BY" not in str(plan).upper()
+    cursor, keys = None, []
+    while page := await repo.list_baseline_metadata_candidates(limit=300, after=cursor):
+        keys.extend(row["viewkey"] for row in page)
+        cursor = (page[-1]["created_at"], page[-1]["viewkey"])
+    assert keys == [f"v{i:04}" for i in range(1001) if i % 3]
+
+
+def test_telemetry_reuses_free_sample_but_admission_is_fresh(tmp_path, monkeypatch):
+    from app.engine import disk_scheduler
+
+    clock = [100.0]
+    monkeypatch.setattr(disk_scheduler, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    samples, reports = [], []
+    free = [10 * GIB]
+
+    def probe(path):
+        samples.append(free[0])
+        return SimpleNamespace(free=free[0])
+
+    scheduler = AdaptiveDiskScheduler(
+        tmp_path, DownloadDiskBudget(tmp_path, GIB), max_downloads=4, max_uploads=2,
+        min_free_disk_gb=1, disk_usage_fn=probe, on_status=reports.append, telemetry_ttl=0.5,
+    )
+    scheduler.emit_status(force=True)
+    free[0] = 0
+    for i in range(10):
+        scheduler.emit_status(force=True)
+    assert samples == [10 * GIB] and reports[-1]["free_bytes"] == 10 * GIB
+    assert scheduler.compute_waterline()[0] == "red"
+    clock[0] += 0.51
+    scheduler.emit_status(force=True)
+    assert reports[-1]["free_bytes"] == 0

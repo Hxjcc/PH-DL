@@ -1,6 +1,18 @@
 import { defineConfig, type Plugin } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import tailwindcss from '@tailwindcss/vite'
+import {
+  SESSION_CACHE_MAX_CHARS, SESSION_CACHE_TTL_MS, SESSION_CACHE_VERSION, SESSION_LOGOUT_KEY,
+} from './src/stores/sessionCache'
+
+const cachePolicy: Plugin = {
+  name: 'phdl-session-cache-policy',
+  transformIndexHtml(html) {
+    return html.replace('null /* session-cache-policy */', JSON.stringify({
+      version: SESSION_CACHE_VERSION, ttl: SESSION_CACHE_TTL_MS, max: SESSION_CACHE_MAX_CHARS, logout: SESSION_LOGOUT_KEY,
+    }))
+  },
+}
 
 const ROUTE_CHUNK_PATHS: Record<string, string> = {
   DownloadView: '/',
@@ -88,6 +100,38 @@ function smartBootAssets(): Plugin {
         `        var d = document`,
         `        var h = d.head`,
         `        var entryJs = ${JSON.stringify(entryJs)}`,
+        `        var failed = false`,
+        `        window.__PHDL_BOOT_FAILED__ = function () {`,
+        `          if (failed) return`,
+        `          failed = true`,
+        `          try {`,
+        `            var key = 'phdl-boot-retry-' + entryJs`,
+        `            if (!sessionStorage.getItem(key)) {`,
+        `              sessionStorage.setItem(key, '1')`,
+        `              location.reload()`,
+        `              return`,
+        `            }`,
+        `          } catch (e) {}`,
+        `          function showFailure() {`,
+        `            d.documentElement.classList.remove('boot-splash-active')`,
+        `            var root = d.getElementById('app') || d.body`,
+        `            var card = d.createElement('section')`,
+        `            card.setAttribute('role', 'alert')`,
+        `            card.style.cssText = 'margin:20vh auto;padding:24px;max-width:26rem;border:1px solid #8886;border-radius:16px;text-align:center;font:16px system-ui'`,
+        `            var message = d.createElement('p')`,
+        `            message.textContent = '页面资源加载失败，请检查网络连接后刷新。'`,
+        `            var retry = d.createElement('button')`,
+        `            retry.type = 'button'`,
+        `            retry.textContent = '刷新页面'`,
+        `            retry.style.cssText = 'background:#ea580c;color:white;border:0;border-radius:8px;padding:10px 18px;margin-top:16px;cursor:pointer'`,
+        `            retry.onclick = function () { location.reload() }`,
+        `            card.appendChild(message)`,
+        `            card.appendChild(retry)`,
+        `            root.replaceChildren(card)`,
+        `          }`,
+        `          if (d.body) showFailure()`,
+        `          else d.addEventListener('DOMContentLoaded', showFailure, { once: true })`,
+        `        }`,
         `        var entryCss = ${JSON.stringify(entryCssList)}`,
         `        var warmFonts = ${JSON.stringify(warmFonts)}`,
         `        var routes = ${JSON.stringify(routeAssets)}`,
@@ -184,10 +228,13 @@ function smartBootAssets(): Plugin {
         `            var m = d.createElement('script')`,
         `            m.type = 'module'`,
         `            m.setAttribute('blocking', 'render')`,
+        `            m.onerror = window.__PHDL_BOOT_FAILED__`,
         `            m.textContent =`,
-        `              'import ' + JSON.stringify(entryJs) +`,
-        `              ';import c from ' + JSON.stringify(matched.js[0]) +`,
-        `              ';await (window.__PHDL_BOOT__&&window.__PHDL_BOOT__({path:' + JSON.stringify(routePath) + ',component:c}))'`,
+        `              'try { const [,route] = await Promise.all([import(' + JSON.stringify(entryJs) + '),' +`,
+        `              'import(' + JSON.stringify(matched.js[0]) + ').catch(() => null)]);' +`,
+        `              'if (!window.__PHDL_BOOT__) throw new Error("Boot unavailable");' +`,
+        `              'if (route) await (window.__PHDL_BOOT__&&window.__PHDL_BOOT__({path:' + JSON.stringify(routePath) + ',component:route.default}));' +`,
+        `              'else await window.__PHDL_BOOT__() } catch { window.__PHDL_BOOT_FAILED__() }'`,
         `            h.appendChild(m)`,
         `            return`,
         `          }`,
@@ -196,6 +243,7 @@ function smartBootAssets(): Plugin {
         `        s.type = 'module'`,
         `        s.crossOrigin = ''`,
         `        s.src = entryJs`,
+        `        s.onerror = window.__PHDL_BOOT_FAILED__`,
         `        if (!cold) s.setAttribute('blocking', 'render')`,
         `        h.appendChild(s)`,
         `      })()`,
@@ -218,7 +266,7 @@ function smartBootAssets(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [vue(), tailwindcss(), smartBootAssets()],
+  plugins: [vue(), tailwindcss(), cachePolicy, smartBootAssets()],
   build: {
     rollupOptions: {
       output: {

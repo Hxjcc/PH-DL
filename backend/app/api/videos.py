@@ -108,7 +108,7 @@ async def list_videos(
         clamp_page=True,
     )
     if include_meta:
-        async with repo.db.read() as conn:
+        async with repo.db.history_read() as conn:
             snapshot_version = repo.db.video_meta_version
             stats, stats_cached = await repo.get_video_stats_with_cache_info(
                 site=site, conn=conn, snapshot_version=snapshot_version,

@@ -376,8 +376,16 @@ const schedulerChip = computed(() => {
   }
 })
 
+function cancelItemSwitch() {
+  itemsLoadSeq++
+  loadingItems.value = false
+  itemsLoadError.value = ''
+  clearSwitchLoadingTimer()
+}
+
 function selectItemFilter(val: string) {
   if (itemStatusFilter.value === val) return
+  cancelItemSwitch()
   itemStatusFilter.value = val
   itemPage.value = 1
   if (itemListScrollRef.value) itemListScrollRef.value.scrollTop = 0
@@ -398,6 +406,7 @@ function selectItemFilter(val: string) {
 function goItemPage(nextPage: number) {
   const clamped = Math.min(Math.max(1, nextPage), totalItemPages.value)
   if (clamped === itemPage.value) return
+  cancelItemSwitch()
   itemPage.value = clamped
   if (itemListScrollRef.value) itemListScrollRef.value.scrollTop = 0
   if (!expanded.value || !isPaginated.value) return
@@ -603,10 +612,15 @@ async function ensureItemsLoaded(force = false) {
       }
     }, 180)
   }
+  const query = currentItemQuery()
+  const page = itemPage.value
+  const filter = itemStatusFilter.value
+  const stillCurrent = () => seq === itemsLoadSeq && page === itemPage.value && filter === itemStatusFilter.value
   try {
-    const detail = await store.loadJobDetail(props.job.id, currentItemQuery())
-    if (seq !== itemsLoadSeq) return
+    const detail = await store.loadJobDetail(props.job.id, query)
+    if (!stillCurrent() || (detail?.paginated && (detail.status || 'all') !== filter)) return
     if (detail?.paginated && typeof detail.page === 'number' && detail.page !== itemPage.value) {
+      if (itemMeta.value?.page !== detail.page || itemMeta.value.status !== filter) return
       itemPage.value = detail.page
     }
     itemsLoaded.value = !['queued', 'scanning', 'running'].includes(detail?.job?.status || props.job.status)
@@ -614,7 +628,7 @@ async function ensureItemsLoaded(force = false) {
       warmHotFilterSlices()
     }
   } catch (err: unknown) {
-    if (seq !== itemsLoadSeq) return
+    if (!stillCurrent()) return
     itemsLoadError.value = getErrorMessage(err, '读取视频明细失败，请重试。')
   } finally {
     if (seq === itemsLoadSeq) {

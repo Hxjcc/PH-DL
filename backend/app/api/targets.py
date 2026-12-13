@@ -146,6 +146,7 @@ async def create_target(
         init_baseline=payload.init_baseline,
     )
 
+    container.events.broadcast("targets_changed", {})
     baseline_job = None
     if payload.init_baseline and target.get("id"):
         target_label = target.get("display_name") or target["username"]
@@ -290,6 +291,8 @@ async def batch_create_targets(
             )
             jobs.append(j)
 
+    if created:
+        container.events.broadcast("targets_changed", {})
     container.events.broadcast("overview_changed", {})
     return {
         "created_count": len(created),
@@ -348,6 +351,8 @@ async def update_target(
         raise HTTPException(status_code=404, detail="目标不存在")
     if patch.keys() & {"username", "target_type", "display_name"}:
         container.events.broadcast("history_changed", {})
+    # History has its own invalidation above. Avoid a second fetch in updated clients.
+    container.events.broadcast("targets_changed", {"affects_history": False})
     container.events.broadcast("overview_changed", {})
     return {"target": updated}
 
@@ -358,6 +363,7 @@ async def delete_target(target_id: int, container: AppContainer = Depends(requir
     if not ok:
         raise HTTPException(status_code=404, detail="目标不存在")
     container.events.broadcast("history_changed", {})
+    container.events.broadcast("targets_changed", {"affects_history": False})
     container.events.broadcast("overview_changed", {})
     return {"deleted": True}
 

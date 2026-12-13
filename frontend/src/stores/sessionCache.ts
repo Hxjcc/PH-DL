@@ -68,8 +68,8 @@ interface SessionCacheSource {
 export const SESSION_CACHE_KEY = 'phdl-session-cache-v1'
 export const SESSION_LOGOUT_KEY = 'phdl-session-logout-v1'
 export const SESSION_CACHE_MAX_CHARS = 256 * 1024
-const SESSION_CACHE_TTL_MS = 6 * 60 * 60 * 1000
-const SESSION_CACHE_VERSION = 3
+export const SESSION_CACHE_TTL_MS = 6 * 60 * 60 * 1000
+export const SESSION_CACHE_VERSION = 3
 const SESSION_LOG_LIMIT = 100
 
 type SummaryKey = keyof SessionSummaries

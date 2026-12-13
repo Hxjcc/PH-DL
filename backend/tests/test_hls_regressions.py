@@ -260,3 +260,35 @@ def test_manifest_reader_rejects_symlink_before_opening(tmp_path, monkeypatch):
 
     monkeypatch.setattr(hls.os, "open", unexpected_open)
     assert hls._read_hls_manifest(tmp_path) is None
+
+
+@pytest.mark.parametrize("failure", ["moov atom not found", "Invalid data found when processing input", "Error opening input"])
+async def test_corrupt_hls_input_is_isolated_for_one_fresh_fetch(tmp_path, monkeypatch, failure):
+    hits = []
+    good = mp4_payload()
+
+    async def serve(request):
+        if request.path.endswith(".m3u8"):
+            return web.Response(text="#EXTM3U\n#EXTINF:4,\nseg.ts\n#EXT-X-ENDLIST\n")
+        hits.append(request.path)
+        return web.Response(body=good if len(hits) > 1 else b"x" * len(good))
+
+    async def remux(input_path, output_path, **kwargs):
+        if input_path.read_bytes() != good:
+            return False, failure
+        assert (input_path.parent / hls._BAD_STREAM).is_file()
+        output_path.write_bytes(good)
+        return True, ""
+
+    app = web.Application()
+    app.router.add_get("/{path:.*}", serve)
+    monkeypatch.setattr(hls.shutil, "which", lambda _: "ffmpeg")
+    monkeypatch.setattr(hls, "_remux_stream_to_mp4", remux)
+    async with TestServer(app) as server, aiohttp.ClientSession() as session:
+        result = await hls.download_hls_to_mp4(**hls_download_args(
+            tmp_path, session=session, playlist_url=str(server.make_url("/stream.m3u8")),
+            max_attempts=3, retry_delay_base=0,
+        ))
+    assert result.success and result.local_path.read_bytes() == good
+    assert hits == ["/seg.ts", "/seg.ts"]
+    assert not list((tmp_path / "temp").iterdir())

@@ -13,12 +13,14 @@ declare global {
   interface Window {
     __PHDL_MANUAL_BOOT__?: number
     __PHDL_BOOT__?: (preloadedRoute?: PreloadedRoute) => Promise<void> | void
+    __PHDL_BOOT_FAILED__?: () => void
   }
 }
 
 const RELOAD_SCROLL_KEY = 'phdl-reload-scroll-v1'
 const RELOAD_SCROLL_TTL_MS = 15_000
 let reloadScrollListenerAttached = false
+let cancelReloadScroll: (() => void) | undefined
 
 function currentScrollRouteUrl(): string {
   return `${window.location.pathname || '/'}${window.location.search || ''}`
@@ -54,7 +56,7 @@ function attachReloadScrollListener() {
   window.addEventListener('pagehide', saveReloadScrollPosition)
 }
 
-function restoreWarmReloadScroll() {
+export function restoreWarmReloadScroll() {
   if (typeof window === 'undefined') return
   let raw: string | null = null
   try {
@@ -76,6 +78,34 @@ function restoreWarmReloadScroll() {
       Date.now() - ts <= RELOAD_SCROLL_TTL_MS
     ) {
       window.scrollTo({ top: y, behavior: 'instant' as ScrollBehavior })
+      if (window.scrollY >= y - 1 || typeof ResizeObserver === 'undefined') return
+      const root = document.getElementById('app')
+      if (!root) return
+      // Wait for the deferred rows, never fight navigation or a user scroll.
+      const initialTop = window.scrollY
+      const controller = new AbortController()
+      const observer = new ResizeObserver(() => {
+        if (controller.signal.aborted || document.documentElement.scrollHeight - window.innerHeight < y) return
+        cancel()
+        if (currentScrollRouteUrl() === parsed.url && window.scrollY === initialTop) {
+          window.scrollTo({ top: y, behavior: 'instant' as ScrollBehavior })
+        }
+      })
+      const cancel = () => {
+        controller.abort()
+        observer.disconnect()
+        clearTimeout(timeout)
+        cancelReloadScroll = undefined
+      }
+      const timeout = setTimeout(cancel, 1500)
+      cancelReloadScroll = cancel
+      for (const event of ['wheel', 'touchstart', 'pointerdown', 'keydown', 'pagehide']) {
+        window.addEventListener(event, cancel, { passive: true, signal: controller.signal })
+      }
+      window.addEventListener('scroll', () => {
+        if (window.scrollY !== initialTop) cancel()
+      }, { passive: true, signal: controller.signal })
+      observer.observe(root)
     }
   } catch {}
 }
@@ -224,6 +254,7 @@ export function boot(preloadedRoute?: PreloadedRoute): Promise<void> {
   const app = createApp(App)
   const pinia = createPinia()
   const router = createAppRouter(preloadedRoute)
+  router.beforeEach(() => { cancelReloadScroll?.() })
   app.use(pinia)
   app.use(router)
 
@@ -236,6 +267,10 @@ export function boot(preloadedRoute?: PreloadedRoute): Promise<void> {
     }
   })
 
+  // The head only validates the envelope. Fall back to a cold start if the payload was malformed.
+  if (window.__PHDL_MANUAL_BOOT__ && !store.hydratedFromCache && window.location.pathname !== '/login') {
+    document.documentElement.classList.add('boot-splash-active')
+  }
   const hasBootSplash = document.documentElement.classList.contains('boot-splash-active')
 
   function warmExtraFontScripts() {
@@ -302,6 +337,7 @@ export function boot(preloadedRoute?: PreloadedRoute): Promise<void> {
         await waitForCalmFrames({ requiredFrames: 2, minCalmMs: 80, maxFrameMs: 30, maxWaitMs: 360 })
         dismissBootSplash(true, () => scheduleDeferredWarmup(true, filteredHistory))
       } catch {
+        if (window.__PHDL_BOOT_FAILED__) return window.__PHDL_BOOT_FAILED__()
         dismissBootSplash(false)
         app.mount('#app')
         scheduleDeferredWarmup(true, filteredHistory)
@@ -335,6 +371,7 @@ export function boot(preloadedRoute?: PreloadedRoute): Promise<void> {
     : Promise.all([router.isReady(), waitForMountTarget()])
 
   return ready.then(finishWarmMount, () => {
+    if (window.__PHDL_BOOT_FAILED__) return window.__PHDL_BOOT_FAILED__()
     dismissBootSplash(false)
     app.mount('#app')
     restoreWarmReloadScroll()
@@ -345,5 +382,8 @@ export function boot(preloadedRoute?: PreloadedRoute): Promise<void> {
 window.__PHDL_BOOT__ = boot
 
 if (!window.__PHDL_MANUAL_BOOT__) {
-  boot()
+  void boot().catch(error => {
+    if (window.__PHDL_BOOT_FAILED__) window.__PHDL_BOOT_FAILED__()
+    else throw error
+  })
 }

@@ -353,8 +353,28 @@ def _parse_and_fingerprint_playlist(
     return playlist, playlist_id, []
 
 
+_BAD_STREAM = "invalid-stream.mp4"
+
+
+def _corrupt_input(error: str) -> bool:
+    message = error.lower()
+    if any(reason in message for reason in (
+        "no space left", "disk quota", "permission denied", "no such file", "input/output error",
+        "not found: ffmpeg", "未找到 ffmpeg", "磁盘空间不足", "已取消",
+    )):
+        return False
+    return any(reason in message for reason in (
+        "moov atom not found", "invalid data found when processing input", "error opening input",
+    ))
+
+
 def _recreate_hls_dir(hls_dir: Path) -> None:
-    if hls_dir.is_dir():
+    if (hls_dir / _BAD_STREAM).is_file():
+        # Keep the quarantined input until its replacement is successfully published.
+        for path in hls_dir.iterdir():
+            if path.name != _BAD_STREAM and path.is_file():
+                path.unlink()
+    elif hls_dir.is_dir():
         shutil.rmtree(hls_dir, ignore_errors=True)
     hls_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1175,6 +1195,7 @@ async def download_hls_to_mp4(
 
     attempts = max(1, int(max_attempts))
     last_error = "HLS 下载失败"
+    retried_corrupt_stream = False
 
     try:
         if stop.is_set():
@@ -1259,6 +1280,12 @@ async def download_hls_to_mp4(
                                 raise StopRequested
                             if not ok_remux:
                                 last_error = f"HLS 封装失败: {remux_err}"
+                                if _corrupt_input(remux_err):
+                                    if retried_corrupt_stream:
+                                        return await incomplete(last_error, retryable=False)
+                                    await _write_in_thread(os.replace, raw_stream, hls_dir / _BAD_STREAM)
+                                    retried_corrupt_stream = True
+                                    emit("WARNING", f"{title}: 已隔离损坏的 HLS 输入流")
                                 should_retry = True
                             else:
                                 final_size = remuxed_mp4.stat().st_size if remuxed_mp4.is_file() else 0

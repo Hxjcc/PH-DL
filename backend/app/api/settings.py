@@ -452,5 +452,6 @@ async def get_recent_logs(container: AppContainer = Depends(require_auth)):
 
 @router.delete("/logs")
 async def clear_logs(container: AppContainer = Depends(require_auth)):
-    container.events.clear_logs()
-    return {"cleared": True}
+    watermark = container.events.clear_logs()
+    container.events.broadcast("logs_cleared", watermark)
+    return {"cleared": True, **watermark}

@@ -257,7 +257,7 @@ def is_video_url(url: str) -> bool:
 
 def collect_video_urls(values: Iterable[str]) -> tuple[list[str], int]:
     """Keep the first submitted link for each supported video identifier."""
-    videos: dict[str, str] = {}
+    videos: dict[tuple[str, str], str] = {}
     ignored = 0
     for value in values:
         url = value.strip()
@@ -267,7 +267,7 @@ def collect_video_urls(values: Iterable[str]) -> tuple[list[str], int]:
         if key is None:
             ignored += 1
         else:
-            videos.setdefault(key, url)
+            videos.setdefault(("xhamster" if is_xhamster_url(url) else "pornhub", key), url)
     return list(videos.values()), ignored
 
 

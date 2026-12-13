@@ -421,3 +421,191 @@ def test_history_api_returns_the_actual_last_page(client, include_meta, uploader
     }).json()
     assert result["page"] == 2 and result["total"] == 3
     assert [item["viewkey"] for item in result["items"]] == ["first"]
+
+
+@pytest.mark.parametrize("write_name", ["create_job", "create_scheduled_job", "requeue_job_in_place"])
+@pytest.mark.parametrize("cancel_writer", [True, False])
+async def test_queue_registration_survives_cancellation_after_commit(engine, monkeypatch, write_name, cancel_writer):
+    manager, repo, _ = engine
+    original = getattr(repo, write_name)
+    committed, release = asyncio.Event(), asyncio.Event()
+    runs = []
+
+    async def write(*args, **kwargs):
+        job = await original(*args, **kwargs)
+        committed.set()
+        if cancel_writer:
+            raise asyncio.CancelledError
+        await release.wait()
+        return job
+
+    async def execute(job_id, job, cancel_event):
+        runs.append(job_id)
+        return await manager._commit_job(job_id, "completed", "")
+
+    monkeypatch.setattr(manager, "_execute_job", execute)
+    monkeypatch.setattr(repo, write_name, write)
+    if write_name == "requeue_job_in_place":
+        old = await repo.create_job("manual_urls", "old", {"urls": []})
+        await repo.update_job(old["id"], status="failed")
+        op = manager.resume_job_in_place(old["id"])
+    elif write_name == "create_job":
+        op = manager.enqueue_job("manual_urls", "test", {})
+    else:
+        op = manager.enqueue_scheduled_job("2026-12-13")
+    manager.start()
+    request = asyncio.create_task(op)
+    await asyncio.wait_for(committed.wait(), 2)
+    if not cancel_writer:
+        request.cancel()
+        await asyncio.sleep(0)
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await request
+    await asyncio.wait_for(manager._queue.join(), 3)
+    assert runs == [1] and manager.queued_count == 0
+    assert (await repo.get_job(1))["status"] == "completed"
+
+
+def test_worker_supervisor_recovers_after_retry_exhaustion(client, monkeypatch):
+    container = client.app.state.container
+    manager, repo = container.tasks, container.repo
+    original_get, original_claim = repo.get_job, repo.claim_queued_job
+    recover = repo.recover_interrupted_jobs
+    degraded = threading.Event()
+    resume = threading.Event()
+    attempts, processed = [], []
+
+    async def claim(jid):
+        if not resume.is_set():
+            raise sqlite3.OperationalError("offline")
+        return await original_claim(jid)
+
+    async def get(jid, **kwargs):
+        if not resume.is_set():
+            attempts.append(jid)
+            raise sqlite3.OperationalError("offline")
+        return await original_get(jid, **kwargs)
+
+    async def probe():
+        if not resume.is_set():
+            attempts.append("probe")
+            degraded.set()
+            raise sqlite3.OperationalError("offline")
+        return await recover()
+
+    async def execute(jid, job, cancel_event):
+        processed.append(jid)
+        return await manager._commit_job(jid, "completed", "")
+
+    async def start():
+        # Pause the live consumer while seeding two durable IDs.
+        async with manager._queue_lock:
+            for label in ("one", "two"):
+                job = await repo.create_job("check_updates", label, {})
+                manager._enqueue(job["id"])
+            monkeypatch.setattr(repo, "get_job", get)
+            monkeypatch.setattr(repo, "claim_queued_job", claim)
+            monkeypatch.setattr(repo, "recover_interrupted_jobs", probe)
+            monkeypatch.setattr(manager, "_execute_job", execute)
+
+    client.portal.call(start)
+    assert degraded.wait(15) and len(attempts) > 10
+    assert client.get("/api/health").status_code == 503
+    resume.set()
+
+    async def wait_until_finished():
+        async with asyncio.timeout(6):
+            while not manager.worker_healthy or len(processed) < 2:
+                await asyncio.sleep(0.02)
+            await manager._queue.join()
+
+    client.portal.call(wait_until_finished)
+    assert client.get("/api/health").status_code == 200
+    assert sorted(processed) == [1, 2]
+    client.portal.call(manager.stop)
+    assert manager._worker_task is None
+
+
+@pytest.mark.parametrize("case", ["first", "second", "timeout", "end", "limit", "xh-partial"])
+def test_subscriptions_completeness_and_errors(client, monkeypatch, case):
+    from app.parsers.http_session import PowFetchResult, TaskHttpContext
+
+    async def fetch(ctx, url, **kwargs):
+        if case == "xh-partial":
+            if url.endswith("/channels"):
+                return None, "timeout"
+            payload = {"subscriptionsUsersCollection": []} if url.endswith("/users") else {
+                "layoutPage": {"pornstars": [{
+                    "pageURL": "https://xhamster.com/creators/alice",
+                    "subscriptionModel": {"subscribed": True}, "name": "Alice",
+                }]},
+            }
+            return PowFetchResult("<script>window.initials=" + json.dumps(payload) + ";</script>", url, 200, 0, False), None
+        number = int(url.split("page=")[-1])
+        if case == "timeout" and number == 2:
+            raise TimeoutError
+        if case == "first" or (case == "second" and number == 2):
+            return None, "timeout"
+        html = '<ul id="moreData"></ul>' if number == 2 and case == "end" else (
+            f'<ul id="moreData"><li><div class="user-flag"><a class="userLink" href="/model/u{number}">A</a></div></li></ul>'
+        )
+        return PowFetchResult(html, url, 200, 0, False), None
+
+    monkeypatch.setattr(TaskHttpContext, "fetch_with_pow", fetch)
+    client.put("/api/settings", json={"ph_cookie": "sess=x", "ph_logged_in_username": "owner", "xh_cookie": "sess=x"})
+    response = client.get("/api/subscriptions", params={"site": "xhamster" if case == "xh-partial" else "pornhub"})
+    if case == "first":
+        assert response.status_code == 502
+        return
+    assert response.status_code == 200
+    body = response.json()
+    assert len(body["subscriptions"]) == (50 if case == "limit" else 1)
+    assert body["complete"] == (case == "end")
+    assert bool(body["warning"]) == (case != "end")
+
+
+def test_manual_targets_broadcast_once_and_log_clear_carries_watermark(client):
+    events = client.app.state.container.events
+    queues = [events.subscribe(), events.subscribe()]
+
+    def packets():
+        for q in queues:
+            batch = []
+            while not q.empty():
+                batch.append(q.get_nowait())
+                q.task_done()
+            yield batch
+
+    try:
+        payload = {"username": "alice", "target_type": "model"}
+        created = client.post("/api/targets", json=payload)
+        assert created.status_code == 200
+        jid = created.json()["target"]["id"]
+        actions = (
+            lambda: created,
+            lambda: client.post("/api/targets/batch", json={"items": [
+                {**payload, "username": "bob"}, {**payload, "username": "charlie"},
+            ]}),
+            lambda: client.patch(f"/api/targets/{jid}", json={"enabled": False}),
+            lambda: client.patch(f"/api/targets/{jid}", json={"display_name": "Changed"}),
+            lambda: client.delete(f"/api/targets/{jid}"),
+        )
+        for action in actions:
+            assert action().status_code == 200
+            for batch in packets():
+                assert sum(p["type"] == "targets_changed" for p in batch) == 1
+                if action == actions[-1]:
+                    assert any(p["type"] == "history_changed" for p in batch)
+        events.emit_log("INFO", "before")
+        last = events.recent_logs(1)[0]
+        result = client.delete("/api/settings/logs").json()
+        events.emit_log("INFO", "after")
+        for batch in packets():
+            clear, = [p["data"] for p in batch if p["type"] == "logs_cleared"]
+            assert clear == {"boot_id": last["boot_id"], "through_id": last["id"]}
+            assert result == {"cleared": True, **clear}
+            assert batch[-1]["data"]["id"] > clear["through_id"]
+    finally:
+        for q in queues:
+            events.unsubscribe(q)

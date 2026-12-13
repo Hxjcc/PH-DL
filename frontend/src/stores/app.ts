@@ -13,6 +13,7 @@ import type {
   JobStatus,
   JobStatusCounts,
   LiveProgressEntry,
+  LogClearWatermark,
   LogEntry,
   OverviewResponse,
   RcloneRemote,
@@ -66,6 +67,7 @@ interface AppState {
   targetsLoadedAt: number
   settingsCache: RuntimeSettings | null
   settingsLoadedAt: number
+  settingsVersion: number
   rcloneRemotesCache: RcloneRemote[] | null
   historyCache: HistoryCache | null
   historyViewCache: HistoryViewCache | null
@@ -77,9 +79,10 @@ interface AppState {
   liveProgress: Partial<Record<string, LiveProgressEntry>>
   schedulerStatus: Partial<Record<number, SchedulerStatus>>
   scanStatus: Partial<Record<number, ScanStatusEntry>>
-  cancellingJobIds: Partial<Record<number, true>>
+  cancellingJobIds: Partial<Record<number, number>>
   logs: LogEntry[]
   logsLoaded: boolean
+  logWatermark: LogClearWatermark | null
   _wsClient: Pick<EventStreamClient, 'connect' | 'disconnect'> | null
   _wsOpenedOnce: boolean
   _wsGraceTimer: Timer | null
@@ -168,6 +171,25 @@ const detailUpdates: ItemUpdates = new Map()
 const detailProgressVersions = new Map<number, Map<number, number>>()
 const terminalProgressGuards = new Map<number, number>()
 const TERMINAL_PROGRESS_GUARD_MS = 3_000
+const MAX_TERMINAL_GUARDS = 2048
+let terminalGuardTimer: Timer | null = null
+
+function pruneTerminalGuards(now: number) {
+  for (const [id, at] of terminalProgressGuards) {
+    const remaining = at + TERMINAL_PROGRESS_GUARD_MS - now
+    if (remaining > 0 && terminalProgressGuards.size <= MAX_TERMINAL_GUARDS) {
+      if (terminalGuardTimer === null) {
+        terminalGuardTimer = setTimeout(() => {
+          terminalGuardTimer = null
+          pruneTerminalGuards(Date.now())
+        }, remaining)
+      }
+      break
+    }
+    terminalProgressGuards.delete(id)
+  }
+}
+
 const deletedJobVersions = new Map<number, number>()
 let progressVersion = 0
 let deletionVersion = 0
@@ -470,29 +492,30 @@ function flushPendingItemUpdates(store: JobDetailCache) {
     }
 
     let removedFromSlice = false
+    let membershipChanged = false
 
     for (const [itemId, item] of updatesById) {
+      const idx = idxMap.get(itemId)
+      if (idx !== undefined && isOlderItemUpdate(item, nextList[idx])) continue
       if (item.status !== 'downloading' && item.status !== 'remuxing' && item.status !== 'uploading') {
         pendingLiveProgress?.delete(itemId)
         delete store.liveProgress[itemId]
       }
-      const idx = idxMap.get(itemId)
       if (idx !== undefined && idx < nextList.length) {
         const current = nextList[idx]
-        if (!isOlderItemUpdate(item, current)) {
-          const prevStatus = current.status
-          const merged = { ...current, ...item }
-          nextList[idx] = merged
-          listChanged = true
-          adjustStatusCount(prevStatus, merged.status)
-          if (affectedStatuses) {
-            if (prevStatus) affectedStatuses.add(prevStatus)
-            if (merged.status) affectedStatuses.add(merged.status)
-          }
-          if (isPaginated && meta && meta.status !== 'all' && merged.status !== meta.status) {
-            removedFromSlice = true
-            needsFastReload = true
-          }
+        const prevStatus = current.status
+        const merged = { ...current, ...item }
+        nextList[idx] = merged
+        listChanged = true
+        adjustStatusCount(prevStatus, merged.status)
+        if (prevStatus !== merged.status) membershipChanged = true
+        if (affectedStatuses) {
+          if (prevStatus) affectedStatuses.add(prevStatus)
+          if (merged.status) affectedStatuses.add(merged.status)
+        }
+        if (isPaginated && meta && meta.status !== 'all' && merged.status !== meta.status) {
+          removedFromSlice = true
+          needsFastReload = true
         }
       } else if (!isPaginated) {
         idxMap.set(itemId, nextList.length)
@@ -500,6 +523,8 @@ function flushPendingItemUpdates(store: JobDetailCache) {
         listChanged = true
         adjustStatusCount(undefined, item.status)
       } else if (meta) {
+        // Off-page updates may remove a row from a filter we are prefetching.
+        membershipChanged = true
         if (affectedStatuses && item.status) affectedStatuses.add(item.status)
         if (
           (meta.status !== 'all' && item.status === meta.status) ||
@@ -519,6 +544,7 @@ function flushPendingItemUpdates(store: JobDetailCache) {
       indexJobItems(jid, nextList)
     }
 
+    if (membershipChanged && isPaginated) advanceJobItemSliceGeneration(jid)
     if (listChanged) {
       store.jobItems[jid] = markRaw(nextList)
     }
@@ -557,6 +583,13 @@ function flushPendingItemUpdates(store: JobDetailCache) {
 function queueItemUpdate(store: JobDetailCache, item: JobItemRecord) {
   if (!item || item.id == null || item.job_id == null) return
   const jid = Number(item.job_id)
+  const idx = jobItemIndexMap.get(jid)?.get(item.id)
+  const visible = idx === undefined
+    ? (jobItemIndexMap.has(jid) ? undefined : store.jobItems[jid]?.find(row => row.id === item.id))
+    : store.jobItems[jid]?.[idx]
+  if (isOlderItemUpdate(item, visible) ||
+      isOlderItemUpdate(item, pendingItemUpdates?.get(jid)?.get(item.id)) ||
+      isOlderItemUpdate(item, detailUpdates.get(jid)?.get(item.id))) return
   const isTerminal = item.status !== 'downloading' && item.status !== 'remuxing' && item.status !== 'uploading'
   const isFinalStatus =
     item.status === 'done' ||
@@ -567,7 +600,10 @@ function queueItemUpdate(store: JobDetailCache, item: JobItemRecord) {
     pendingLiveProgress?.delete(item.id)
     detailProgressVersions.get(jid)?.set(item.id, ++progressVersion)
     if (isFinalStatus) {
-      terminalProgressGuards.set(item.id, Date.now())
+      const now = Date.now()
+      terminalProgressGuards.delete(item.id)
+      terminalProgressGuards.set(item.id, now)
+      pruneTerminalGuards(now)
     }
   } else {
     terminalProgressGuards.delete(item.id)
@@ -623,6 +659,8 @@ function clearPendingLiveProgress() {
     liveProgressFlushTimer = null
   }
   pendingLiveProgress = null
+  if (terminalGuardTimer !== null) clearTimeout(terminalGuardTimer)
+  terminalGuardTimer = null
   terminalProgressGuards.clear()
 }
 
@@ -854,6 +892,7 @@ export const useAppStore = defineStore('app', {
       targetsLoadedAt: 0,
       settingsCache: hasCache && cached.settingsCache ? cached.settingsCache : null,
       settingsLoadedAt: 0,
+      settingsVersion: 0,
       rcloneRemotesCache:
         hasCache && Array.isArray(cached.rcloneRemotesCache) ? cached.rcloneRemotesCache : null,
       historyCache: hasCache && cached.historyCache ? cached.historyCache : null,
@@ -866,9 +905,12 @@ export const useAppStore = defineStore('app', {
       liveProgress: {},
       schedulerStatus: {},
       scanStatus: {},
-      cancellingJobIds: cached?.overview?.cancelling_job_id ? { [cached.overview.cancelling_job_id]: true } : {},
+      cancellingJobIds: cached?.overview?.cancelling_job_id
+        ? { [cached.overview.cancelling_job_id]: Number(cached.overview.current_job?.params?.resume_count || 0) }
+        : {},
       logs: hasCache && Array.isArray(cached.logs) ? cached.logs : [],
       logsLoaded: Boolean(hasCache && Array.isArray(cached.logs)),
+      logWatermark: null,
       _wsClient: null,
       _wsOpenedOnce: false,
       _wsGraceTimer: null,
@@ -880,7 +922,7 @@ export const useAppStore = defineStore('app', {
 
   getters: {
     isJobCancelling: (state) => (jobId?: number | null): boolean =>
-      jobId != null && state.cancellingJobIds[jobId] === true,
+      jobId != null && state.cancellingJobIds[jobId] !== undefined,
 
     accountUsername(state): string {
       return String(
@@ -1105,6 +1147,7 @@ export const useAppStore = defineStore('app', {
       this.cancellingJobIds = {}
       this.logs = []
       this.logsLoaded = false
+      this.logWatermark = null
     },
 
     async logout() {
@@ -1145,8 +1188,19 @@ export const useAppStore = defineStore('app', {
       delete this.scanStatus[jobId]
     },
 
-    markJobCancelling(jobId: number, confirmed = false) {
-      this.cancellingJobIds[jobId] = true
+    _clearPreviousCancellation(job: JobRecord) {
+      const run = this.cancellingJobIds[job.id]
+      if (run !== undefined && Number(job.params?.resume_count || 0) > run) {
+        this.clearJobCancelling(job.id)
+      }
+    },
+
+    markJobCancelling(jobId: number, confirmed = false, run?: number) {
+      const current = this.overview?.current_job
+      this.cancellingJobIds[jobId] = run ?? Math.max(
+        Number(this.jobs.find(job => job.id === jobId)?.params?.resume_count || 0),
+        current?.id === jobId ? Number(current.params?.resume_count || 0) : 0,
+      )
       this._clearJobTelemetry(jobId)
       // A reload should restore the server's state even if the original request failed in flight.
       if (confirmed && this.overview?.current_job?.id === jobId && this.overview.cancelling_job_id !== jobId) {
@@ -1165,10 +1219,15 @@ export const useAppStore = defineStore('app', {
 
     _applyOverview(data: OverviewResponse) {
       const previousJobId = this.overview?.current_job?.id
-      if (data.cancelling_job_id != null) {
-        this.markJobCancelling(data.cancelling_job_id, true)
-      }
       const jobId = data.current_job?.id
+      if (data.current_job) {
+        const latest = this.jobs.find(job => job.id === jobId)
+        if (Number(latest?.params?.resume_count || 0) > Number(data.current_job.params?.resume_count || 0)) return
+        this._clearPreviousCancellation(data.current_job)
+      }
+      if (data.cancelling_job_id != null) {
+        this.markJobCancelling(data.cancelling_job_id, true, Number(data.current_job?.params?.resume_count || 0))
+      }
       this.overview = data.running && jobId != null && this.overview?.cancelling_job_id === jobId
         ? { ...data, cancelling_job_id: jobId }
         : data
@@ -1236,9 +1295,11 @@ export const useAppStore = defineStore('app', {
           site: normSite,
           username: res.username || source,
           subscriptions: res.subscriptions || [],
+          complete: res.complete,
+          warning: res.warning,
           fetchedAt: Date.now(),
         }
-        if (isLatest()) {
+        if (isLatest() && res.complete !== false) {
           const storeKey = normSite === 'xhamster' ? 'xhamster:self' : entry.username.toLowerCase()
           const cache = { ...this.subscriptionsCache, [storeKey]: entry }
           this.subscriptionsCache = Object.fromEntries(Object.entries(cache)
@@ -1289,12 +1350,12 @@ export const useAppStore = defineStore('app', {
       })
     },
 
-    async refreshJobs(limit?: number): Promise<JobRecord[]> {
+    async refreshJobs(limit?: number, force = false): Promise<JobRecord[]> {
       if (limit === undefined) limit = this.jobsLimit
       if (!this.authenticated) return []
       limit = Math.max(1, Math.min(200, Math.trunc(Number(limit)) || this.jobsLimit))
       const existing = getInflight('jobs')
-      if (existing && this._jobsRequestedLimit === limit) return existing
+      if (!force && existing && this._jobsRequestedLimit === limit) return existing
       this._jobsRequestedLimit = limit
       return runRequest('jobs', async ({ isLatest }) => {
         try {
@@ -1313,6 +1374,7 @@ export const useAppStore = defineStore('app', {
             }
             this.jobs = [...merged.values()].sort(compareJobListOrder).slice(0, limit)
             for (const job of this.jobs) {
+              this._clearPreviousCancellation(job)
               updateCachedJobStatus(this, job, current.get(job.id))
               if (!isActiveJobStatus(job.status) && (this.isJobCancelling(job.id) || this.overview?.current_job?.id === job.id)) {
                 this._clearFinishedJobState(job.id)
@@ -1421,6 +1483,7 @@ export const useAppStore = defineStore('app', {
     setSettingsCache(settings: RuntimeSettings) {
       if (!settings) return
       if (this.settingsCache && settings.ph_logged_in_username !== this.settingsCache.ph_logged_in_username) this.clearSubscriptionsCache()
+      this.settingsVersion++
       this.settingsCache = { ...settings }
       this.settingsLoadedAt = Date.now()
       if (this.overview) {
@@ -1473,10 +1536,11 @@ export const useAppStore = defineStore('app', {
 
     async refreshSettings(): Promise<RuntimeSettings | null> {
       if (!this.authenticated) return null
+      const version = this.settingsVersion
       return runRequest('settings', async ({ isLatest }) => {
         const res = await api.getSettings()
         const settings = res.settings || null
-        if (isLatest() && settings) {
+        if (isLatest() && this.settingsVersion === version && settings) {
           this.setSettingsCache(settings)
         }
         return settings
@@ -1485,10 +1549,11 @@ export const useAppStore = defineStore('app', {
 
     ensureSettings() {
       if (!this.authenticated) return Promise.resolve()
+      const version = this.settingsVersion
       return ensureRequest('settings', () => this.settingsCache !== null, async ({ isLatest }) => {
         try {
           const res = await api.getSettings()
-          if (isLatest() && res.settings) {
+          if (isLatest() && this.settingsVersion === version && res.settings) {
             this.setSettingsCache(res.settings)
           }
         } catch {}
@@ -1610,8 +1675,23 @@ export const useAppStore = defineStore('app', {
       })
     },
 
+    _applyLogClear(mark: LogClearWatermark) {
+      const previous = this.logWatermark
+      if (previous?.boot_id === mark.boot_id && previous.through_id >= mark.through_id) return
+      inflight.delete('logs')
+      this.logWatermark = mark
+      this.logs = this.logs.filter(entry => entry.boot_id === mark.boot_id && entry.id > mark.through_id)
+      this.logsLoaded = true
+      this.persistCache()
+    },
+
     _applyLogsSnapshot(incoming: LogEntry[]) {
       if (!Array.isArray(incoming)) return
+      const mark = this.logWatermark
+      if (mark && incoming.length) {
+        incoming = incoming.filter(entry => entry.boot_id !== mark.boot_id || entry.id > mark.through_id)
+        if (!incoming.length) return
+      }
       const merged = mergeLogsSnapshot(this.logs, incoming, 500)
       if (merged !== this.logs) {
         this.logs = merged
@@ -1768,31 +1848,30 @@ export const useAppStore = defineStore('app', {
           let countsAdjusted = false
 
           for (const item of updates.values()) {
+            const existingRow = rows.get(item.id)
+            if (isOlderItemUpdate(item, existingRow)) continue
             if (item.status !== 'downloading' && item.status !== 'remuxing' && item.status !== 'uploading') {
               pendingLiveProgress?.delete(item.id)
               delete this.liveProgress[item.id]
             }
-            const existingRow = rows.get(item.id)
             if (existingRow) {
-              if (!isOlderItemUpdate(item, existingRow)) {
-                const prevStatus = existingRow.status
-                const merged = { ...existingRow, ...item }
-                if (isPaginated && resStatus !== 'all' && merged.status !== resStatus) {
-                  rows.delete(item.id)
-                  needsFollowupReload = true
-                } else {
-                  rows.set(item.id, merged)
+              const prevStatus = existingRow.status
+              const merged = { ...existingRow, ...item }
+              if (isPaginated && resStatus !== 'all' && merged.status !== resStatus) {
+                rows.delete(item.id)
+                needsFollowupReload = true
+              } else {
+                rows.set(item.id, merged)
+              }
+              if (prevStatus !== merged.status) {
+                countsAdjusted = true
+                if (prevStatus) {
+                  const dec = Math.max(0, Number(statusCounts[prevStatus] || 0) - 1)
+                  if (dec > 0) statusCounts[prevStatus] = dec
+                  else delete statusCounts[prevStatus]
                 }
-                if (prevStatus !== merged.status) {
-                  countsAdjusted = true
-                  if (prevStatus) {
-                    const dec = Math.max(0, Number(statusCounts[prevStatus] || 0) - 1)
-                    if (dec > 0) statusCounts[prevStatus] = dec
-                    else delete statusCounts[prevStatus]
-                  }
-                  if (merged.status) {
-                    statusCounts[merged.status] = Number(statusCounts[merged.status] || 0) + 1
-                  }
+                if (merged.status) {
+                  statusCounts[merged.status] = Number(statusCounts[merged.status] || 0) + 1
                 }
               }
             } else if (!isPaginated) {
@@ -2059,6 +2138,7 @@ export const useAppStore = defineStore('app', {
     _upsertJob(job: JobRecord): false | void {
       if (deletedJobVersions.has(job.id)) return false
       job = jobListSummary(job)
+      this._clearPreviousCancellation(job)
       const idx = this.jobs.findIndex((j) => j.id === job.id)
       let orderChanged = idx < 0
       const previousJob = idx >= 0 ? this.jobs[idx] : undefined
@@ -2128,9 +2208,13 @@ export const useAppStore = defineStore('app', {
           const reconnected = ok && this._wsOpenedOnce && !this.wsConnected
           if (ok) this._wsOpenedOnce = true
           this.wsConnected = ok
-          if ((reconnected || (ok && Object.keys(this.cancellingJobIds).length > 0)) && this.authenticated) {
+          const cancelling = Object.keys(this.cancellingJobIds).length > 0
+          if (ok && this.authenticated && (reconnected || cancelling || this.jobs.length ||
+            this.jobsLoadedAt > 0 || getInflight('jobs') || (this.hydratedFromCache && this.jobsLoaded))) {
+            void this.refreshJobs(undefined, true)
+          }
+          if ((reconnected || (ok && cancelling)) && this.authenticated) {
             this.refreshOverview()
-            if (this.jobsLoaded || Object.keys(this.cancellingJobIds).length > 0) this.refreshJobs()
             if (reconnected) {
               clearTimeout(this._resyncTimer ?? undefined)
               this._resyncTimer = null
@@ -2156,10 +2240,18 @@ export const useAppStore = defineStore('app', {
             this.liveProgress = msg.data?.live_progress || {}
             this.schedulerStatus = msg.data?.scheduler_status || {}
             this.scanStatus = msg.data?.scan_status || {}
-            for (const jobId of msg.data?.cancelling_jobs || []) this.markJobCancelling(jobId, true)
+            const stopping = new Set(msg.data?.cancelling_jobs || [])
+            for (const job of this.jobs) {
+              if (!stopping.has(job.id)) this._clearPreviousCancellation(job)
+            }
+            for (const jobId of stopping) this.markJobCancelling(jobId, true)
             for (const jobId of Object.keys(this.cancellingJobIds)) this._clearJobTelemetry(Number(jobId))
+          } else if (msg.type === 'logs_cleared') {
+            this._applyLogClear(msg.data)
           } else if (msg.type === 'log') {
             const entry = msg.data
+            const mark = this.logWatermark
+            if (mark && entry.boot_id === mark.boot_id && entry.id <= mark.through_id) return
             const nextLogs = appendLiveLog(this.logs, entry, 500)
             if (nextLogs !== this.logs) {
               this.logs = nextLogs
@@ -2244,7 +2336,7 @@ export const useAppStore = defineStore('app', {
             this._scheduleOverviewRefresh()
           } else if (msg.type === 'targets_changed') {
             this.targetsLoadedAt = 0
-            this._historyChanged()
+            if (msg.data?.affects_history !== false) this._historyChanged()
             this.refreshTargets().catch(() => {})
             this._scheduleOverviewRefresh()
           } else if (msg.type === 'history_changed') {
@@ -2276,9 +2368,16 @@ export const useAppStore = defineStore('app', {
     },
 
     async clearLogs() {
-      await api.clearLogs()
-      this.logs = []
-      this.persistCache()
+      const epoch = sessionEpoch
+      const result = await api.clearLogs()
+      if (epoch !== sessionEpoch) return
+      if (result.boot_id && result.through_id !== undefined) {
+        this._applyLogClear({ boot_id: result.boot_id, through_id: result.through_id })
+      } else {
+        inflight.delete('logs')
+        this.logs = []
+        this.persistCache()
+      }
     },
   },
 })

@@ -7,7 +7,7 @@ import logging
 import logging.handlers
 import queue
 import threading
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Optional
 
 from fastapi import FastAPI, Request
@@ -39,12 +39,13 @@ _logging_lock = threading.Lock()
 
 
 class _LogQueueHandler(logging.handlers.QueueHandler):
-    def __init__(self, listener: logging.handlers.QueueListener, propagate: bool) -> None:
+    def __init__(self, listener: _LogListener, propagate: bool) -> None:
         super().__init__(listener.queue)
         self.listener = listener
         self.users = 1
         self.previous_propagate = propagate
         self.dropped = 0
+        listener.producer = self
 
     def enqueue(self, record: logging.LogRecord) -> None:
         try:
@@ -55,14 +56,50 @@ class _LogQueueHandler(logging.handlers.QueueHandler):
 
 
 class _LogListener(logging.handlers.QueueListener):
+    producer: Optional[_LogQueueHandler] = None
+    enqueue_timeout = 0.5
+    stop_timeout = 5.0
+
     def enqueue_sentinel(self) -> None:
-        # stop() runs in a worker thread. Wait briefly for space even if the queue is full.
-        if self._thread is not None and not self._thread.is_alive():
-            return
         try:
-            self.queue.put(self._sentinel, timeout=5.0)
+            self.queue.put(self._sentinel, timeout=self.enqueue_timeout)
+            return
         except queue.Full:
             pass
+        # The producer has been detached. A draining listener can win the race for the slot.
+        while True:
+            try:
+                self.queue.get_nowait()
+            except queue.Empty:
+                pass
+            else:
+                self.queue.task_done()
+                if self.producer is not None:
+                    self.producer.dropped += 1
+            try:
+                self.queue.put_nowait(self._sentinel)
+                return
+            except queue.Full:
+                continue
+
+    def _monitor(self) -> None:
+        try:
+            super()._monitor()
+        finally:
+            # A stalled sink may outlive stop(). Only its owning thread closes it.
+            for sink in self.handlers:
+                sink.close()
+
+    def stop(self) -> None:
+        thread = self._thread
+        if thread is None:
+            return
+        if thread.is_alive():
+            self.enqueue_sentinel()
+            thread.join(timeout=self.stop_timeout)
+        if not thread.is_alive():
+            self._thread = None
+        self.producer = None
 
 
 def _configure_logging(env: EnvSettings) -> _LogQueueHandler:
@@ -101,8 +138,6 @@ def _stop_logging(handler: _LogQueueHandler) -> None:
         logger.removeHandler(handler)
         logger.propagate = handler.previous_propagate
         handler.listener.stop()
-        for sink in handler.listener.handlers:
-            sink.close()
         handler.close()
 
 
@@ -115,16 +150,15 @@ def create_app(env_settings: Optional[EnvSettings] = None) -> FastAPI:
             raise RuntimeError("PHDL_ADMIN_PASSWORD 必须设置为非空且非默认的管理员密码。")
         env.ensure_dirs()
         handler = _configure_logging(env)
-        try:
-            async with running_services(app):
-                yield
-        finally:
-            await asyncio.to_thread(_stop_logging, handler)
+        async with AsyncExitStack() as resources:
+            resources.push_async_callback(asyncio.to_thread, _stop_logging, handler)
+            await start_services(app, resources)
+            yield
 
-    @asynccontextmanager
-    async def running_services(app: FastAPI):
+    async def start_services(app: FastAPI, resources: AsyncExitStack) -> None:
         db = Database(env.db_path)
         await db.connect()
+        resources.push_async_callback(db.close)
         repo = Repository(db, rclone_bin=env.rclone_bin)
         recovered = await repo.recover_interrupted_jobs()
 
@@ -156,6 +190,12 @@ def create_app(env_settings: Optional[EnvSettings] = None) -> FastAPI:
             logins=LoginOperationManager(),
         )
 
+        resources.push_async_callback(tasks.stop)
+        resources.push_async_callback(scheduler.stop)
+        resources.push_async_callback(loop_monitor.stop)
+        resources.push_async_callback(app.state.container.playback.aclose)
+        resources.push_async_callback(app.state.container.logins.shutdown)
+
         queued = await tasks.restore_queued_jobs()
         tasks.start()
         scheduler.start()
@@ -166,16 +206,6 @@ def create_app(env_settings: Optional[EnvSettings] = None) -> FastAPI:
             events.emit_log("WARNING", f"启动恢复：已将 {recovered} 个上次意外中断的任务标记为 cancelled，可在任务页重试/续传。")
         if queued:
             events.emit_log("INFO", f"启动恢复：已恢复 {queued} 个未开始的排队任务。")
-
-        try:
-            yield
-        finally:
-            await app.state.container.logins.shutdown()
-            await app.state.container.playback.aclose()
-            await loop_monitor.stop()
-            await scheduler.stop()
-            await tasks.stop()
-            await db.close()
 
     app = FastAPI(
         title="PH-DL API",

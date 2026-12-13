@@ -20,6 +20,8 @@ import DownloadView from '../src/views/DownloadView.vue'
 import HistoryView from '../src/views/HistoryView.vue'
 import JobsView from '../src/views/JobsView.vue'
 import LogsView from '../src/views/LogsView.vue'
+import WorkspaceViewHost from '../src/components/WorkspaceViewHost.vue'
+import SubsPickerModal from '../src/components/SubsPickerModal.vue'
 import TargetsView from '../src/views/TargetsView.vue'
 import { makeJob, makeJobItem } from './fixtures'
 
@@ -871,4 +873,299 @@ test('Button re-renders dynamic v-for and reactive slot counts when parent data 
   } finally {
     app.unmount()
   }
+})
+
+test('a late PATCH updates its original target without dismissing the next draft', async () => {
+  const pinia = createPinia()
+  const store = useAppStore(pinia)
+  store.authenticated = store.hydratedFromCache = true
+  const targets = [1, 2].map(id => ({
+    id, username: 'user' + id, site: 'pornhub', target_type: 'model', display_name: 'name' + id,
+    enabled: true, preferred_quality: '', created_at: '',
+  } as TargetRecord))
+  store.setTargetsCache(targets)
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/targets', name: 'targets', component: TargetsView }] })
+  await router.push('/targets')
+  let release!: (v: { target: TargetRecord }) => void
+  vi.spyOn(api, 'updateTarget').mockImplementation(() => new Promise(ready => { release = ready }))
+  let b!: Record<string, unknown>
+  const app = createTestApp(setupOnly(TargetsView, x => { b = x })).use(pinia).use(router)
+  app.mount(node())
+  try {
+    const open = b.openEditDialog as (target: TargetRecord) => void
+    const draft = b.editForm as {display_name: string}
+    open(targets[0])
+    draft.display_name = 'saved A'
+    const pending = (b.handleSaveTargetEdit as () => Promise<void>)()
+    ;(b.closeEditDialog as () => void)()
+    open(targets[1])
+    draft.display_name = 'draft B'
+    release({ target: { ...targets[0], display_name: 'saved A' } })
+    await pending
+    assert.deepEqual(store.targetsCache?.map(t => [t.id, t.display_name]), [[1, 'saved A'], [2, 'name2']])
+    assert.equal((b.editModalOpen as Ref<boolean>).value, true)
+    assert.equal((b.editingSubmitting as Ref<boolean>).value, false)
+    assert.equal(draft.display_name, 'draft B')
+  } finally { app.unmount(); store.handleUnauthorized() }
+})
+
+test.each([true, false])('a late detail page cannot change a cached page on success=%s', async success => {
+  const pinia = createPinia()
+  const store = useAppStore(pinia)
+  const job = { ...makeJob(1, 'completed', {}), total_items: 601 }
+  store.authenticated = true
+  store.jobs = [job]
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  vi.spyOn(api, 'getJob').mockImplementation(async (_id, query) => {
+    const page = query?.page ?? 1
+    if (page === 2) {
+      await gate
+      if (!success) throw new Error('old page')
+    }
+    return { job, items: [makeJobItem(page, 1)], page, page_size: 50, status: 'all', paginated: true, total_all: 601, total: 601 }
+  })
+  await store.loadJobDetail(1, { page: 1, page_size: 50, status: 'all' })
+  let b!: Record<string, unknown>
+  const app = createTestApp(setupOnly(JobCard, x => { b = x }), { job, defaultExpanded: true }).use(pinia)
+  app.mount(node())
+  try {
+    const go = b.goItemPage as (page: number) => void
+    go(2)
+    await nextTick()
+    go(1)
+    assert.equal((b.loadingItems as Ref<boolean>).value, false)
+    release()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    assert.equal((b.itemPage as Ref<number>).value, 1)
+    assert.equal((b.itemsLoadError as Ref<string>).value, '')
+    assert.equal(store.jobItems[1]?.[0].id, 1)
+  } finally { app.unmount(); store.handleUnauthorized() }
+})
+
+test('hidden filtered history refreshes even when the default cache has just loaded', async () => {
+  vi.useFakeTimers()
+  const pinia = createPinia()
+  const store = useAppStore(pinia)
+  store.authenticated = store.overviewLoaded = true
+  const empty: VideoListResponse = {
+    items: [], page: 1, page_size: 30, total: 0,
+    facets: { sites: [], uploaders: [], uploader_labels: {}, qualities: [] },
+    stats: { total: 0, uploaded: 0, downloaded: 0, baseline: 0, published_7d: 0, baseline_missing_metadata: 0 },
+  }
+  store.setHistoryCache(empty)
+  const active = ref(true)
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/history', name: 'history', component: HistoryView }] })
+  await router.push('/history?q=match')
+  let calls = 0
+  vi.spyOn(api, 'listVideos').mockImplementation(async q => ({
+    ...empty,
+    items: [{ viewkey: q?.search ? 'match' + ++calls : 'default' } as VideoRecord],
+    total: 1, page_size: 30, page: 1,
+  }))
+  let b!: Record<string, unknown>
+  const app = createTestApp(keptAlive(setupOnly(HistoryView, x => { b = x }), active)).use(pinia).use(router)
+  app.mount(node())
+  try {
+    await vi.advanceTimersByTimeAsync(0)
+    active.value = false
+    await nextTick()
+    store._historyChanged()
+    await vi.advanceTimersByTimeAsync(0)
+    assert.equal(store.historyCache?.items[0].viewkey, 'default')
+    active.value = true
+    await vi.advanceTimersByTimeAsync(1)
+    assert.equal(calls, 2)
+    assert.equal((b.items as Ref<VideoRecord[]>).value[0].viewkey, 'match2')
+  } finally { app.unmount(); store.handleUnauthorized() }
+})
+
+test('rapid view changes retain paused animations until the actual resume frame', async () => {
+  const frames = new Map<number, () => void>()
+  let next = 0
+  vi.stubGlobal('document', { activeElement: null })
+  vi.stubGlobal('HTMLElement', class {})
+  vi.stubGlobal('requestAnimationFrame', (f: () => void) => { frames.set(++next, f); return next })
+  vi.stubGlobal('cancelAnimationFrame', (id: number) => frames.delete(id))
+  const anim = {
+    playState: 'running', pending: false, effect: { target: { isConnected: true } },
+    pause() { this.playState = 'paused' }, play: vi.fn(() => { anim.playState = 'running' }),
+  }
+  const route = ref('a')
+  const pane = defineComponent({ render: () => null })
+  let ViewPane!: Component
+  const host = createTestApp(setupOnly(WorkspaceViewHost, b => { ViewPane = b.WorkspaceViewPane as Component }), {
+    component: pane, routeKey: 'a',
+  })
+  host.mount(node())
+  host.unmount()
+  const app = createTestApp(defineComponent({ render: () => h(ViewPane, { component: pane, active: route.value === 'a' }) }))
+  const root = node()
+  app.mount(root)
+  const firstPane = root.children[0]
+  Object.assign(firstPane, { getAnimations: () => [anim] })
+  const switchTo = async (name: string) => { route.value = name; await nextTick() }
+  await switchTo('b')
+  await switchTo('a')
+  await switchTo('b')
+  await switchTo('a')
+  assert.equal(frames.size, 1)
+  for (const f of frames.values()) f()
+  frames.clear()
+  assert.equal(anim.play.mock.calls.length, 1)
+  await switchTo('b')
+  await switchTo('a')
+  app.unmount()
+  assert.equal(frames.size, 0)
+})
+
+test('partial subscriptions remain visible with a retry warning and preserve last complete cache', async () => {
+  const pinia = createPinia()
+  const store = useAppStore(pinia)
+  store.authenticated = true
+  store.targetsCache = []
+  const item = { type: 'creator', site: 'xhamster', username: 'example', display_name: 'Example', avatar_url: '', bound_username: '' } as const
+  vi.spyOn(api, 'subscriptions')
+    .mockResolvedValueOnce({ site: 'xhamster', username: 'user', subscriptions: [item], complete: true })
+    .mockResolvedValueOnce({ site: 'xhamster', username: 'user', subscriptions: [], complete: false, warning: '第 2 页失败' })
+    .mockResolvedValueOnce({ site: 'xhamster', username: 'user', subscriptions: [item], complete: true })
+  await store.loadSubscriptions('', false, 'xhamster')
+  let b!: Record<string, unknown>
+  const app = createTestApp(setupOnly(SubsPickerModal, x => { b = x }), { site: 'xhamster', open: true }).use(pinia)
+  app.mount(node())
+  try {
+    const load = b.loadSubs as (force: boolean) => Promise<void>
+    await load(true)
+    assert.equal((b.warning as Ref<string>).value, '第 2 页失败')
+    assert.equal(store.getCachedSubscriptions('', 'xhamster')?.subscriptions.length, 1)
+    await load(true)
+    assert.equal((b.warning as Ref<string>).value, '')
+  } finally { app.unmount(); store.handleUnauthorized() }
+})
+
+test('production boot rejects stale snapshots, falls back to lazy routing and bounds automatic reload', async () => {
+  const { runInNewContext } = await import('node:vm')
+  const { default: config } = await import('../vite.config')
+  const transforms = config.plugins?.flat().filter(plugin =>
+    plugin && typeof plugin === 'object' && 'name' in plugin && plugin.name.startsWith('phdl-')
+  ) as { transformIndexHtml: (html: string, ctx: object) => string }[]
+  const fixture = readFileSync(new URL('../index.html', import.meta.url), 'utf8')
+    .replace('<script type="module" src="/src/main.ts"></script>', '')
+    .replace('</head>', '<script type="module" src="/assets/main.js"></script><link rel="stylesheet" href="/assets/main.css"></head>')
+  const html = transforms.reduce((source, plugin) => plugin.transformIndexHtml(source, {
+    bundle: { 'assets/history.js': { fileName: 'assets/history.js', type: 'chunk', name: 'HistoryView', imports: [] } },
+  }), fixture)
+  const storage = new Map<string, string>()
+  const reload = vi.fn()
+  const boot = vi.fn()
+  const show = vi.fn()
+  const now = Date.now()
+  const snapshot = (v = 3, ts = now) => JSON.stringify({ v, ts, authenticated: true })
+  async function simulate(raw: string, logout = 0, failure = '') {
+    const classes = new Set<string>()
+    let module = ''
+    const context = {
+      __PHDL_BOOT__: boot, location: { pathname: '/history', reload },
+      localStorage: { getItem: () => logout },
+      sessionStorage: {
+        getItem: (key: string) => key === SESSION_CACHE_KEY ? raw : storage.get(key),
+        setItem: (key: string, value: string) => storage.set(key, value),
+      },
+      document: {
+        documentElement: { classList: { add: (v: string) => classes.add(v), contains: (v: string) => classes.has(v), remove: (v: string) => classes.delete(v) } },
+        head: { appendChild: (el: { textContent: string }) => { if (el.textContent) module = el.textContent } },
+        createElement: () => ({ style: {}, dataset: {}, setAttribute() {}, appendChild() {} }),
+        querySelector: () => null, body: {}, getElementById: () => ({ replaceChildren: show }),
+      },
+      load: async (url: string) => {
+        if (failure && url.includes(failure)) throw new Error('404')
+        return { default: {} }
+      },
+    }
+    const sandbox = { ...context, window: context }
+    for (const [, script] of html.matchAll(/<script>([\s\S]*?)<\/script>/g)) runInNewContext(script, sandbox)
+    if (module) await runInNewContext('(async () => {' + module.replaceAll('import(', 'load(') + '})()', sandbox)
+    return classes.has('boot-splash-active')
+  }
+  for (const raw of ['broken', snapshot(2), snapshot(3, now - 7 * 3600_000), snapshot().slice(0, -1)]) {
+    assert.equal(await simulate(raw), true)
+  }
+  assert.equal(await simulate(snapshot(), now), true)
+  assert.equal(await simulate(snapshot(), 0, 'history.js'), false)
+  assert.deepEqual(boot.mock.calls, [[]])
+  await simulate(snapshot(), 0, 'main.js')
+  await simulate(snapshot(), 0, 'main.js')
+  assert.equal(reload.mock.calls.length, 1)
+  assert.equal(show.mock.calls.length, 1)
+})
+
+test.each(['ready', 'wheel', 'timeout'])('warm scroll retries once on layout growth unless cancelled by %s', async mode => {
+  vi.useFakeTimers()
+  const root = { scrollHeight: 1100 }
+  let resize!: () => void
+  const stop = vi.fn()
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(cb: () => void) { resize = cb }
+    observe() {}
+    disconnect = stop
+  })
+  const browser = Object.assign(new EventTarget(), {
+    __PHDL_MANUAL_BOOT__: 1,
+    location: { pathname: '/history', search: '?page=3' },
+    innerHeight: 800, scrollY: 0,
+    sessionStorage: {
+      getItem: () => JSON.stringify({ url: '/history?page=3', y: 3500, ts: Date.now() }),
+      removeItem: vi.fn(),
+    },
+    scrollTo: vi.fn(({ top }: { top: number }) => { browser.scrollY = Math.min(top, root.scrollHeight - 800) }),
+  })
+  vi.stubGlobal('window', browser)
+  vi.spyOn(performance, 'getEntriesByType').mockReturnValue([{ type: 'reload' } as PerformanceNavigationTiming])
+  const { restoreWarmReloadScroll } = await import('../src/main')
+  vi.stubGlobal('document', { documentElement: root, getElementById: () => root })
+  restoreWarmReloadScroll()
+  assert.equal(browser.scrollY, 300)
+  if (mode === 'wheel') browser.dispatchEvent(new Event('wheel'))
+  if (mode === 'timeout') await vi.advanceTimersByTimeAsync(1600)
+  root.scrollHeight = 8000
+  resize()
+  resize()
+  assert.equal(browser.scrollY, mode === 'ready' ? 3500 : 300)
+  assert.equal(stop.mock.calls.length, 1)
+  assert.equal(browser.scrollTo.mock.calls.length, mode === 'ready' ? 2 : 1)
+})
+
+test.each([false, true])('deep task focus waits for the deferred rows and respects manual scroll=%s', async interrupted => {
+  vi.useFakeTimers()
+  let frame!: () => void
+  vi.stubGlobal('requestAnimationFrame', (callback: () => void) => { frame = callback; return 1 })
+  vi.stubGlobal('cancelAnimationFrame', () => {})
+  const browser = Object.assign(new EventTarget(), { innerHeight: 800, matchMedia: () => ({ matches: false }) })
+  vi.stubGlobal('window', browser)
+  const pinia = createPinia()
+  const store = useAppStore(pinia)
+  store.authenticated = store.hydratedFromCache = true
+  store.targetsCache = []
+  store.jobsLimit = 50
+  store.jobs = Array.from({ length: 50 }, (_, i) => makeJob(i + 1, 'completed', {}))
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/jobs', name: 'jobs', component: JobsView }] })
+  await router.push('/jobs?job=40')
+  const scrollIntoView = vi.fn()
+  let b!: Record<string, unknown>
+  vi.stubGlobal('document', {
+    getElementById(id: string) {
+      const rows = b.renderedJobs as Ref<JobRecord[]>
+      return id === 'job-40' && rows.value.length >= 40 ? { getBoundingClientRect: () => ({ top: 4000 }), scrollIntoView } : null
+    },
+  })
+  const app = createTestApp(keptAlive(setupOnly(JobsView, x => { b = x }), ref(true))).use(pinia).use(router)
+  app.mount(node())
+  try {
+    await nextTick()
+    assert.equal(scrollIntoView.mock.calls.length, 0)
+    if (interrupted) browser.dispatchEvent(new Event('wheel'))
+    frame()
+    await vi.advanceTimersByTimeAsync(10)
+    assert.equal(scrollIntoView.mock.calls.length, interrupted ? 0 : 1)
+  } finally { app.unmount(); store.handleUnauthorized() }
 })

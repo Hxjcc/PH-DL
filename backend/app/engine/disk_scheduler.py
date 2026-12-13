@@ -52,6 +52,7 @@ class AdaptiveDiskScheduler:
         max_pending_upload_files: int = 20,
         disk_usage_fn: Optional[Callable[[Path], Any]] = None,
         on_status: Optional[Callable[[Dict[str, Any]], None]] = None,
+        telemetry_ttl: float = 0.0,
     ) -> None:
         self.data_dir = data_dir
         self.disk_budget = disk_budget
@@ -62,6 +63,9 @@ class AdaptiveDiskScheduler:
         self.max_pending_upload_files = max(1, int(max_pending_upload_files))
         self._disk_usage_fn = disk_usage_fn or shutil.disk_usage
         self._on_status = on_status
+        self._telemetry_ttl = max(0.0, telemetry_ttl)
+        self._sampled_at = float("-inf")
+        self._sampled_free = 0
 
         self._cond = asyncio.Condition()
         self.active_downloads = 0
@@ -86,11 +90,12 @@ class AdaptiveDiskScheduler:
             return free
         return free - self.keep_free_bytes - self.disk_budget.reserved_bytes
 
-    def compute_waterline(self) -> Tuple[str, int, int, int]:
-        """Return (level, allowed_downloads, free_bytes, effective_headroom_bytes)."""
-        free = self.free_bytes()
+    def compute_waterline(self, *, sampled_free: Optional[int] = None) -> Tuple[str, int, int, int]:
+        """Only status broadcasts may use a cached sample. Admission always probes live space."""
+        free = self.free_bytes() if sampled_free is None else sampled_free
         if self.keep_free_bytes <= 0:
-            self._waterline_level = "green"
+            if sampled_free is None:
+                self._waterline_level = "green"
             return "green", self.max_downloads, free, free
 
         headroom = free - self.keep_free_bytes - self.disk_budget.reserved_bytes
@@ -113,7 +118,8 @@ class AdaptiveDiskScheduler:
         else:
             level, allowed = "green", self.max_downloads
 
-        self._waterline_level = level
+        if sampled_free is None:
+            self._waterline_level = level
         return level, allowed, free, headroom
 
     @property
@@ -129,8 +135,8 @@ class AdaptiveDiskScheduler:
         clamped = max(self.MIN_EST_VIDEO_BYTES, min(self.MAX_EST_VIDEO_BYTES, int(size_bytes)))
         self.avg_video_bytes = int(self.avg_video_bytes * 0.7 + clamped * 0.3)
 
-    def snapshot(self) -> Dict[str, Any]:
-        level, allowed, free, headroom = self.compute_waterline()
+    def snapshot(self, *, sampled_free: Optional[int] = None) -> Dict[str, Any]:
+        level, allowed, free, headroom = self.compute_waterline(sampled_free=sampled_free)
         waiting_for_space = (
             sum(1 for req in self._waiting_large if headroom < req)
             if self.keep_free_bytes > 0
@@ -161,7 +167,10 @@ class AdaptiveDiskScheduler:
             return
         self._last_emit_at = now
         self._last_signature = sig
-        self._on_status(self.snapshot())
+        if now - self._sampled_at >= self._telemetry_ttl:
+            self._sampled_free = self.free_bytes()
+            self._sampled_at = now
+        self._on_status(self.snapshot(sampled_free=self._sampled_free))
 
     async def notify_changed(self, *, force_emit: bool = False) -> None:
         async with self._cond:

@@ -1493,3 +1493,161 @@ async def test_download_mp4_fast_fails_non_retryable_when_refreshed_url_still_re
     assert "HTTP 410" in outcome.error
     assert refresh_hits == 1
     assert cdn_hits == 2
+
+
+@pytest.mark.parametrize(("html", "pending"), [
+    ('<header id="headerMainMenu"><div id="logo"></div></header>', True),
+    ('<div class="profileVids"></div>', False),
+    ('<ul id="mostRecentVideosSection"></ul>', False),
+])
+async def test_baseline_requires_list_or_profile_evidence(job_engine, monkeypatch, html, pending):
+    manager, repo, _ = job_engine
+    target = await repo.upsert_target("fixture", init_baseline=True)
+
+    async def fetch(ctx, url, **kwargs):
+        return PowFetchResult(html, url, 200, 0, False), None
+
+    monkeypatch.setattr(TaskHttpContext, "fetch_with_pow", fetch)
+    result = await run_job(manager, repo, "baseline_sync", target_id=target["id"], pages="all")
+    assert result["status"] == ("partial_failed" if pending else "completed")
+    assert bool((await repo.get_target(target["id"]))["baseline_pending"]) is pending
+
+
+async def test_catch_up_revisits_failed_download_then_restores_early_stop(job_engine, monkeypatch):
+    manager, repo, _ = job_engine
+    target = await repo.upsert_target("fixture")
+    await repo.update_settings_patch({"uploader_enabled": False, "max_concurrent_list_pages": 1})
+    requests = []
+
+    async def fetch(ctx, url, **kw):
+        number = int(parse_qs(urlparse(url).query).get("page", ["1"])[0])
+        requests.append(number)
+        if number > 2:
+            return PowFetchResult("", url, 404, 0, False), None
+        return PowFetchResult(page_html([f"new{number}"]), url, 200, 0, False), None
+
+    async def details(ctx, items, *args, **kw):
+        return [detail(url.split("viewkey=")[1]) for url, _, _ in items]
+
+    async def download(**kw):
+        if round_no == 1 and kw["viewkey"] == "new2":
+            return DownloadOutcome(False, error="interrupted")
+        return await fixture_download(**kw)
+
+    monkeypatch.setattr(TaskHttpContext, "fetch_with_pow", fetch)
+    monkeypatch.setattr(engine, "fetch_video_details_batch", details)
+    monkeypatch.setattr(engine, "download_mp4_with_resume", download)
+    for round_no in (1, 2, 3):
+        requests.clear()
+        job = await run_job(manager, repo, "auto_update")
+        assert bool((await repo.get_target(target["id"]))["download_gap"]) == (round_no == 1)
+        assert bool(await repo.get_video("new2")) == (round_no > 1)
+        assert (2 in requests) == (round_no < 3)
+        assert job["done_items"] == int(round_no < 3)
+        if round_no == 1:
+            await run_job(manager, repo, "check_updates")
+            assert (await repo.get_target(target["id"]))["download_gap"]
+
+
+async def test_format_persists_across_restart_and_second_pass_ignores_old_checkpoint(job_engine, monkeypatch):
+    manager, repo, env = job_engine
+    await repo.update_settings_patch({"uploader_enabled": False})
+    calls = []
+    bad = env.temp_dir / "old.hls"
+    bad.mkdir()
+    (bad / "stream.part").write_bytes(b"part")
+
+    async def hls(**kwargs):
+        calls.append("hls")
+        return DownloadOutcome(False, temp_path=bad, error="transient", file_size=4)
+
+    async def mp4(**kwargs):
+        calls.append("mp4")
+        assert kwargs["partial_path"] is None
+        return await fixture_download(**kwargs)
+
+    async def details(ctx, items, *args, **kwargs):
+        return [detail("fmt")]
+
+    monkeypatch.setattr(engine, "download_hls_to_mp4", hls)
+    monkeypatch.setattr(engine, "download_mp4_with_resume", mp4)
+    monkeypatch.setattr(engine, "fetch_video_details_batch", details)
+    job = await repo.create_job("manual_urls", "format", {"urls": [page("fmt")]})
+    item = detail("fmt")
+    item.video_format, item.download_url = "hls", "https://media.xhcdn.com/track?id=2"
+    ids = await manager._create_items_from_details(job["id"], [item])
+    await repo.db.close()
+    await repo.db.connect()
+    assert (await repo.get_job_item(ids[0]))["video_format"] == "hls"
+    async with TaskHttpContext() as ctx:
+        await manager._run_download_upload_pipeline(job["id"], ids, await repo.get_settings(), ctx, auto_upload=False)
+    assert calls == ["hls", "mp4"]
+    assert (await repo.get_job_item(ids[0]))["video_format"] == "mp4"
+    assert (bad / "stream.part").read_bytes() == b"part"
+
+
+@pytest.mark.parametrize("kind", ["resume_temp", "retry_items", "manual_urls"])
+async def test_temp_cleanup_refuses_queued_resume_and_identifies_owner(job_engine, kind):
+    from fastapi import HTTPException
+    from app.api.jobs import clear_temp_files
+
+    manager, repo, env = job_engine
+    container = SimpleNamespace(tasks=manager, events=manager.events)
+    part = env.temp_dir / "saved [fixture].mp4.tmp"
+    part.write_bytes(b"kept")
+    queued = await manager.enqueue_job(kind, kind, {"resume_mode": "items"} if kind == "manual_urls" else {})
+    with pytest.raises(HTTPException) as exc:
+        await clear_temp_files(container)
+    assert exc.value.status_code == 409 and f"#{queued['id']}" in exc.value.detail
+    assert part.read_bytes() == b"kept"
+    assert await manager.cancel_job(queued["id"])
+    assert (await clear_temp_files(container))["removed"] == 1
+
+
+async def test_pending_upload_window_rotates_past_100_failures(job_engine, monkeypatch):
+    manager, repo, env = job_engine
+    paths = {}
+    for i in range(101):
+        key = f"k{i:03}"
+        path = env.downloads_dir / f"{key}.mp4"
+        path.write_bytes(mp4_payload())
+        paths[key] = path
+    await repo.upsert_videos_batch([
+        dict(viewkey=k, local_path=str(p), status="downloaded", uploader="user",
+             file_size=p.stat().st_size, upload_requested=True)
+        for k, p in paths.items()
+    ])
+    attempts = []
+
+    async def transfer(*, files_by_viewkey, **kwargs):
+        attempts.extend(files_by_viewkey)
+        if "k100" in files_by_viewkey:
+            return UploadBatchResult(uploaded_viewkeys=["k100"], remote_dir="r:folder",
+                                     verified_sources={"k100": file_snapshot(paths["k100"])})
+        return UploadBatchResult(failed_viewkeys=list(files_by_viewkey), error="fixture")
+
+    monkeypatch.setattr(engine, "upload_file_batch", transfer)
+    await run_job(manager, repo, "auto_update")
+    assert sorted(attempts) == sorted(paths)[:100]
+    attempts.clear()
+    await run_job(manager, repo, "auto_update")
+    assert attempts == ["k100"] and (await repo.get_video("k100"))["status"] == "uploaded"
+    assert len(await repo.list_pending_upload_videos(limit=0)) == 100
+
+
+async def test_detail_404_does_not_turn_catch_up_into_full_scan(job_engine, monkeypatch):
+    manager, repo, _ = job_engine
+    target = await repo.upsert_target("fixture")
+    await repo.update_settings_patch({"uploader_enabled": False})
+    flags = []
+
+    async def scan(*args, **kw):
+        flags.append(kw["catch_up"])
+        return [], [VideoDetail("gone", "gone", page("gone"), page("gone"), error="404 无效/已删除视频")]
+
+    monkeypatch.setattr(manager, "_scan_target_with_details", scan)
+    for _ in range(2):
+        job = await run_job(manager, repo, "auto_update")
+        assert job["status"] == "completed"
+        assert not (await repo.get_target(target["id"]))["download_gap"]
+    assert flags == [True, True]

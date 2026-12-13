@@ -541,7 +541,7 @@ def _parse_list_page(
     if not items and select_one(tree, [
         *selectors.split_list("list_page_main_containers"),
         *_BUILTIN_MAIN_CONTAINERS, *_EMPTY_LIST_STATE_SELECTORS,
-        "div.profileVids", "#profileContent", "#headerMenuContainer", "#headerMainMenu", "#logo",
+        "div.profileVids", "#profileContent",
         "img#getAvatar", "[data-subscribe-url]",
     ]) is None:
         return None, "", "", None

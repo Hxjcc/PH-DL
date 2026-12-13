@@ -90,6 +90,7 @@ const renderedJobs = computed(() =>
 let suppressQueryScroll = false
 let syncQueryTimer: ReturnType<typeof setTimeout> | null = null
 let lastScrolledFocusId: number | null = null
+let cancelFocusScroll: (() => void) | undefined
 
 function clearPendingQuerySync() {
   if (syncQueryTimer) {
@@ -138,30 +139,63 @@ function handleJobActivate(jobId: number, isExpanded: boolean) {
 }
 
 async function scrollToFocusedJob() {
+  cancelFocusScroll?.()
   const targetId = focusedJobId.value
-  if (!targetId || lastScrolledFocusId === targetId) return
-  const targetJob = allLoadedJobs.value.find((j) => j.id === targetId)
-  if (targetJob && categoryFilter.value !== 'all' && resolveJobCategory(targetJob).group !== categoryFilter.value) {
-    categoryFilter.value = 'all'
+  if (!isRouteActive.value || !targetId || lastScrolledFocusId === targetId) return
+  const controller = new AbortController()
+  let unwatch: (() => void) | undefined
+  const cancel = () => {
+    controller.abort()
+    clearTimeout(timeout)
+    unwatch?.()
+    cancelFocusScroll = undefined
   }
+  const timeout = setTimeout(cancel, 1500)
+  cancelFocusScroll = cancel
+  const initialTop = window.scrollY
+  for (const event of ['wheel', 'touchstart', 'pointerdown', 'keydown']) {
+    window.addEventListener(event, cancel, { signal: controller.signal, passive: true })
+  }
+  window.addEventListener('scroll', () => {
+    if (window.scrollY !== initialTop) cancel()
+  }, { signal: controller.signal, passive: true })
+  const reveal = () => {
+    if (controller.signal.aborted || !isRouteActive.value || focusedJobId.value !== targetId) return
+    const el = document.getElementById(`job-${targetId}`)
+    if (!el) return
+    cancel()
+    lastScrolledFocusId = targetId
+    const rect = el.getBoundingClientRect()
+    if (rect.top >= 64 && rect.top <= window.innerHeight - 80) return
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  }
+  const prepare = () => {
+    const target = allLoadedJobs.value.find(job => job.id === targetId)
+    if (target && categoryFilter.value !== 'all' && resolveJobCategory(target).group !== categoryFilter.value) {
+      categoryFilter.value = 'all'
+    }
+  }
+  prepare()
   await nextTick()
-  const el = document.getElementById(`job-${targetId}`)
-  if (!el) return
-  lastScrolledFocusId = targetId
-  const rect = el.getBoundingClientRect()
-  const topSafe = 64
-  const bottomSafe = window.innerHeight - 80
-  if (rect.top >= topSafe && rect.top <= bottomSafe) return
-  el.scrollIntoView({
-    behavior: 'smooth',
-    block: 'center',
-  })
+  if (controller.signal.aborted) return
+  reveal()
+  if (!controller.signal.aborted) {
+    unwatch = watch(renderedJobs, rows => {
+      prepare()
+      if (rows.some(row => row.id === targetId)) {
+        unwatch?.()
+        reveal()
+        if (!controller.signal.aborted) cancel()
+      }
+    }, { flush: 'post' })
+  }
 }
 
 readFocusedJob()
 watch(
   () => route.query.job,
   () => {
+    cancelFocusScroll?.()
     readFocusedJob()
     if (!suppressQueryScroll && isRouteActive.value) {
       scrollToFocusedJob()
@@ -285,12 +319,13 @@ onViewActivated(async () => {
     }
   }
   activatedOnce = true
+  void scrollToFocusedJob()
   if (tasks.length > 0) await Promise.all(tasks)
-  await scrollToFocusedJob()
 })
 
 onViewDeactivated(() => {
   isRouteActive.value = false
+  cancelFocusScroll?.()
   lastScrolledFocusId = null
   cancelRenderJobs?.()
   cancelRenderJobs = null
@@ -298,6 +333,7 @@ onViewDeactivated(() => {
 })
 
 onBeforeUnmount(() => {
+  cancelFocusScroll?.()
   cancelRenderJobs?.()
   cancelRenderJobs = null
   clearPendingQuerySync()

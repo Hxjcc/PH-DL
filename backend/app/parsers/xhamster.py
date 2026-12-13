@@ -20,7 +20,7 @@ from typing import Any, Awaitable, Callable, Dict, Iterator, List, Optional, Set
 from ..cancel import StopRequested, until_stopped
 from ..services.filename import normalize_published_date
 from .http_session import PowFetchResult, TaskHttpContext, parse_cookie_string
-from .target import SubscribeAction, SubscribeResult
+from .target import SubscribeAction, SubscribeResult, SubscriptionFetchError, SubscriptionList
 from .urls import is_media_url, is_site_url, is_xhamster_host
 
 XH_ORIGIN = "https://xhamster.com"
@@ -1480,15 +1480,27 @@ def _is_xhamster_thumb_unavailable(item: Dict[str, Any]) -> bool:
     return False
 
 
+@dataclass
+class _ThumbSelection:
+    positions: Set[int]  # Zero-based indices from parse_page_video_specs.
+    slots: List[int]
+    total: int = 0
+
+
 def _parse_xhamster_thumb_items_with_stats(
     raw_thumbs: List[Dict[str, Any]],
     *,
     is_shorts_list: bool = False,
+    selection: Optional[_ThumbSelection] = None,
 ) -> Tuple[List[Tuple[str, str, str, str, int]], int]:
     results: List[Tuple[str, str, str, str, int]] = []
     seen_vkeys: Set[str] = set()
     skipped_locked = 0
-    for item in raw_thumbs:
+    if selection is not None:
+        selection.total = len(raw_thumbs)
+    for index, item in enumerate(raw_thumbs):
+        if selection is not None and index not in selection.positions:
+            continue
         if not isinstance(item, dict):
             continue
         if _is_xhamster_thumb_unavailable(item):
@@ -1516,6 +1528,8 @@ def _parse_xhamster_thumb_items_with_stats(
         raw_dur = item.get("duration")
         duration_seconds = max(0, int(raw_dur)) if isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool) else 0
         seen_vkeys.add(vkey)
+        if selection is not None:
+            selection.slots.append(index + 1)
         results.append((vkey, page_url, title, published_at, duration_seconds))
     return results, skipped_locked
 
@@ -1582,6 +1596,7 @@ def _extract_xhamster_page_data_full(
     target_type: Optional[str] = None,
     *,
     is_shorts_list: bool = False,
+    selection: Optional[_ThumbSelection] = None,
 ) -> Tuple[
     Optional[List[Tuple[str, str, str, str, int]]],
     str,
@@ -1610,7 +1625,9 @@ def _extract_xhamster_page_data_full(
         shorts_listing_url, inline_shorts = _extract_shorts_discovery_from_initials(initials)
         if not shorts_listing_url:
             shorts_listing_url = _extract_user_shorts_url_from_html(html)
-    results, skipped_locked = _parse_xhamster_thumb_items_with_stats(raw_thumbs, is_shorts_list=is_shorts_list)
+    results, skipped_locked = _parse_xhamster_thumb_items_with_stats(
+        raw_thumbs, is_shorts_list=is_shorts_list, selection=selection,
+    )
     return (
         results,
         avatar_url,
@@ -1866,34 +1883,20 @@ async def scan_xhamster_list_pages(
                         if on_canonical_target is not None:
                             await on_canonical_target(canon_type, canon_user)
 
+            selection = _ThumbSelection(specific_map[current_page], []) if specific_map else None
             if len(res.text) >= _OFFLOAD_HTML_THRESHOLD:
-                (
-                    raw_items,
-                    avatar_url,
-                    display_name,
-                    max_pages,
-                    page_bound_user,
-                    subscribe_action,
-                    page_shorts_url,
-                    page_inline_shorts,
-                    skipped_locked,
-                ) = await asyncio.to_thread(
-                    _extract_xhamster_page_data_full, res.text, effective_target_type, is_shorts_list=is_shorts_list
+                parsed_page = await asyncio.to_thread(
+                    _extract_xhamster_page_data_full, res.text, effective_target_type,
+                    is_shorts_list=is_shorts_list, selection=selection,
                 )
             else:
-                (
-                    raw_items,
-                    avatar_url,
-                    display_name,
-                    max_pages,
-                    page_bound_user,
-                    subscribe_action,
-                    page_shorts_url,
-                    page_inline_shorts,
-                    skipped_locked,
-                ) = _extract_xhamster_page_data_full(
-                    res.text, effective_target_type, is_shorts_list=is_shorts_list
+                parsed_page = _extract_xhamster_page_data_full(
+                    res.text, effective_target_type, is_shorts_list=is_shorts_list, selection=selection,
                 )
+            (
+                raw_items, avatar_url, display_name, max_pages, page_bound_user, subscribe_action,
+                page_shorts_url, page_inline_shorts, skipped_locked,
+            ) = parsed_page
             referer = res.final_url or page_url
             res = None
             if raw_items is None:
@@ -1938,8 +1941,6 @@ async def scan_xhamster_list_pages(
                     ):
                         end_reached = True
                         break
-                    if specific_map:
-                        report_error(current_page, "指定位置均为仅上传者可见/锁定视频")
                     continue
                 if is_natural and current_page == 1:
                     if is_shorts_list:
@@ -1959,15 +1960,14 @@ async def scan_xhamster_list_pages(
 
             added_this_page = 0
             new_unique_on_page = 0
-            total_on_page = len(raw_items)
+            total_on_page = selection.total if selection is not None else len(raw_items)
             if specific_map and any(index >= total_on_page for index in specific_map[current_page]):
                 report_error(current_page, f"部分指定位置超出此页 {total_on_page} 个视频")
             page_videos: List[ListedVideo] = []
             known_on_page = await lookup_skipped([item[0] for item in raw_items]) if lookup_skipped else set()
             for idx, (vkey, url, title, published_at, duration_seconds) in enumerate(raw_items, start=1):
-                if specific_map and current_page in specific_map:
-                    if (idx - 1) not in specific_map[current_page]:
-                        continue
+                if selection is not None:
+                    idx = selection.slots[idx - 1]
                 if vkey in seen_all_vkeys:
                     continue
                 seen_all_vkeys.add(vkey)
@@ -2685,6 +2685,19 @@ async def fetch_xhamster_video_detail(
                 continue
             usable = filtered
         selected_variant = usable[0]
+        if not include_mp4_sources and selected_variant.has_separate_audio:
+            # Playback asks for the source list and supports independent audio. The downloader
+            # needs a multiplexed source at the same height, or a progressive MP4 fallback.
+            height = selected_variant.height
+            selected_variant = next(
+                (v for v in usable if v.height == height and not v.has_separate_audio), selected_variant,
+            )
+            if selected_variant.has_separate_audio and height > 0:
+                direct, _, _ = select_best_mp4_option(mp4_options, {str(height)})
+                if direct:
+                    selected_variant = None
+                    effective_qualities = {str(height)}
+                    break
         selected_master_url = effective_master_url
         break
 
@@ -2827,12 +2840,49 @@ async def fetch_xhamster_subscriptions_detailed(
     timeout: float = 20.0,
 ) -> List[XHamsterSubscriptionItem]:
     """Fetch logged-in xHamster subscriptions with creator-bound uploader aliases attached."""
-    results: List[XHamsterSubscriptionItem] = []
+    results: SubscriptionList[XHamsterSubscriptionItem] = SubscriptionList()
+    warnings: List[str] = []
+    successful_sections = 0
     seen: Set[Tuple[str, str]] = set()
     uid_to_creator_idx: Dict[int, int] = {}
     slug_to_creator_idx: Dict[str, int] = {}
     req_timeout = max(5.0, float(timeout))
     subs_headers = {**_xh_headers(), "Cache-Control": "no-cache", "Pragma": "no-cache"}
+
+    async def _page(section: str, label: str, number: int) -> Optional[Dict[str, Any]]:
+        nonlocal successful_sections
+        base = f"{XH_ORIGIN}/my/subscriptions/{section}"
+        if ctx.cancel_event.is_set():
+            warnings.append(f"{label}订阅获取已取消")
+            return None
+        try:
+            res, _ = await ctx.fetch_with_pow(
+                base if number == 1 else f"{base}/{number}",
+                headers=subs_headers, timeout=req_timeout, log_label=f"xHamster {label}订阅第 {number} 页",
+            )
+        except OSError:
+            warnings.append(f"{label}订阅第 {number} 页连接中断或超时")
+            return None
+        if (res is None or res.status_code >= 400 or
+                f"/my/subscriptions/{section}" not in (res.final_url or "").lower() or
+                "/login" in (res.final_url or "").lower()):
+            warnings.append(f"{label}订阅第 {number} 页获取失败")
+            return None
+        initials = extract_xhamster_initials(res.text) or {}
+        layout = initials.get("layoutPage") or {}
+        channel_section = initials.get("channelsSectionComponent") or {}
+        if section == "users":
+            valid = isinstance(initials.get("subscriptionsUsersCollection"), list)
+        else:
+            valid = isinstance(layout, dict) and isinstance(layout.get(section), list)
+            if section == "channels" and isinstance(channel_section, dict):
+                valid = valid or isinstance(channel_section.get("channels"), list)
+        if not valid:
+            warnings.append(f"{label}订阅第 {number} 页结构异常")
+            return None
+        if number == 1:
+            successful_sections += 1
+        return initials
 
     def _add_item(
         utype: str,
@@ -2864,26 +2914,8 @@ async def fetch_xhamster_subscriptions_detailed(
 
     # 1. Pornstars & Creators (/my/subscriptions/pornstars)
     for page_num in range(1, 21):
-        if ctx.cancel_event.is_set():
-            break
-        url = (
-            f"{XH_ORIGIN}/my/subscriptions/pornstars"
-            if page_num == 1
-            else f"{XH_ORIGIN}/my/subscriptions/pornstars/{page_num}"
-        )
-        res, _ = await ctx.fetch_with_pow(
-            url,
-            headers=subs_headers,
-            timeout=req_timeout,
-            log_label=f"xHamster 创作者订阅第 {page_num} 页",
-        )
-        if res is None or res.status_code >= 400:
-            break
-        final_low = (res.final_url or "").lower()
-        if "/login" in final_low or "/my/subscriptions/pornstars" not in final_low:
-            break
-        initials = extract_xhamster_initials(res.text)
-        if not initials:
+        initials = await _page("pornstars", "创作者", page_num)
+        if initials is None:
             break
         layout = initials.get("layoutPage") if isinstance(initials.get("layoutPage"), dict) else {}
         entries = layout.get("pornstars") if isinstance(layout.get("pornstars"), list) else []
@@ -2941,29 +2973,13 @@ async def fetch_xhamster_subscriptions_detailed(
         last_page = pag.get("lastPageNumber") if isinstance(pag, dict) else None
         if found_subscribed == 0 or not isinstance(last_page, int) or page_num >= last_page:
             break
+    else:
+        warnings.append("创作者订阅达到 20 页上限")
 
     # 2. Channels (/my/subscriptions/channels) - strictly require subscribed == True
     for page_num in range(1, 21):
-        if ctx.cancel_event.is_set():
-            break
-        url = (
-            f"{XH_ORIGIN}/my/subscriptions/channels"
-            if page_num == 1
-            else f"{XH_ORIGIN}/my/subscriptions/channels/{page_num}"
-        )
-        res, _ = await ctx.fetch_with_pow(
-            url,
-            headers=subs_headers,
-            timeout=req_timeout,
-            log_label=f"xHamster 频道订阅第 {page_num} 页",
-        )
-        if res is None or res.status_code >= 400:
-            break
-        final_low = (res.final_url or "").lower()
-        if "/login" in final_low or "/my/subscriptions/channels" not in final_low:
-            break
-        initials = extract_xhamster_initials(res.text)
-        if not initials:
+        initials = await _page("channels", "频道", page_num)
+        if initials is None:
             break
         layout = initials.get("layoutPage") if isinstance(initials.get("layoutPage"), dict) else {}
         entries = layout.get("channels") if isinstance(layout.get("channels"), list) else []
@@ -2995,29 +3011,13 @@ async def fetch_xhamster_subscriptions_detailed(
         last_page = pag.get("lastPageNumber") if isinstance(pag, dict) else None
         if found_subscribed == 0 or not isinstance(last_page, int) or page_num >= last_page:
             break
+    else:
+        warnings.append("频道订阅达到 20 页上限")
 
     # 3. Official Users subscriptions (/my/subscriptions/users) - merge bound uploader alias onto creator row
     for page_num in range(1, 21):
-        if ctx.cancel_event.is_set():
-            break
-        url = (
-            f"{XH_ORIGIN}/my/subscriptions/users"
-            if page_num == 1
-            else f"{XH_ORIGIN}/my/subscriptions/users/{page_num}"
-        )
-        res, _ = await ctx.fetch_with_pow(
-            url,
-            headers=subs_headers,
-            timeout=req_timeout,
-            log_label=f"xHamster 用户订阅第 {page_num} 页",
-        )
-        if res is None or res.status_code >= 400:
-            break
-        final_low = (res.final_url or "").lower()
-        if "/login" in final_low or "/my/subscriptions/users" not in final_low:
-            break
-        initials = extract_xhamster_initials(res.text)
-        if not initials:
+        initials = await _page("users", "用户", page_num)
+        if initials is None:
             break
         entries = initials.get("subscriptionsUsersCollection")
         if not isinstance(entries, list) or not entries:
@@ -3055,7 +3055,12 @@ async def fetch_xhamster_subscriptions_detailed(
         max_pages = pag.get("maxPages") if isinstance(pag, dict) else None
         if not isinstance(max_pages, int) or page_num >= max_pages:
             break
+    else:
+        warnings.append("用户订阅达到 20 页上限")
 
+    if not successful_sections:
+        raise SubscriptionFetchError("xHamster 订阅获取失败，请检查登录状态并重试")
+    results.warning = "，".join(warnings)
     return results
 
 

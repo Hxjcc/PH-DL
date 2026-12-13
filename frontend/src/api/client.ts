@@ -7,6 +7,7 @@ import type {
   JobDetailResponse,
   JobRecord,
   LoginOpStatus,
+  LogClearWatermark,
   LogEntry,
   OverviewResponse,
   PlaybackResolution,
@@ -219,5 +220,5 @@ export const api = {
     request('/api/settings/rclone/test', { method: 'POST' }),
   testNotify: (): Promise<ToolResult> => request('/api/settings/notify/test', { method: 'POST' }),
   getLogs: (): Promise<ItemsResponse<LogEntry>> => request('/api/settings/logs'),
-  clearLogs: (): Promise<{ cleared: true }> => request('/api/settings/logs', { method: 'DELETE' }),
+  clearLogs: (): Promise<{ cleared: true } & Partial<LogClearWatermark>> => request('/api/settings/logs', { method: 'DELETE' }),
 }

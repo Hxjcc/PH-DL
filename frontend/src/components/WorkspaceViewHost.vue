@@ -83,13 +83,13 @@ const WorkspaceViewPane = defineComponent({
           return
         }
         if (pausedAnimations.size > 0 && typeof requestAnimationFrame === 'function') {
-          const toResume = Array.from(pausedAnimations)
-          pausedAnimations.clear()
+          // Keep the set intact if another deactivation cancels this frame.
           cancelPendingResume()
           resumeFrameId = requestAnimationFrame(() => {
             resumeFrameId = null
             if (!paneProps.active) return
-            for (const anim of toResume) {
+            for (const anim of pausedAnimations) {
+              pausedAnimations.delete(anim)
               const effect = anim.effect as (AnimationEffect & { target?: Element | null }) | null
               const target = effect?.target ?? null
               if (target && target.isConnected && anim.playState === 'paused') {

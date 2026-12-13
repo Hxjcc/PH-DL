@@ -21,19 +21,26 @@
           if (isDark) document.documentElement.classList.add('dark')
           var themeMeta = document.querySelector('meta[name="theme-color"]')
           if (themeMeta) themeMeta.content = isDark ? '#09090b' : '#f8f8fa'
-
-          var path = window.location.pathname || '/'
-          var isLogin = path === '/login' || path.indexOf('/login/') === 0
-          var hasSessionCache = false
-          try {
-            hasSessionCache = Boolean(
-              window.sessionStorage && window.sessionStorage.getItem('phdl-session-cache-v1')
-            )
-          } catch (e) {}
-          if (!isLogin && !hasSessionCache) {
-            document.documentElement.classList.add('boot-splash-active')
+        } catch (e) {}
+        var path = window.location.pathname || '/'
+        var isLogin = path === '/login' || path.indexOf('/login/') === 0
+        var hasSessionCache = false
+        try {
+          var policy = null /* session-cache-policy */
+          var raw = window.sessionStorage.getItem('phdl-session-cache-v1')
+          var logout = 0
+          try { logout = Number(localStorage.getItem(policy.logout)) } catch (e) {}
+          if (!Number.isSafeInteger(logout) || logout < 0) logout = 0
+          if (raw && policy && raw.length < policy.max && raw.endsWith('}')) {
+            var header = /^\{"v":(\d+),"ts":(\d+),"authenticated":true(?:,|\})/.exec(raw.slice(0, 96))
+            var ts = header && Number(header[2])
+            hasSessionCache = header && Number(header[1]) === policy.version &&
+              Number.isSafeInteger(ts) && ts > logout && Date.now() - ts <= policy.ttl
           }
         } catch (e) {}
+        if (!isLogin && !hasSessionCache) {
+          document.documentElement.classList.add('boot-splash-active')
+        }
       })()
     </script>
     <style>
