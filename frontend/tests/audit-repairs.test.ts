@@ -1063,9 +1063,21 @@ test('production boot rejects stale snapshots, falls back to lazy routing and bo
   const snapshot = (v = 3, ts = now) => JSON.stringify({ v, ts, authenticated: true })
   async function simulate(raw: string, logout = 0, failure = '') {
     const classes = new Set<string>()
-    let module = ''
-    const context = {
-      __PHDL_BOOT__: boot, location: { pathname: '/history', reload },
+    type FakeEl = {
+      tag: string
+      type?: string
+      src?: string
+      textContent: string
+      attrs: Record<string, string>
+      onerror?: () => void
+      style: Record<string, string>
+      dataset: Record<string, string>
+      setAttribute: (k: string, v: string) => void
+      appendChild: () => void
+    }
+    const appended: FakeEl[] = []
+    const context: Record<string, unknown> = {
+      location: { pathname: '/history', reload },
       localStorage: { getItem: () => logout },
       sessionStorage: {
         getItem: (key: string) => key === SESSION_CACHE_KEY ? raw : storage.get(key),
@@ -1073,24 +1085,55 @@ test('production boot rejects stale snapshots, falls back to lazy routing and bo
       },
       document: {
         documentElement: { classList: { add: (v: string) => classes.add(v), contains: (v: string) => classes.has(v), remove: (v: string) => classes.delete(v) } },
-        head: { appendChild: (el: { textContent: string }) => { if (el.textContent) module = el.textContent } },
-        createElement: () => ({ style: {}, dataset: {}, setAttribute() {}, appendChild() {} }),
+        head: { appendChild: (el: FakeEl) => { appended.push(el) } },
+        createElement: (tag: string): FakeEl => {
+          const el: FakeEl = {
+            tag, textContent: '', attrs: {}, style: {}, dataset: {},
+            setAttribute(k, v) { el.attrs[k] = v },
+            appendChild() {},
+          }
+          return el
+        },
         querySelector: () => null, body: {}, getElementById: () => ({ replaceChildren: show }),
-      },
-      load: async (url: string) => {
-        if (failure && url.includes(failure)) throw new Error('404')
-        return { default: {} }
       },
     }
     const sandbox = { ...context, window: context }
     for (const [, script] of html.matchAll(/<script>([\s\S]*?)<\/script>/g)) runInNewContext(script, sandbox)
-    if (module) await runInNewContext('(async () => {' + module.replaceAll('import(', 'load(') + '})()', sandbox)
+    const inlineMod = appended.find(el => el.tag === 'script' && el.type === 'module' && el.textContent)
+    if (inlineMod) {
+      // Static imports are required so <script type="module" blocking="render"> preserves Chromium Paint Holding.
+      assert.equal(inlineMod.attrs.blocking, 'render')
+      assert.equal(/\bimport\s*\(/.test(inlineMod.textContent), false)
+      const staticUrls = Array.from(inlineMod.textContent.matchAll(/import\s+(?:[^'"]+\s+from\s+)?("[^"]+")/g), m => JSON.parse(m[1]) as string)
+      assert.deepEqual(staticUrls, ['/assets/main.js', '/assets/history.js'])
+      if (failure && staticUrls.some(url => url.includes(failure))) {
+        inlineMod.onerror?.()
+        const fallback = appended.find(el => el.tag === 'script' && el.type === 'module' && el.src === '/assets/main.js')
+        assert.ok(fallback)
+        assert.equal(context.__PHDL_MANUAL_BOOT__, 0)
+        if (failure && fallback.src?.includes(failure)) {
+          fallback.onerror?.()
+        } else {
+          context.__PHDL_BOOT__ = boot
+          boot()
+        }
+      } else {
+        context.__PHDL_BOOT__ = boot
+        const body = inlineMod.textContent.replace(/^import\s+[^;]+;import\s+c\s+from\s+[^;]+;/, 'const c = { name: "HistoryView" };')
+        await runInNewContext('(async () => {' + body + '})()', sandbox)
+      }
+    }
     return classes.has('boot-splash-active')
   }
   for (const raw of ['broken', snapshot(2), snapshot(3, now - 7 * 3600_000), snapshot().slice(0, -1)]) {
     assert.equal(await simulate(raw), true)
   }
   assert.equal(await simulate(snapshot(), now), true)
+  assert.equal(await simulate(snapshot(), 0), false)
+  assert.equal(boot.mock.calls.length, 1)
+  assert.equal(boot.mock.calls[0][0].path, '/history')
+  assert.equal(boot.mock.calls[0][0].component.name, 'HistoryView')
+  boot.mockClear()
   assert.equal(await simulate(snapshot(), 0, 'history.js'), false)
   assert.deepEqual(boot.mock.calls, [[]])
   await simulate(snapshot(), 0, 'main.js')
