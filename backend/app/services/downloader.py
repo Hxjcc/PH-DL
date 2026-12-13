@@ -808,9 +808,23 @@ async def download_mp4_with_resume(
         requests = _missing_ranges(checkpoint.total, completed.copy())
         last_checkpoint = time.monotonic()
         checkpoint_lock = asyncio.Lock()
+        checkpoint_dirty = False
+
+        async def maybe_flush_checkpoint() -> None:
+            nonlocal last_checkpoint, checkpoint_dirty
+            checkpoint_dirty = True
+            if checkpoint_lock.locked():
+                return
+            async with checkpoint_lock:
+                while checkpoint_dirty:
+                    now = time.monotonic()
+                    if now - last_checkpoint < _CHECKPOINT_WRITE_INTERVAL:
+                        break
+                    checkpoint_dirty = False
+                    last_checkpoint = now
+                    await _save_checkpoint(part, checkpoint)
 
         async def worker() -> None:
-            nonlocal last_checkpoint
             with open(part, "r+b", buffering=0) as fp:
                 for start, end in requests:
                     async with range_semaphore or contextlib.nullcontext():
@@ -836,11 +850,7 @@ async def download_mp4_with_resume(
                             except _RangeMismatch as err:
                                 raise _RetrySingleStream(str(err)) from err
                     _add_completed_range(completed, start, end)
-                    now = time.monotonic()
-                    if now - last_checkpoint >= _CHECKPOINT_WRITE_INTERVAL and not checkpoint_lock.locked():
-                        async with checkpoint_lock:
-                            last_checkpoint = now
-                            await _save_checkpoint(part, checkpoint)
+                    await maybe_flush_checkpoint()
 
         if completed == [[0, checkpoint.total]]:
             return

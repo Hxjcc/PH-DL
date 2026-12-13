@@ -67,6 +67,19 @@ function updateDesktopLayout() {
 }
 
 const cached = store.hasRouteCache('history') ? store.historyCache : null
+const filters = reactive<VideoFilters>({
+  ...initialRouteFilters,
+  page_size: store.historyPageSize,
+})
+const initialQueryKey = buildHistoryQueryKey(filters)
+const cachedView =
+  !initialIsDefault &&
+  store.historyViewCache &&
+  store.historyViewCache.key === initialQueryKey &&
+  Number(store.historyViewCache.page_size || 0) === filters.page_size
+    ? store.historyViewCache
+    : null
+const initialHydratedList = Boolean((cached && initialIsDefault) || cachedView)
 const loading = ref(false)
 const fetching = ref(false)
 const refreshing = ref(false)
@@ -85,7 +98,9 @@ const deleteLocalSingle = ref(false)
 const deleteLocalBatch = ref(false)
 const activeDeleteKey = ref('')
 const deletePopoverDefaultOpen = ref(false)
-const items = shallowRef(cached && initialIsDefault ? [...cached.items] : [])
+const items = shallowRef(
+  cached && initialIsDefault ? [...cached.items] : cachedView ? [...cachedView.items] : []
+)
 const INITIAL_MOBILE_ITEMS = 8
 const renderAllMobileItems = ref(typeof requestAnimationFrame !== 'function')
 let cancelMobileHydrate: (() => void) | null = null
@@ -104,7 +119,8 @@ const renderedMobileItems = computed(() =>
     ? items.value
     : items.value.slice(0, INITIAL_MOBILE_ITEMS)
 )
-const total = ref(cached && initialIsDefault ? cached.total : 0)
+const total = ref(cached && initialIsDefault ? cached.total : cachedView ? cachedView.total : 0)
+const hasLoadedList = ref(initialHydratedList)
 const facets = shallowRef<HistoryFacets>(
   cached
     ? {
@@ -122,20 +138,21 @@ const stats = ref<HistoryStats>(
       : { total: 0, uploaded: 0, downloaded: 0, baseline: 0, published_7d: 0 }
 )
 
-const filters = reactive<VideoFilters>({
-  ...initialRouteFilters,
-  page_size: store.historyPageSize,
-})
 const statsSite = ref<VideoFilters['site'] | null>(cached || store.overview?.videos ? '' : null)
 if (cached?.stats && cached?.facets) {
   writeHistoryMetaCache('', cached.stats, cached.facets)
   if (initialIsDefault) {
-    writeHistoryQueryCache(buildHistoryQueryKey(filters), [...cached.items], cached.total)
+    writeHistoryQueryCache(initialQueryKey, [...cached.items], cached.total)
   }
 }
-const loadingHistory = computed(() => loading.value || (
-  store.hydratedFromCache && isDefaultFilters() && !store.hasRouteCache('history')
-))
+if (cachedView) {
+  writeHistoryQueryCache(initialQueryKey, [...cachedView.items], cachedView.total, cachedView.page)
+}
+const loadingHistory = computed(() =>
+  loading.value ||
+  (!hasLoadedList.value && items.value.length === 0) ||
+  (store.hydratedFromCache && isDefaultFilters() && !store.hasRouteCache('history'))
+)
 
 const siteOptions = [
   { label: '全部站点', value: '' },
@@ -456,8 +473,20 @@ function applyVideoList(nextItems: VideoRecord[], nextTotal: number, page?: numb
     filters.page = page
     syncHistoryQueryToUrl()
   }
+  hasLoadedList.value = true
   items.value = nextItems
   total.value = nextTotal
+  if (isDefaultFilters()) {
+    store.setHistoryViewCache(null)
+  } else {
+    store.setHistoryViewCache({
+      key: currentQueryCacheKey(),
+      page: filters.page,
+      total: nextTotal,
+      page_size: filters.page_size,
+      items: [...nextItems],
+    })
+  }
   if (selectedViewkeys.value.size > 0) {
     const visibleKeys = new Set(nextItems.map((video) => video.viewkey))
     const kept = Array.from(selectedViewkeys.value).filter((key) => visibleKeys.has(key))
@@ -591,6 +620,7 @@ async function loadVideos({ silent = false, includeMeta = true, useCache = false
   } catch (err: unknown) {
     if (typeof err === 'object' && err !== null && 'name' in err && err.name === 'AbortError') return
     if (isCurrentQuery(seq)) {
+      hasLoadedList.value = true
       store.notify(getErrorMessage(err), 'error')
     }
   } finally {
@@ -947,7 +977,7 @@ onViewActivated(() => {
       const keepKey = currentQueryCacheKey()
       cancelAllPrefetches(keepKey)
       const metaHit = hasLoadedMeta() || applyMetaCache(filters.site)
-      loadVideos({ silent: false, includeMeta: !metaHit, useCache: true })
+      loadVideos({ silent: initialHydratedList, includeMeta: !metaHit, useCache: !initialHydratedList })
       return
     }
     if (store.hydratedFromCache) {
@@ -1626,7 +1656,10 @@ onViewDeactivated(() => {
 
         <!-- Pagination Bar -->
         <div class="px-3.5 sm:px-5 py-3 sm:py-3.5 border-t border-border bg-surface-subtle flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-          <span class="tabular-nums">共 {{ total }} 条 · 第 {{ filters.page }} / {{ totalPages }} 页</span>
+          <span v-if="loadingHistory && items.length === 0 && total === 0" class="tabular-nums">
+            加载中 · 第 {{ filters.page }} 页
+          </span>
+          <span v-else class="tabular-nums">共 {{ total }} 条 · 第 {{ filters.page }} / {{ totalPages }} 页</span>
           <div class="flex items-center gap-1.5">
             <Button
               variant="outline"

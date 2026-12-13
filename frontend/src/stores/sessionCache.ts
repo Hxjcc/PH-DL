@@ -8,6 +8,7 @@ import type {
   TempFileEntry,
   VideoFilterFacets,
   VideoListResponse,
+  VideoRecord,
   VideoStats,
 } from '../types/api'
 import { manualUrlSites, resolveManualUrlSite } from '../utils/jobMeta'
@@ -19,6 +20,14 @@ export type HistoryCache = Pick<VideoListResponse, 'items' | 'total' | 'page_siz
   stats: Omit<VideoStats, 'baseline_missing_metadata'> & Partial<Pick<VideoStats, 'baseline_missing_metadata'>>
 }
 
+export interface HistoryViewCache {
+  key: string
+  page: number
+  total: number
+  page_size: number
+  items: VideoRecord[]
+}
+
 interface SessionSummaries {
   overview?: OverviewResponse
   jobs?: JobRecord[]
@@ -26,6 +35,7 @@ interface SessionSummaries {
   settingsCache?: RuntimeSettings
   tempFiles?: TempFileEntry[]
   rcloneRemotesCache?: RcloneRemote[]
+  historyViewCache?: HistoryViewCache
   historyCache?: HistoryCache
   logs?: LogEntry[]
 }
@@ -49,6 +59,7 @@ interface SessionCacheSource {
   tempFilesLoaded: boolean
   rcloneRemotesCache: RcloneRemote[] | null
   historyCache: HistoryCache | null
+  historyViewCache: HistoryViewCache | null
   historyPageSize: number
   logs: LogEntry[]
   logsLoaded: boolean
@@ -63,13 +74,13 @@ const SESSION_LOG_LIMIT = 100
 
 type SummaryKey = keyof SessionSummaries
 const CORE_SUMMARIES = ['targetsCache', 'jobs', 'tempFiles', 'settingsCache'] as const
-const SECONDARY_SUMMARIES = ['rcloneRemotesCache', 'historyCache', 'logs'] as const
+const SECONDARY_SUMMARIES = ['rcloneRemotesCache', 'historyViewCache', 'historyCache', 'logs'] as const
 const ROUTE_SUMMARIES: Partial<Record<string, readonly SummaryKey[]>> = {
   '/': ['targetsCache', 'jobs', 'tempFiles'],
   '/jobs': ['targetsCache', 'jobs'],
   '/targets': ['targetsCache', 'settingsCache'],
   '/settings': ['settingsCache', 'rcloneRemotesCache'],
-  '/history': ['historyCache'],
+  '/history': ['historyViewCache', 'historyCache'],
   '/logs': ['logs'],
 }
 
@@ -201,21 +212,35 @@ function cachedSettings(settings: RuntimeSettings): RuntimeSettings {
   }
 }
 
+function cachedHistoryItems(items: VideoRecord[], pageSize: number): VideoRecord[] {
+  return items.slice(0, pageSize).map((item) => ({
+    ...pick(item, [
+      'viewkey', 'site', 'title', 'uploader', 'uploader_display_name', 'target_type', 'quality', 'status',
+      'file_size', 'duration_seconds', 'published_at', 'created_at', 'downloaded_at', 'uploaded_at', 'upload_requested',
+    ]),
+    video_page_url: cachedVideoPageUrl(item.video_page_url),
+    local_path: '',
+    remote_path: '',
+  }))
+}
+
 function cachedHistory(history: HistoryCache): HistoryCache {
   return {
     total: history.total,
     page_size: history.page_size,
-    items: history.items.slice(0, history.page_size).map((item) => ({
-      ...pick(item, [
-        'viewkey', 'site', 'title', 'uploader', 'uploader_display_name', 'target_type', 'quality', 'status',
-        'file_size', 'duration_seconds', 'published_at', 'created_at', 'downloaded_at', 'uploaded_at', 'upload_requested',
-      ]),
-      video_page_url: cachedVideoPageUrl(item.video_page_url),
-      local_path: '',
-      remote_path: '',
-    })),
+    items: cachedHistoryItems(history.items, history.page_size),
     facets: pick(history.facets, ['sites', 'uploaders', 'uploader_labels', 'qualities']),
     stats: pick(history.stats, ['total', 'uploaded', 'downloaded', 'baseline', 'published_7d', 'baseline_missing_metadata']),
+  }
+}
+
+function cachedHistoryView(view: HistoryViewCache): HistoryViewCache {
+  return {
+    key: String(view.key).slice(0, 512),
+    page: Math.max(1, Number(view.page || 1)),
+    total: Math.max(0, Number(view.total || 0)),
+    page_size: view.page_size,
+    items: cachedHistoryItems(view.items, view.page_size),
   }
 }
 
@@ -250,6 +275,7 @@ export function broadcastSessionLogout(): number {
 
 export function serializeSessionCache(store: SessionCacheSource, pathname: string) {
   const history = store.historyCache
+  const historyView = store.historyViewCache
   const summaries: SessionSummaries = {
     overview: store.overview ? cachedOverview(store.overview) : undefined,
     jobs: store.jobsLoaded ? store.jobs.slice(0, store.jobsLimit).map(cachedJobSummary) : undefined,
@@ -258,6 +284,10 @@ export function serializeSessionCache(store: SessionCacheSource, pathname: strin
     tempFiles: store.tempFilesLoaded ? store.tempFiles.map((file) =>
       pick(file, ['name', 'folder', 'site', 'viewkey', 'size_bytes', 'verified_checkpoint'])) : undefined,
     rcloneRemotesCache: store.rcloneRemotesCache?.map((remote) => pick(remote, ['name', 'type'])),
+    historyViewCache:
+      historyView && historyView.key && historyView.page_size === store.historyPageSize
+        ? cachedHistoryView(historyView)
+        : undefined,
     historyCache: history?.page_size === store.historyPageSize ? cachedHistory(history) : undefined,
     // The API and event stream redact diagnostics before they reach this store.
     logs: store.logsLoaded ? store.logs.slice(-SESSION_LOG_LIMIT).map((entry) =>

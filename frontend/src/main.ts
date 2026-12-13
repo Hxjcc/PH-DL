@@ -12,8 +12,72 @@ import './style.css'
 declare global {
   interface Window {
     __PHDL_MANUAL_BOOT__?: number
-    __PHDL_BOOT__?: (preloadedRoute?: PreloadedRoute) => void
+    __PHDL_BOOT__?: (preloadedRoute?: PreloadedRoute) => Promise<void> | void
   }
+}
+
+const RELOAD_SCROLL_KEY = 'phdl-reload-scroll-v1'
+const RELOAD_SCROLL_TTL_MS = 15_000
+let reloadScrollListenerAttached = false
+
+function currentScrollRouteUrl(): string {
+  return `${window.location.pathname || '/'}${window.location.search || ''}`
+}
+
+function isReloadNavigation(): boolean {
+  try {
+    const entry = performance.getEntriesByType?.('navigation')?.[0] as PerformanceNavigationTiming | undefined
+    return entry?.type === 'reload'
+  } catch {
+    return false
+  }
+}
+
+function saveReloadScrollPosition() {
+  if (typeof window === 'undefined') return
+  try {
+    const y = Math.round(window.scrollY || 0)
+    if (y > 0) {
+      window.sessionStorage.setItem(
+        RELOAD_SCROLL_KEY,
+        JSON.stringify({ url: currentScrollRouteUrl(), y, ts: Date.now() }),
+      )
+    } else {
+      window.sessionStorage.removeItem(RELOAD_SCROLL_KEY)
+    }
+  } catch {}
+}
+
+function attachReloadScrollListener() {
+  if (reloadScrollListenerAttached || typeof window === 'undefined') return
+  reloadScrollListenerAttached = true
+  window.addEventListener('pagehide', saveReloadScrollPosition)
+}
+
+function restoreWarmReloadScroll() {
+  if (typeof window === 'undefined') return
+  let raw: string | null = null
+  try {
+    raw = window.sessionStorage.getItem(RELOAD_SCROLL_KEY)
+    window.sessionStorage.removeItem(RELOAD_SCROLL_KEY)
+  } catch {
+    return
+  }
+  if (!raw || !isReloadNavigation()) return
+  try {
+    const parsed = JSON.parse(raw) as { url?: unknown; y?: unknown; ts?: unknown } | null
+    const y = Number(parsed?.y)
+    const ts = Number(parsed?.ts)
+    if (
+      parsed?.url === currentScrollRouteUrl() &&
+      Number.isFinite(y) &&
+      y > 0 &&
+      Number.isFinite(ts) &&
+      Date.now() - ts <= RELOAD_SCROLL_TTL_MS
+    ) {
+      window.scrollTo({ top: y, behavior: 'instant' as ScrollBehavior })
+    }
+  } catch {}
 }
 
 // Skip downloading heavy CJK variable webfonts on coarse-pointer mobile devices where native
@@ -102,7 +166,7 @@ function waitForAppStylesheet(): Promise<void> {
 }
 
 function waitForMountTarget(): Promise<void> {
-  if (document.getElementById('app')) return Promise.resolve()
+  if (document.getElementById('app') || document.readyState !== 'loading') return Promise.resolve()
   return new Promise((resolve) => {
     document.addEventListener('DOMContentLoaded', () => resolve(), { once: true })
   })
@@ -152,9 +216,10 @@ function dismissBootSplash(animate: boolean, onDone?: () => void) {
 
 let booted = false
 
-export function boot(preloadedRoute?: PreloadedRoute): void {
-  if (booted) return
+export function boot(preloadedRoute?: PreloadedRoute): Promise<void> {
+  if (booted) return Promise.resolve()
   booted = true
+  attachReloadScrollListener()
 
   const app = createApp(App)
   const pinia = createPinia()
@@ -173,12 +238,21 @@ export function boot(preloadedRoute?: PreloadedRoute): void {
 
   const hasBootSplash = document.documentElement.classList.contains('boot-splash-active')
 
+  function warmExtraFontScripts() {
+    if (preferNativeSystemFonts || typeof document === 'undefined' || !('fonts' in document)) return
+    // Preload non-ASCII Inter Variable subsets (Cyrillic, Latin-Ext, Greek, Vietnamese) during idle
+    // so switching to /history or /jobs with multilingual video titles never triggers a font swap.
+    void waitForFontsStylesheet()
+      .then(() => document.fonts.load('400 14px "Inter Variable"', 'A\u0100\u0410\u0460\u03A9\u1EBF'))
+      .catch(() => {})
+  }
+
   function scheduleDeferredWarmup(includeRealtimeAndData = false, filteredHistory = false) {
     if (includeRealtimeAndData && store.authenticated) {
       store.startRealtime()
     }
     const run = () => {
-      void loadWebFonts()
+      void loadWebFonts().then(warmExtraFontScripts)
       if (store.authenticated) {
         if (includeRealtimeAndData) {
           store.prefetchAll(filteredHistory)
@@ -201,7 +275,7 @@ export function boot(preloadedRoute?: PreloadedRoute): void {
   }
 
   if (hasBootSplash) {
-    void (async () => {
+    return (async () => {
       let filteredHistory = false
       try {
         await Promise.all([
@@ -228,12 +302,11 @@ export function boot(preloadedRoute?: PreloadedRoute): void {
         scheduleDeferredWarmup(true, filteredHistory)
       }
     })()
-    return
   }
 
   // Warm F5 path: entry CSS, fonts.css, route CSS, and the matched route component are already
-  // loaded under blocking="render". Mount in the immediate microtask once router.isReady() resolves
-  // so Chromium Paint Holding swaps old->new in one atomic frame without any blank flash.
+  // loaded under blocking="render". Awaiting this promise from the inline blocking="render" module
+  // keeps Chromium Paint Holding active until #app is mounted and scrolled to its saved position.
   const finishWarmMount = () => {
     dismissBootSplash(false)
     const route = router.currentRoute.value
@@ -247,6 +320,7 @@ export function boot(preloadedRoute?: PreloadedRoute): void {
       }
     }
     app.mount('#app')
+    restoreWarmReloadScroll()
     scheduleDeferredWarmup()
   }
 
@@ -254,9 +328,10 @@ export function boot(preloadedRoute?: PreloadedRoute): void {
     ? router.isReady()
     : Promise.all([router.isReady(), waitForMountTarget()])
 
-  void ready.then(finishWarmMount, () => {
+  return ready.then(finishWarmMount, () => {
     dismissBootSplash(false)
     app.mount('#app')
+    restoreWarmReloadScroll()
     scheduleDeferredWarmup()
   })
 }

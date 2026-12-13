@@ -1418,13 +1418,21 @@ async def test_schema_v19_migration_backfills_unavailable_baseline_metadata_and_
         assert await repo.count_baseline_metadata_candidates() == 1
         assert (await repo.get_video_stats())["baseline_missing_metadata"] == 1
         assert [row["viewkey"] for row in await repo.list_baseline_metadata_candidates()] == ["live1"]
-        plan = await db.fetch_all(
+        cover_plan = await db.fetch_all(
+            "EXPLAIN QUERY PLAN SELECT COUNT(*), "
+            "COALESCE(SUM(CASE WHEN status = 'baseline' AND metadata_unavailable = 0 THEN 1 ELSE 0 END), 0) "
+            "FROM videos"
+        )
+        assert "COVERING INDEX idx_videos_stats_cover" in str(cover_plan)
+        stats_plan = await db.fetch_all(
             "EXPLAIN QUERY PLAN SELECT COUNT(*), "
             "COALESCE(SUM(CASE WHEN status = 'baseline' AND (video_page_url != '') = 1 AND metadata_unavailable = 0 "
             "AND (quality = '' OR (site != 'xhamster' AND file_size <= 0)) THEN 1 ELSE 0 END), 0) "
             "FROM videos"
         )
-        assert "COVERING INDEX idx_videos_stats_cover" in str(plan)
+        # SQLite 3.46+ reports "USING COVERING INDEX" for expression terms inside CASE;
+        # SQLite 3.45 (Ubuntu 24.04) reports "USING INDEX" for the same index scan.
+        assert "idx_videos_stats_cover" in str(stats_plan)
     finally:
         await db.close()
 

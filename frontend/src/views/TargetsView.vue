@@ -461,8 +461,9 @@ const totalPages = computed(() => {
   return Math.max(1, Math.ceil(filteredTargets.value.length / pageSize.value))
 })
 
-const INITIAL_RENDER_TARGETS = isCompactViewport() ? 8 : 24
-const DEFERRED_TARGET_CARD_INDEX = isCompactViewport() ? 6 : 15
+const IS_COMPACT_VIEWPORT = isCompactViewport()
+const INITIAL_RENDER_TARGETS = IS_COMPACT_VIEWPORT ? 8 : 24
+const DEFERRED_TARGET_CARD_INDEX = IS_COMPACT_VIEWPORT ? 6 : 24
 const renderAllTargets = ref(typeof requestAnimationFrame !== 'function')
 let cancelTargetsHydrate: (() => void) | null = null
 const activeDeleteTargetId = ref<number | null>(null)

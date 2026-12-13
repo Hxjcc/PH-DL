@@ -65,7 +65,7 @@ function smartBootAssets(): Plugin {
           if (item.type === 'asset') {
             if (/^assets\/fonts-[^/]+\.css$/.test(item.fileName)) {
               fontsCss = `/${item.fileName}`
-            } else if (/^assets\/(?:inter-latin-wght-normal|noto-sans-sc-11[89]-wght-normal)-[^/]+\.woff2$/.test(item.fileName)) {
+            } else if (/^assets\/(?:inter-(?:latin|cyrillic)-wght-normal|noto-sans-sc-11[89]-wght-normal)-[^/]+\.woff2$/.test(item.fileName)) {
               warmFonts.push(`/${item.fileName}`)
             }
           } else if (item.type === 'chunk' && item.name in ROUTE_CHUNK_PATHS) {
@@ -187,7 +187,7 @@ function smartBootAssets(): Plugin {
         `            m.textContent =`,
         `              'import ' + JSON.stringify(entryJs) +`,
         `              ';import c from ' + JSON.stringify(matched.js[0]) +`,
-        `              ';window.__PHDL_BOOT__&&window.__PHDL_BOOT__({path:' + JSON.stringify(routePath) + ',component:c})'`,
+        `              ';await (window.__PHDL_BOOT__&&window.__PHDL_BOOT__({path:' + JSON.stringify(routePath) + ',component:c}))'`,
         `            h.appendChild(m)`,
         `            return`,
         `          }`,

@@ -197,7 +197,7 @@ export function createAppRouter(preloaded?: PreloadedRoute) {
   })
 
   router.afterEach((to, from) => {
-    if (typeof window === 'undefined' || !to.name || to.name === from.name) return
+    if (typeof window === 'undefined' || !from.name || !to.name || to.name === from.name) return
     if (to.name === 'jobs' && to.query.job) return
     const savedTop = routeScrollPositions.get(String(to.name)) ?? 0
     void nextTick(() => {

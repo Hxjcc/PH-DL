@@ -193,6 +193,13 @@ test('session summaries only persist redacted credentials and allowlisted displa
     store.setTargetsCache([{ ...target, avatar_url: 'https://user:avatar-password@cdn.example/pic.jpg' }])
     store.setHistoryCache({ ...history, items: [{ ...history.items[0],
       video_page_url: 'https://www.pornhub.com/view_video.php?token=signed-history?viewkey=ph123' }] })
+    store.setHistoryViewCache({
+      key: 'page2-key',
+      page: 2,
+      total: 60,
+      page_size: store.historyPageSize,
+      items: [{ ...history.items[0], video_page_url: 'https://www.pornhub.com/view_video.php?token=signed-history?viewkey=ph123' }],
+    })
     store.setRcloneRemotesCache([{ ...remotes[0], ...{ token: 'remote-secret' } }])
     store.tempFiles = [{ ...tempFile, ...{ path: 'private-temp-path' } }]
     store.subscriptionsCache = { member: { site: 'pornhub', username: 'private-subscriptions-user', subscriptions: [], fetchedAt: Date.now() } }
@@ -221,6 +228,7 @@ test('session summaries only persist redacted credentials and allowlisted displa
     assert.deepEqual(data.rcloneRemotesCache, remotes)
     assert.equal(data.targetsCache[0].last_error, '')
     assert.deepEqual(data.historyCache.items[0], { ...history.items[0], local_path: '', remote_path: '', video_page_url: '' })
+    assert.deepEqual(data.historyViewCache.items[0], { ...history.items[0], local_path: '', remote_path: '', video_page_url: '' })
     assert.doesNotMatch(storage.raw, /-secret|private-|signed-|raw-params|raw-url|proxy-password|avatar-password/)
     assert.doesNotMatch(storage.raw, /"(?:export_text|error_message|params_json|urls|download_url)"/)
     store.persistCache()

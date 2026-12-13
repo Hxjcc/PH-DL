@@ -31,7 +31,8 @@ import { JOB_LIMITS, HISTORY_PAGE_SIZES, readListPreference, saveListPreference 
 import { invalidateHistoryCaches } from '../utils/historyCache'
 import { manualUrlSites } from '../utils/jobMeta'
 import {
-  broadcastSessionLogout, readLogoutTimestamp, readSessionCache, serializeSessionCache, SESSION_CACHE_KEY, type HistoryCache,
+  broadcastSessionLogout, readLogoutTimestamp, readSessionCache, serializeSessionCache, SESSION_CACHE_KEY,
+  type HistoryCache, type HistoryViewCache,
 } from './sessionCache'
 
 type RouteName = RouteRecordName | null | undefined
@@ -67,6 +68,7 @@ interface AppState {
   settingsLoadedAt: number
   rcloneRemotesCache: RcloneRemote[] | null
   historyCache: HistoryCache | null
+  historyViewCache: HistoryViewCache | null
   historyLoadedAt: number
   historyRevision: number
   historyPageSize: number
@@ -855,6 +857,7 @@ export const useAppStore = defineStore('app', {
       rcloneRemotesCache:
         hasCache && Array.isArray(cached.rcloneRemotesCache) ? cached.rcloneRemotesCache : null,
       historyCache: hasCache && cached.historyCache ? cached.historyCache : null,
+      historyViewCache: hasCache && cached.historyViewCache ? cached.historyViewCache : null,
       historyLoadedAt: 0,
       historyRevision: 0,
       historyPageSize: readListPreference('history', HISTORY_PAGE_SIZES),
@@ -945,6 +948,9 @@ export const useAppStore = defineStore('app', {
       const size = Number(value)
       if (!HISTORY_PAGE_SIZES.includes(size)) return false
       this.historyPageSize = size
+      if (this.historyViewCache && this.historyViewCache.page_size !== size) {
+        this.historyViewCache = null
+      }
       saveListPreference('history', size)
       return true
     },
@@ -1088,6 +1094,7 @@ export const useAppStore = defineStore('app', {
       this.settingsLoadedAt = 0
       this.rcloneRemotesCache = null
       this.historyCache = null
+      this.historyViewCache = null
       this.historyLoadedAt = 0
       invalidateHistoryCaches()
       this.jobItems = {}
@@ -1536,8 +1543,28 @@ export const useAppStore = defineStore('app', {
       this.persistCache()
     },
 
+    setHistoryViewCache(data: HistoryViewCache | null) {
+      if (!data) {
+        if (this.historyViewCache === null) return
+        this.historyViewCache = null
+        this.persistCache()
+        return
+      }
+      const pageSize = Number(data.page_size || this.historyPageSize)
+      if (!data.key || pageSize !== this.historyPageSize) return
+      this.historyViewCache = {
+        key: data.key,
+        page: Math.max(1, Number(data.page || 1)),
+        total: Math.max(0, Number(data.total || 0)),
+        page_size: pageSize,
+        items: data.items || [],
+      }
+      this.persistCache()
+    },
+
     _historyChanged() {
       this.historyLoadedAt = 0
+      this.historyViewCache = null
       this.historyRevision++
       invalidateHistoryCaches()
       if (this.historyCache !== null || getInflight('history') ||

@@ -11,6 +11,7 @@ import VideoPlaybackDialog from '../src/components/VideoPlaybackDialog.vue'
 import { useCloseOnExternalScroll } from '../src/composables/useCloseOnExternalScroll'
 import { useAppStore } from '../src/stores/app'
 import { SESSION_CACHE_KEY } from '../src/stores/sessionCache'
+import { buildHistoryQueryKey } from '../src/utils/historyCache'
 import type { JobRecord, LogEntry, TargetRecord, VideoListResponse, VideoRecord } from '../src/types/api'
 import DownloadView from '../src/views/DownloadView.vue'
 import HistoryView from '../src/views/HistoryView.vue'
@@ -567,7 +568,8 @@ test('desktop paints the full initial targets page and above-the-fold jobs on fr
 
       assert.equal(renderedTargets.value.length, compact ? 8 : 24)
       assert.equal(isDeferredTargetCard(11), compact)
-      assert.equal(isDeferredTargetCard(15), true)
+      assert.equal(isDeferredTargetCard(23), compact)
+      assert.equal(isDeferredTargetCard(24), true)
       assert.equal(renderedJobs.value.length, compact ? 8 : 20)
     } finally {
       targetsApp.unmount()
@@ -632,4 +634,126 @@ test('quick-fill targets split into two interleaved rows above 4 items and depri
     app.unmount()
     store.handleUnauthorized()
   }
+})
+
+test('non-default history pages hydrate cached page items immediately and never flash empty before first load', async () => {
+  const sampleVideo: VideoRecord = {
+    viewkey: 'ph_page2_clip',
+    site: 'pornhub',
+    title: 'Sample Page Two Video',
+    uploader: 'creator_a',
+    uploader_display_name: 'Creator A',
+    target_type: 'model',
+    quality: '1080p',
+    status: 'uploaded',
+    file_size: 123456,
+    duration_seconds: 300,
+    published_at: '2026-01-01',
+    created_at: '2026-12-13T10:00:00Z',
+    downloaded_at: '2026-12-13T10:00:00Z',
+    uploaded_at: '2026-12-13T10:00:00Z',
+    upload_requested: 1,
+    video_page_url: 'https://www.pornhub.com/view_video.php?viewkey=ph_page2_clip',
+    local_path: '/tmp/secret.mp4',
+    remote_path: 'drive:/secret.mp4',
+  }
+
+  // Case 1: uncached /history?page=2 must report loadingHistory=true until first fetch resolves (no empty-state flash)
+  const piniaUncached = createPinia()
+  const storeUncached = useAppStore(piniaUncached)
+  storeUncached.authenticated = true
+  let resolveFetch!: (value: VideoListResponse) => void
+  const listSpy = vi.spyOn(api, 'listVideos').mockImplementation(
+    () => new Promise<VideoListResponse>((resolve) => { resolveFetch = resolve })
+  )
+  const routerUncached = createRouter({
+    history: createMemoryHistory(),
+    routes: [{ path: '/history', name: 'history', component: HistoryView }],
+  })
+  await routerUncached.push('/history?page=2')
+  let uncachedBindings!: Record<string, unknown>
+  const appUncached = createTestApp(keptAlive(setupOnly(HistoryView, (b) => { uncachedBindings = b }), ref(true)))
+    .use(piniaUncached)
+    .use(routerUncached)
+  appUncached.mount(node())
+  try {
+    assert.equal((uncachedBindings.loadingHistory as Ref<boolean>).value, true)
+    assert.equal((uncachedBindings.items as Ref<VideoRecord[]>).value.length, 0)
+    resolveFetch({
+      items: [sampleVideo],
+      total: 65,
+      page: 2,
+      page_size: storeUncached.historyPageSize,
+      stats: { total: 65, uploaded: 65, downloaded: 0, baseline: 0, published_7d: 0, baseline_missing_metadata: 0 },
+      facets: { sites: ['pornhub'], uploaders: ['creator_a'], uploader_labels: { creator_a: 'Creator A' }, qualities: ['1080p'] },
+    })
+    await Promise.resolve()
+    await nextTick()
+    assert.equal((uncachedBindings.loadingHistory as Ref<boolean>).value, false)
+    assert.equal((uncachedBindings.items as Ref<VideoRecord[]>).value.length, 1)
+    assert.equal(storeUncached.historyViewCache?.page, 2)
+    assert.equal(storeUncached.historyViewCache?.total, 65)
+  } finally {
+    appUncached.unmount()
+    storeUncached.handleUnauthorized()
+  }
+
+  // Case 2: cached historyViewCache hydrates page 2 synchronously on mount without empty or loading flash
+  const piniaCached = createPinia()
+  const storeCached = useAppStore(piniaCached)
+  storeCached.authenticated = true
+  storeCached.hydratedFromCache = true
+  const page2Key = buildHistoryQueryKey({
+    site: '',
+    search: '',
+    uploader: '',
+    status: '',
+    quality: '',
+    time_range: '',
+    sort_by: 'activity',
+    page: 2,
+    page_size: storeCached.historyPageSize,
+  })
+  storeCached.setHistoryViewCache({
+    key: page2Key,
+    page: 2,
+    total: 65,
+    page_size: storeCached.historyPageSize,
+    items: [sampleVideo],
+  })
+  listSpy.mockResolvedValue({
+    items: [sampleVideo],
+    total: 65,
+    page: 2,
+    page_size: storeCached.historyPageSize,
+    stats: { total: 65, uploaded: 65, downloaded: 0, baseline: 0, published_7d: 0, baseline_missing_metadata: 0 },
+    facets: { sites: ['pornhub'], uploaders: ['creator_a'], uploader_labels: { creator_a: 'Creator A' }, qualities: ['1080p'] },
+  })
+  const routerCached = createRouter({
+    history: createMemoryHistory(),
+    routes: [{ path: '/history', name: 'history', component: HistoryView }],
+  })
+  await routerCached.push('/history?page=2')
+  let cachedBindings!: Record<string, unknown>
+  const appCached = createTestApp(keptAlive(setupOnly(HistoryView, (b) => { cachedBindings = b }), ref(true)))
+    .use(piniaCached)
+    .use(routerCached)
+  appCached.mount(node())
+  try {
+    assert.equal((cachedBindings.loadingHistory as Ref<boolean>).value, false)
+    assert.equal((cachedBindings.items as Ref<VideoRecord[]>).value.length, 1)
+    assert.equal((cachedBindings.total as Ref<number>).value, 65)
+  } finally {
+    appCached.unmount()
+    storeCached.handleUnauthorized()
+  }
+})
+
+test('router afterEach skips forcing scrollTo(0) on initial load so warm reload scroll restoration stays intact', () => {
+  const routerSource = readFileSync(new URL('../src/router/index.ts', import.meta.url), 'utf8')
+  assert.match(routerSource, /if \(typeof window === 'undefined' \|\| !from\.name \|\| !to\.name \|\| to\.name === from\.name\) return/)
+  const mainSource = readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8')
+  assert.match(mainSource, /app\.mount\('#app'\)\s*restoreWarmReloadScroll\(\)/)
+  const viteSource = readFileSync(new URL('../vite.config.ts', import.meta.url), 'utf8')
+  assert.match(viteSource, /await \(window\.__PHDL_BOOT__&&window\.__PHDL_BOOT__/)
 })

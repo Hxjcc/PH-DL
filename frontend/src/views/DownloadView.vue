@@ -532,22 +532,58 @@ const quickHoverDir = ref(0) // -1 left, 0 idle, 1 right
 let quickGlideRaf = 0
 let quickGlideLastTs = 0
 let quickGlideVelocity = 0
+let quickGlidePos = 0
+let quickMaxScroll = 0
+let quickScrollEndTimer: ReturnType<typeof setTimeout> | null = null
 let quickResizeObserver: ResizeObserver | null = null
-const QUICK_GLIDE_MAX_SPEED = 240 // px/sec — smooth and easy to read while gliding
+const QUICK_GLIDE_MAX_SPEED = 260 // px/sec — smooth and easy to read while gliding
+
+function syncQuickEdges(scrollLeft: number, maxScroll: number) {
+  const canLeft = scrollLeft > 4
+  const canRight = maxScroll > 4 && scrollLeft < maxScroll - 4
+  if (quickCanScrollLeft.value !== canLeft) quickCanScrollLeft.value = canLeft
+  if (quickCanScrollRight.value !== canRight) quickCanScrollRight.value = canRight
+  if ((quickHoverDir.value < 0 && !canLeft) || (quickHoverDir.value > 0 && !canRight)) {
+    quickHoverDir.value = 0
+  }
+}
 
 function updateQuickScrollState() {
   const el = quickRailRef.value
   if (!el) {
+    quickMaxScroll = 0
     quickCanScrollLeft.value = false
     quickCanScrollRight.value = false
     return
   }
-  const maxScroll = Math.max(0, el.scrollWidth - el.clientWidth)
-  quickCanScrollLeft.value = el.scrollLeft > 4
-  quickCanScrollRight.value = maxScroll > 4 && el.scrollLeft < maxScroll - 4
-  if ((quickHoverDir.value < 0 && !quickCanScrollLeft.value) || (quickHoverDir.value > 0 && !quickCanScrollRight.value)) {
-    quickHoverDir.value = 0
+  quickMaxScroll = Math.max(0, el.scrollWidth - el.clientWidth)
+  syncQuickEdges(el.scrollLeft, quickMaxScroll)
+}
+
+function clearQuickScrollEndTimer() {
+  if (quickScrollEndTimer !== null) {
+    clearTimeout(quickScrollEndTimer)
+    quickScrollEndTimer = null
   }
+}
+
+function onQuickRailScroll() {
+  if (quickGlideRaf) return
+  const el = quickRailRef.value
+  if (!el) return
+  syncQuickEdges(el.scrollLeft, quickMaxScroll)
+  if (typeof window !== 'undefined' && !('onscrollend' in window)) {
+    clearQuickScrollEndTimer()
+    quickScrollEndTimer = setTimeout(() => {
+      quickScrollEndTimer = null
+      updateQuickScrollState()
+    }, 100)
+  }
+}
+
+function onQuickRailScrollEnd() {
+  clearQuickScrollEndTimer()
+  if (!quickGlideRaf) updateQuickScrollState()
 }
 
 const { quickScrollReady, measureQuickScroll, resetQuickScrollReady } = useQuickScrollReady(quickRailRef, updateQuickScrollState)
@@ -582,17 +618,17 @@ function stepQuickGlide(ts: number) {
 
   if (Math.abs(quickGlideVelocity) < 4 && quickHoverDir.value === 0) {
     stopQuickGlide({ immediate: true })
-    updateQuickScrollState()
+    syncQuickEdges(quickGlidePos, quickMaxScroll)
     return
   }
 
-  const maxScroll = Math.max(0, el.scrollWidth - el.clientWidth)
-  const nextLeft = Math.min(maxScroll, Math.max(0, el.scrollLeft + quickGlideVelocity * dt))
+  const nextLeft = Math.min(quickMaxScroll, Math.max(0, quickGlidePos + quickGlideVelocity * dt))
+  quickGlidePos = nextLeft
   el.scrollLeft = nextLeft
-  updateQuickScrollState()
+  syncQuickEdges(nextLeft, quickMaxScroll)
 
   const hitLeft = nextLeft <= 0 && quickGlideVelocity < 0
-  const hitRight = nextLeft >= maxScroll && quickGlideVelocity > 0
+  const hitRight = nextLeft >= quickMaxScroll && quickGlideVelocity > 0
   if (hitLeft || hitRight) {
     stopQuickGlide({ immediate: true })
     return
@@ -605,9 +641,13 @@ function startQuickGlide(dir: -1 | 1) {
   if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches) {
     return
   }
+  const el = quickRailRef.value
+  if (!el) return
   if ((dir < 0 && !quickCanScrollLeft.value) || (dir > 0 && !quickCanScrollRight.value)) return
   quickHoverDir.value = dir
   if (!quickGlideRaf) {
+    quickMaxScroll = Math.max(0, el.scrollWidth - el.clientWidth)
+    quickGlidePos = el.scrollLeft
     quickGlideLastTs = 0
     quickGlideRaf = requestAnimationFrame(stepQuickGlide)
   }
@@ -628,16 +668,10 @@ function handleQuickTargetsWheel(event: WheelEvent) {
   if (maxScroll <= 0 || (event.deltaY > 0 ? el.scrollLeft >= maxScroll : el.scrollLeft <= 0)) return
   event.preventDefault()
   stopQuickGlide({ immediate: true })
+  quickMaxScroll = maxScroll
   el.scrollLeft += event.deltaY
-  updateQuickScrollState()
+  syncQuickEdges(el.scrollLeft, maxScroll)
 }
-
-const quickRailMaskClass = computed(() => {
-  if (quickCanScrollLeft.value && quickCanScrollRight.value) return 'quick-rail-mask-both'
-  if (quickCanScrollRight.value) return 'quick-rail-mask-right'
-  if (quickCanScrollLeft.value) return 'quick-rail-mask-left'
-  return ''
-})
 
 let cancelQuickScrollMeasure: (() => void) | null = null
 
@@ -675,9 +709,11 @@ onViewDeactivated(() => {
   subsModalOpen.value = false
   cancelQuickScrollMeasure?.()
   cancelQuickScrollMeasure = null
+  clearQuickScrollEndTimer()
   if (quickRailRef.value && quickResizeObserver) {
     quickResizeObserver.unobserve(quickRailRef.value)
   }
+  quickMaxScroll = 0
   quickCanScrollLeft.value = false
   quickCanScrollRight.value = false
   resetQuickScrollReady()
@@ -687,6 +723,7 @@ onViewDeactivated(() => {
 onBeforeUnmount(() => {
   cancelQuickScrollMeasure?.()
   cancelQuickScrollMeasure = null
+  clearQuickScrollEndTimer()
   resetQuickScrollReady()
   stopQuickGlide({ immediate: true })
   quickResizeObserver?.disconnect()
@@ -1085,8 +1122,9 @@ async function handleClearTemp() {
                   <div class="quick-targets-stage">
                     <div
                       ref="quickRailRef"
-                      :class="['quick-targets-rail', quickRailMaskClass]"
-                      @scroll.passive="updateQuickScrollState"
+                      class="quick-targets-rail"
+                      @scroll.passive="onQuickRailScroll"
+                      @scrollend.passive="onQuickRailScrollEnd"
                       @wheel="handleQuickTargetsWheel"
                     >
                       <div class="quick-targets-tracks">
@@ -1098,6 +1136,7 @@ async function handleClearTemp() {
                           <Button
                             v-for="(target, colIdx) in row"
                             :key="target.id"
+                            v-memo="[target, isQuickTargetSelected(target), hasQuickAvatar(target), colIdx < QUICK_EAGER_COLS]"
                             variant="outline"
                             size="xs"
                             :aria-pressed="isQuickTargetSelected(target)"
@@ -1135,6 +1174,15 @@ async function handleClearTemp() {
                         </div>
                       </div>
                     </div>
+
+                    <span
+                      aria-hidden="true"
+                      :class="['quick-edge-fade quick-edge-fade-left', quickCanScrollLeft ? 'opacity-100' : 'opacity-0']"
+                    />
+                    <span
+                      aria-hidden="true"
+                      :class="['quick-edge-fade quick-edge-fade-right', quickCanScrollRight ? 'opacity-100' : 'opacity-0']"
+                    />
 
                     <button
                       type="button"
@@ -1725,6 +1773,7 @@ async function handleClearTemp() {
   flex: 1;
   min-width: 0;
   align-items: center;
+  contain: layout style;
 }
 
 .quick-targets-rail {
@@ -1734,6 +1783,8 @@ async function handleClearTemp() {
   overflow-x: auto;
   overflow-y: hidden;
   padding: 2px 0;
+  contain: layout style paint;
+  will-change: scroll-position;
   scrollbar-width: none;
   -ms-overflow-style: none;
 }
@@ -1762,19 +1813,24 @@ async function handleClearTemp() {
   display: none;
 }
 
-.quick-rail-mask-right {
-  -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 46px), transparent 100%);
-  mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 46px), transparent 100%);
+.quick-edge-fade {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 4;
+  width: 46px;
+  pointer-events: none;
+  transition: opacity 180ms ease;
 }
 
-.quick-rail-mask-left {
-  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 46px, #000 100%);
-  mask-image: linear-gradient(to right, transparent 0, #000 46px, #000 100%);
+.quick-edge-fade-left {
+  left: 0;
+  background: linear-gradient(to right, var(--card) 22%, transparent 100%);
 }
 
-.quick-rail-mask-both {
-  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 46px, #000 calc(100% - 46px), transparent 100%);
-  mask-image: linear-gradient(to right, transparent 0, #000 46px, #000 calc(100% - 46px), transparent 100%);
+.quick-edge-fade-right {
+  right: 0;
+  background: linear-gradient(to left, var(--card) 22%, transparent 100%);
 }
 
 .quick-edge-trigger {
@@ -1815,10 +1871,6 @@ async function handleClearTemp() {
   pointer-events: none;
 }
 
-.quick-edge-hidden .quick-edge-pill {
-  backdrop-filter: none;
-}
-
 .quick-edge-pill {
   display: inline-flex;
   align-items: center;
@@ -1827,8 +1879,7 @@ async function handleClearTemp() {
   height: 26px;
   border-radius: 9999px;
   border: 1px solid var(--border);
-  background: color-mix(in srgb, var(--card) 86%, transparent);
-  backdrop-filter: blur(8px);
+  background: var(--card);
   color: var(--muted-foreground);
   box-shadow: 0 2px 8px -2px rgba(9, 9, 11, 0.12);
   transition:
@@ -1848,12 +1899,14 @@ async function handleClearTemp() {
   box-shadow: 0 4px 12px -3px rgba(9, 9, 11, 0.18);
 }
 
-.quick-edge-gliding .quick-edge-chevron-right {
-  animation: quick-nudge-right 750ms ease-in-out infinite;
-}
+@media (prefers-reduced-motion: no-preference) {
+  .quick-edge-gliding .quick-edge-chevron-right {
+    animation: quick-nudge-right 750ms ease-in-out infinite;
+  }
 
-.quick-edge-gliding .quick-edge-chevron-left {
-  animation: quick-nudge-left 750ms ease-in-out infinite;
+  .quick-edge-gliding .quick-edge-chevron-left {
+    animation: quick-nudge-left 750ms ease-in-out infinite;
+  }
 }
 
 @keyframes quick-nudge-right {
@@ -1864,13 +1917,6 @@ async function handleClearTemp() {
 @keyframes quick-nudge-left {
   0%, 100% { transform: translateX(0); }
   50% { transform: translateX(-2.5px); }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .quick-edge-gliding .quick-edge-chevron-right,
-  .quick-edge-gliding .quick-edge-chevron-left {
-    animation: none;
-  }
 }
 
 .url-source {
@@ -2300,19 +2346,8 @@ async function handleClearTemp() {
     display: none;
   }
 
-  .quick-rail-mask-right {
-    -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 22px), transparent 100%);
-    mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 22px), transparent 100%);
-  }
-
-  .quick-rail-mask-left {
-    -webkit-mask-image: linear-gradient(to right, transparent 0, #000 22px, #000 100%);
-    mask-image: linear-gradient(to right, transparent 0, #000 22px, #000 100%);
-  }
-
-  .quick-rail-mask-both {
-    -webkit-mask-image: linear-gradient(to right, transparent 0, #000 22px, #000 calc(100% - 22px), transparent 100%);
-    mask-image: linear-gradient(to right, transparent 0, #000 22px, #000 calc(100% - 22px), transparent 100%);
+  .quick-edge-fade {
+    width: 24px;
   }
 }
 
