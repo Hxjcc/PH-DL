@@ -65,7 +65,7 @@ function smartBootAssets(): Plugin {
           if (item.type === 'asset') {
             if (/^assets\/fonts-[^/]+\.css$/.test(item.fileName)) {
               fontsCss = `/${item.fileName}`
-            } else if (/^assets\/(?:inter-(?:latin|cyrillic)-wght-normal|noto-sans-sc-11[89]-wght-normal)-[^/]+\.woff2$/.test(item.fileName)) {
+            } else if (/^assets\/(?:inter-(?:latin|cyrillic)-wght-normal|noto-sans-sc-11[789]-wght-normal)-[^/]+\.woff2$/.test(item.fileName)) {
               warmFonts.push(`/${item.fileName}`)
             }
           } else if (item.type === 'chunk' && item.name in ROUTE_CHUNK_PATHS) {

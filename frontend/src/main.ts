@@ -240,10 +240,15 @@ export function boot(preloadedRoute?: PreloadedRoute): Promise<void> {
 
   function warmExtraFontScripts() {
     if (preferNativeSystemFonts || typeof document === 'undefined' || !('fonts' in document)) return
-    // Preload non-ASCII Inter Variable subsets (Cyrillic, Latin-Ext, Greek, Vietnamese) during idle
-    // so switching to /history or /jobs with multilingual video titles never triggers a font swap.
+    // Preload non-ASCII Inter Variable subsets and common CJK UI slices during idle
+    // so switching to /history or /jobs never triggers a font swap on titles or table headers.
     void waitForFontsStylesheet()
-      .then(() => document.fonts.load('400 14px "Inter Variable"', 'A\u0100\u0410\u0460\u03A9\u1EBF'))
+      .then(() =>
+        Promise.allSettled([
+          document.fonts.load('400 14px "Inter Variable"', 'A\u0100\u0410\u0460\u03A9\u1EBF'),
+          document.fonts.load('500 14px "Noto Sans SC Variable"', '视频标题上传者画质大小状态记录时间操作历史筛选暂匹补'),
+        ]),
+      )
       .catch(() => {})
   }
 
@@ -307,7 +312,7 @@ export function boot(preloadedRoute?: PreloadedRoute): Promise<void> {
   // Warm F5 path: entry CSS, fonts.css, route CSS, and the matched route component are already
   // loaded under blocking="render". Awaiting this promise from the inline blocking="render" module
   // keeps Chromium Paint Holding active until #app is mounted and scrolled to its saved position.
-  const finishWarmMount = () => {
+  const finishWarmMount = async () => {
     dismissBootSplash(false)
     const route = router.currentRoute.value
     if (store.authenticated && !route.meta.public) {
@@ -320,6 +325,7 @@ export function boot(preloadedRoute?: PreloadedRoute): Promise<void> {
       }
     }
     app.mount('#app')
+    await nextTick()
     restoreWarmReloadScroll()
     scheduleDeferredWarmup()
   }

@@ -1460,7 +1460,7 @@ onViewDeactivated(() => {
 
         <!-- Desktop DataTable (>= md) -->
         <div v-else class="overflow-x-auto">
-          <table class="w-full min-w-[1060px] text-left text-sm">
+          <table class="w-full min-w-[1140px] table-fixed text-left text-sm">
             <thead>
               <tr class="border-b border-border bg-surface-subtle text-xs font-medium text-muted-foreground whitespace-nowrap">
                 <th class="h-11 pl-5 pr-2 w-12">
@@ -1472,12 +1472,12 @@ onViewDeactivated(() => {
                   />
                 </th>
                 <th class="h-11 px-5">视频标题 / Viewkey</th>
-                <th class="h-11 px-5 w-40">上传者</th>
-                <th class="h-11 px-5 w-24">画质</th>
-                <th class="h-11 px-5 w-28">大小</th>
-                <th class="h-11 px-5 w-32">状态</th>
+                <th class="h-11 px-5 w-44">上传者</th>
+                <th class="h-11 px-5 w-[104px]">画质</th>
+                <th class="h-11 px-5 w-32">大小</th>
+                <th class="h-11 px-5 w-36">状态</th>
                 <th class="h-11 px-5 w-44">记录时间</th>
-                <th class="h-11 px-5 w-40">操作</th>
+                <th class="h-11 px-5 w-44">操作</th>
               </tr>
             </thead>
             <tbody :class="['divide-y divide-border transition-opacity duration-150', fetching ? 'opacity-65' : '']">
@@ -1524,11 +1524,11 @@ onViewDeactivated(() => {
                     </svg>
                   </button>
                 </td>
-                <td class="px-5 py-3.5 max-w-0 w-full">
+                <td class="px-5 py-3.5">
                   <div class="font-medium text-foreground truncate" :title="v.title">
                     {{ v.title || v.viewkey }}
                   </div>
-                  <div class="flex items-center gap-1.5 text-[11px] font-mono text-muted-foreground mt-0.5 tabular-nums">
+                  <div class="flex items-center gap-1.5 text-[11px] font-mono text-muted-foreground mt-0.5 tabular-nums truncate">
                     <SiteBadge :site="v.site" size="xs" />
                     <span>{{ v.viewkey }}</span>
                     <template v-if="formatPublishedDate(v.published_at)">
@@ -1542,7 +1542,7 @@ onViewDeactivated(() => {
                   </div>
                 </td>
                 <td class="px-5 py-3.5 text-xs text-foreground/80 whitespace-nowrap">
-                  <div class="truncate max-w-[140px]" :title="v.uploader_display_name || v.uploader">
+                  <div class="truncate" :title="v.uploader_display_name || v.uploader">
                     {{ v.uploader_display_name || v.uploader || '—' }}
                   </div>
                 </td>

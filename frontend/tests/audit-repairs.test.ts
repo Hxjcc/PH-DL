@@ -2,10 +2,13 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { afterEach, test, vi } from 'vitest'
 import { createPinia } from 'pinia'
+import * as Vue from 'vue'
 import { createRenderer, defineComponent, h, KeepAlive, nextTick, ref, ssrContextKey, type Component, type ComponentOptions, type Ref } from 'vue'
+import { compileScript, compileTemplate, parse as parseSfc } from 'vue/compiler-sfc'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { api } from '../src/api/client'
 import JobCard from '../src/components/JobCard.vue'
+import Button from '../src/components/ui/Button.vue'
 import Select from '../src/components/ui/Select.vue'
 import VideoPlaybackDialog from '../src/components/VideoPlaybackDialog.vue'
 import { useCloseOnExternalScroll } from '../src/composables/useCloseOnExternalScroll'
@@ -753,7 +756,119 @@ test('router afterEach skips forcing scrollTo(0) on initial load so warm reload 
   const routerSource = readFileSync(new URL('../src/router/index.ts', import.meta.url), 'utf8')
   assert.match(routerSource, /if \(typeof window === 'undefined' \|\| !from\.name \|\| !to\.name \|\| to\.name === from\.name\) return/)
   const mainSource = readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8')
-  assert.match(mainSource, /app\.mount\('#app'\)\s*restoreWarmReloadScroll\(\)/)
+  assert.match(mainSource, /app\.mount\('#app'\)\s*await nextTick\(\)\s*restoreWarmReloadScroll\(\)/)
   const viteSource = readFileSync(new URL('../vite.config.ts', import.meta.url), 'utf8')
   assert.match(viteSource, /await \(window\.__PHDL_BOOT__&&window\.__PHDL_BOOT__/)
+})
+
+test('Button re-renders dynamic v-for and reactive slot counts when parent data or site changes', async () => {
+  interface TestNode {
+    type: string
+    text: string
+    parent: TestNode | null
+    children: TestNode[]
+  }
+  const textOf = (el: TestNode): string => el.type === '#text' ? el.text : el.children.map(textOf).join('')
+  const domRenderer = createRenderer<TestNode, TestNode>({
+    patchProp() {},
+    insert(child, parent, anchor) {
+      if (child.parent) {
+        const oldIdx = child.parent.children.indexOf(child)
+        if (oldIdx >= 0) child.parent.children.splice(oldIdx, 1)
+      }
+      child.parent = parent
+      const idx = anchor ? parent.children.indexOf(anchor) : -1
+      if (idx >= 0) parent.children.splice(idx, 0, child)
+      else parent.children.push(child)
+    },
+    remove(child) {
+      if (!child.parent) return
+      const idx = child.parent.children.indexOf(child)
+      if (idx >= 0) child.parent.children.splice(idx, 1)
+      child.parent = null
+    },
+    createElement(type) { return { type, text: '', parent: null, children: [] } },
+    createText(text) { return { type: '#text', text, parent: null, children: [] } },
+    createComment() { return { type: '#comment', text: '', parent: null, children: [] } },
+    setText(el, text) { el.text = text },
+    setElementText(el, text) {
+      el.children = [{ type: '#text', text, parent: el, children: [] }]
+    },
+    parentNode(el) { return el.parent },
+    nextSibling(el) {
+      if (!el.parent) return null
+      const idx = el.parent.children.indexOf(el)
+      return idx >= 0 && idx + 1 < el.parent.children.length ? el.parent.children[idx + 1] : null
+    },
+  })
+
+  const buttonPath = new URL('../src/components/ui/Button.vue', import.meta.url)
+  const { descriptor } = parseSfc(readFileSync(buttonPath, 'utf8'), { filename: 'Button.vue' })
+  const scriptCompiled = compileScript(descriptor, { id: 'button-test' })
+  const compiled = compileTemplate({
+    id: 'button-test',
+    filename: 'Button.vue',
+    source: descriptor.template?.content || '',
+    compilerOptions: {
+      mode: 'function',
+      prefixIdentifiers: true,
+      bindingMetadata: scriptCompiled.bindings,
+    },
+  })
+  const clientRender = new Function('Vue', compiled.code)(Vue) as ComponentOptions['render']
+  const ClientButton: Component = {
+    ...(Button as ComponentOptions),
+    render: clientRender,
+  }
+
+  const pills = ref([
+    { value: 'all', label: '全部', count: 0 },
+    { value: 'untracked', label: '未追更', count: 0 },
+    { value: 'tracked', label: '已追更', count: 0 },
+  ])
+  const standaloneCount = ref(0)
+  const Host = defineComponent({
+    setup() {
+      return () => h('div', [
+        ...pills.value.map((pill) =>
+          h(ClientButton, { key: pill.value, variant: 'outline', size: 'xs' }, {
+            default: () => [
+              h('span', pill.label),
+              h('span', { class: 'font-mono text-[10px]' }, String(pill.count)),
+            ],
+          }),
+        ),
+        h(ClientButton, { variant: 'outline', size: 'sm' }, {
+          default: () => `补全 ${standaloneCount.value}`,
+        }),
+      ])
+    },
+  })
+
+  const root: TestNode = { type: 'root', text: '', parent: null, children: [] }
+  const app = domRenderer.createApp(Host)
+  app.provide(ssrContextKey, { modules: new Set() })
+  app.mount(root)
+  try {
+    assert.equal(textOf(root), '全部0未追更0已追更0补全 0')
+
+    pills.value = [
+      { value: 'all', label: '全部', count: 224 },
+      { value: 'untracked', label: '未追更', count: 4 },
+      { value: 'tracked', label: '已追更', count: 220 },
+    ]
+    standaloneCount.value = 10
+    await nextTick()
+    assert.equal(textOf(root), '全部224未追更4已追更220补全 10')
+
+    pills.value = [
+      { value: 'all', label: '全部', count: 18 },
+      { value: 'untracked', label: '未追更', count: 2 },
+      { value: 'tracked', label: '已追更', count: 16 },
+    ]
+    await nextTick()
+    assert.equal(textOf(root), '全部18未追更2已追更16补全 10')
+  } finally {
+    app.unmount()
+  }
 })

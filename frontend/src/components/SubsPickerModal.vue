@@ -233,6 +233,7 @@ function switchSite(nextSite: SiteKey) {
   typeFilter.value = 'all'
   trackFilter.value = 'all'
   fetchedAt.value = 0
+  fromCache.value = false
   sourceUser.value = defaultSource.value
   loadSubs()
 }

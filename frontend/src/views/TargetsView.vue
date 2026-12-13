@@ -1549,16 +1549,16 @@ async function handleDelete(t: TargetRecord) {
 
         <!-- Desktop Table (>= md) -->
         <div class="hidden md:block overflow-x-auto">
-          <table class="w-full min-w-[720px] text-left text-sm">
+          <table class="w-full min-w-[960px] table-fixed text-left text-sm">
             <thead>
               <tr class="border-b border-border bg-surface-subtle text-xs font-medium text-muted-foreground whitespace-nowrap">
                 <th class="h-11 px-5 w-20">状态</th>
                 <th class="h-11 px-5">目标用户名</th>
-                <th class="h-11 px-5 w-28">类型</th>
+                <th class="h-11 px-5 w-36">类型</th>
                 <th class="h-11 px-5 w-28">视频数</th>
                 <th class="h-11 px-5 w-44">上次检查</th>
                 <th class="h-11 px-5 w-32">今日新增</th>
-                <th class="h-11 px-5 w-36 text-right">操作</th>
+                <th class="h-11 px-5 w-52 text-right">操作</th>
               </tr>
             </thead>
             <tbody class="divide-y divide-border">

@@ -685,7 +685,11 @@ function scheduleQuickScrollMeasure() {
 
 watch(
   () => quickTargets.value.length,
-  () => { if (isRouteActive.value) scheduleQuickScrollMeasure() },
+  () => {
+    if (!isRouteActive.value) return
+    if (quickRailRef.value) measureQuickScroll()
+    else scheduleQuickScrollMeasure()
+  },
   { flush: 'post' },
 )
 
@@ -701,7 +705,9 @@ onMounted(() => {
 watch(quickRailRef, (el, prev) => {
   if (prev && quickResizeObserver) quickResizeObserver.unobserve(prev)
   if (el && quickResizeObserver) quickResizeObserver.observe(el)
-  if (isRouteActive.value) scheduleQuickScrollMeasure()
+  if (!isRouteActive.value) return
+  if (el) measureQuickScroll()
+  else scheduleQuickScrollMeasure()
 }, { flush: 'post' })
 
 onViewDeactivated(() => {
@@ -714,8 +720,6 @@ onViewDeactivated(() => {
     quickResizeObserver.unobserve(quickRailRef.value)
   }
   quickMaxScroll = 0
-  quickCanScrollLeft.value = false
-  quickCanScrollRight.value = false
   resetQuickScrollReady()
   stopQuickGlide({ immediate: true })
 })
@@ -737,7 +741,8 @@ onViewActivated(async () => {
   if (quickRailRef.value && quickResizeObserver) {
     quickResizeObserver.observe(quickRailRef.value)
   }
-  scheduleQuickScrollMeasure()
+  if (quickRailRef.value) measureQuickScroll()
+  else scheduleQuickScrollMeasure()
   if (!activatedOnce) {
     activatedOnce = true
     if (store.hydratedFromCache) return
@@ -1177,11 +1182,19 @@ async function handleClearTemp() {
 
                     <span
                       aria-hidden="true"
-                      :class="['quick-edge-fade quick-edge-fade-left', quickCanScrollLeft ? 'opacity-100' : 'opacity-0']"
+                      :class="[
+                        'quick-edge-fade quick-edge-fade-left',
+                        { 'quick-edge-animated': quickScrollReady },
+                        quickCanScrollLeft ? 'opacity-100' : 'opacity-0',
+                      ]"
                     />
                     <span
                       aria-hidden="true"
-                      :class="['quick-edge-fade quick-edge-fade-right', quickCanScrollRight ? 'opacity-100' : 'opacity-0']"
+                      :class="[
+                        'quick-edge-fade quick-edge-fade-right',
+                        { 'quick-edge-animated': quickScrollReady },
+                        quickCanScrollRight ? 'opacity-100' : 'opacity-0',
+                      ]"
                     />
 
                     <button
@@ -1820,6 +1833,9 @@ async function handleClearTemp() {
   z-index: 4;
   width: 46px;
   pointer-events: none;
+}
+
+.quick-edge-fade.quick-edge-animated {
   transition: opacity 180ms ease;
 }
 

@@ -107,9 +107,13 @@ function normalizeButtonNodes(nodes: VNode[]): VNode[] {
   return out
 }
 
-function ButtonContent() {
+function normalizeDefaultSlot(): VNode[] {
   const raw = slots.default?.()
-  return raw ? normalizeButtonNodes(raw) : null
+  return raw ? normalizeButtonNodes(raw) : []
+}
+
+function RenderButtonNodes(nodeProps: { nodes: VNode[] }) {
+  return nodeProps.nodes
 }
 </script>
 
@@ -133,6 +137,6 @@ function ButtonContent() {
         backgroundColor: isDarkSurface ? 'rgba(128, 128, 128, 0.28)' : 'rgba(128, 128, 128, 0.14)',
       }"
     />
-    <ButtonContent />
+    <RenderButtonNodes :nodes="normalizeDefaultSlot()" />
   </component>
 </template>
