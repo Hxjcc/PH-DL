@@ -11,9 +11,10 @@ import VideoPlaybackDialog from '../src/components/VideoPlaybackDialog.vue'
 import { useCloseOnExternalScroll } from '../src/composables/useCloseOnExternalScroll'
 import { useAppStore } from '../src/stores/app'
 import { SESSION_CACHE_KEY } from '../src/stores/sessionCache'
-import type { JobRecord, LogEntry, VideoListResponse, VideoRecord } from '../src/types/api'
+import type { JobRecord, LogEntry, TargetRecord, VideoListResponse, VideoRecord } from '../src/types/api'
 import DownloadView from '../src/views/DownloadView.vue'
 import HistoryView from '../src/views/HistoryView.vue'
+import JobsView from '../src/views/JobsView.vue'
 import LogsView from '../src/views/LogsView.vue'
 import TargetsView from '../src/views/TargetsView.vue'
 import { makeJob, makeJobItem } from './fixtures'
@@ -496,5 +497,139 @@ test('select virtualizes large option lists, centers the active item on open, an
     assert.doesNotMatch(source, /SelectContent/)
   } finally {
     app.unmount()
+  }
+})
+
+test('desktop paints the full initial targets page and above-the-fold jobs on frame 0 while compact mobile keeps 8-card slicing', async () => {
+  const targets: TargetRecord[] = Array.from({ length: 24 }, (_, idx) => ({
+    id: idx + 1,
+    site: 'pornhub',
+    username: `creator_${idx + 1}`,
+    display_name: `Creator ${idx + 1}`,
+    target_type: 'model',
+    enabled: true,
+    avatar_url: '',
+    preferred_quality: '',
+    last_checked_at: '',
+    last_error: '',
+    last_new_count: 0,
+    today_new_count: 0,
+    video_total_count: 10,
+    video_saved_count: 10,
+    video_baseline_count: 0,
+    created_at: '2026-12-01T00:00:00Z',
+  }))
+  const jobs: JobRecord[] = Array.from({ length: 20 }, (_, idx) => makeJob(idx + 1, 'completed', {}))
+
+  for (const compact of [false, true]) {
+    vi.stubGlobal('requestAnimationFrame', () => 1)
+    vi.stubGlobal('cancelAnimationFrame', () => {})
+    vi.stubGlobal('window', {
+      matchMedia: (query: string) => ({ matches: compact && query.includes('max-width: 767px') }),
+      setTimeout,
+      clearTimeout,
+    })
+
+    const pinia = createPinia()
+    const store = useAppStore(pinia)
+    store.authenticated = true
+    store.hydratedFromCache = true
+    store.setTargetsCache(targets)
+    store.jobs = jobs
+    store.jobsLoaded = true
+
+    const targetsRouter = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/targets', name: 'targets', component: TargetsView }],
+    })
+    await targetsRouter.push('/targets')
+    let targetBindings!: Record<string, unknown>
+    const targetsApp = createTestApp(setupOnly(TargetsView, (b) => { targetBindings = b }))
+      .use(pinia)
+      .use(targetsRouter)
+    targetsApp.mount(node())
+
+    const jobsRouter = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/jobs', name: 'jobs', component: JobsView }],
+    })
+    await jobsRouter.push('/jobs')
+    let jobBindings!: Record<string, unknown>
+    const jobsApp = createTestApp(setupOnly(JobsView, (b) => { jobBindings = b }))
+      .use(pinia)
+      .use(jobsRouter)
+    jobsApp.mount(node())
+
+    try {
+      const renderedTargets = targetBindings.renderedTargets as Ref<TargetRecord[]>
+      const isDeferredTargetCard = targetBindings.isDeferredTargetCard as (idx: number) => boolean
+      const renderedJobs = jobBindings.renderedJobs as Ref<JobRecord[]>
+
+      assert.equal(renderedTargets.value.length, compact ? 8 : 24)
+      assert.equal(isDeferredTargetCard(11), compact)
+      assert.equal(isDeferredTargetCard(15), true)
+      assert.equal(renderedJobs.value.length, compact ? 8 : 20)
+    } finally {
+      targetsApp.unmount()
+      jobsApp.unmount()
+      store.handleUnauthorized()
+    }
+  }
+})
+
+test('quick-fill targets split into two interleaved rows above 4 items and deprioritize off-screen avatars', async () => {
+  const makeTarget = (idx: number): TargetRecord => ({
+    id: idx + 1,
+    site: 'pornhub',
+    username: `creator_${idx + 1}`,
+    display_name: `Creator ${idx + 1}`,
+    target_type: 'model',
+    enabled: true,
+    avatar_url: `https://example.test/a/${idx + 1}.jpg`,
+    preferred_quality: '',
+    last_checked_at: '',
+    last_error: '',
+    last_new_count: 0,
+    today_new_count: 0,
+    video_total_count: 5,
+    video_saved_count: 5,
+    video_baseline_count: 0,
+    created_at: '2026-12-01T00:00:00Z',
+  })
+
+  const pinia = createPinia()
+  const store = useAppStore(pinia)
+  store.authenticated = true
+  store.hydratedFromCache = true
+  store.setTargetsCache(Array.from({ length: 4 }, (_, i) => makeTarget(i)))
+
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [{ path: '/', name: 'downloads', component: DownloadView }],
+  })
+  await router.push('/')
+  let bindings!: Record<string, unknown>
+  const app = createTestApp(setupOnly(DownloadView, (b) => { bindings = b }))
+    .use(pinia)
+    .use(router)
+  app.mount(node())
+
+  try {
+    const rows = bindings.quickTargetRows as Ref<TargetRecord[][]>
+    assert.equal(rows.value.length, 1)
+    assert.equal(rows.value[0].length, 4)
+
+    store.setTargetsCache(Array.from({ length: 7 }, (_, i) => makeTarget(i)))
+    await nextTick()
+    assert.equal(rows.value.length, 2)
+    assert.deepEqual(rows.value[0].map((t) => t.id), [1, 3, 5, 7])
+    assert.deepEqual(rows.value[1].map((t) => t.id), [2, 4, 6])
+
+    const source = readFileSync(new URL('../src/views/DownloadView.vue', import.meta.url), 'utf8')
+    assert.match(source, /:loading="colIdx < QUICK_EAGER_COLS \? 'eager' : 'lazy'"/)
+    assert.match(source, /:fetchpriority="colIdx < QUICK_EAGER_COLS \? undefined : 'low'"/)
+  } finally {
+    app.unmount()
+    store.handleUnauthorized()
   }
 })

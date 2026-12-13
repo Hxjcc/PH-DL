@@ -39,7 +39,7 @@ import {
   readListPreference,
   saveListPreference,
 } from '../utils/listPreferences'
-import { scheduleAfterPaint } from '../utils/afterPaint'
+import { isCompactViewport, scheduleAfterPaint } from '../utils/afterPaint'
 import Card from '../components/ui/Card.vue'
 import Button from '../components/ui/Button.vue'
 import Badge from '../components/ui/Badge.vue'
@@ -461,7 +461,8 @@ const totalPages = computed(() => {
   return Math.max(1, Math.ceil(filteredTargets.value.length / pageSize.value))
 })
 
-const INITIAL_RENDER_TARGETS = 8
+const INITIAL_RENDER_TARGETS = isCompactViewport() ? 8 : 24
+const DEFERRED_TARGET_CARD_INDEX = isCompactViewport() ? 6 : 15
 const renderAllTargets = ref(typeof requestAnimationFrame !== 'function')
 let cancelTargetsHydrate: (() => void) | null = null
 const activeDeleteTargetId = ref<number | null>(null)
@@ -640,7 +641,7 @@ function warmTargetPageAvatars(page: number) {
 }
 
 function isDeferredTargetCard(idx: number) {
-  return idx >= 6
+  return idx >= DEFERRED_TARGET_CARD_INDEX
 }
 
 watch(

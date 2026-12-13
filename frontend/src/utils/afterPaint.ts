@@ -1,4 +1,19 @@
 /**
+ * Whether the current viewport is below the `md` (768px) desktop breakpoint.
+ *
+ * Used to size initial progressive-render slices and `content-visibility: auto`
+ * thresholds so wide desktop screens paint the entire above-the-fold grid on frame 0
+ * (avoiding reload flashes where off-slice cards and the pagination footer pop in a
+ * frame later), while narrow mobile screens stay fast on single-column lists.
+ */
+export function isCompactViewport(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    return false
+  }
+  return window.matchMedia('(max-width: 767px)').matches
+}
+
+/**
  * Schedule work right after the browser paints the current frame.
  *
  * A single `requestAnimationFrame` fires before paint and can delay the visible frame;

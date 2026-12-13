@@ -86,7 +86,7 @@ const deleteLocalBatch = ref(false)
 const activeDeleteKey = ref('')
 const deletePopoverDefaultOpen = ref(false)
 const items = shallowRef(cached && initialIsDefault ? [...cached.items] : [])
-const INITIAL_MOBILE_ITEMS = 6
+const INITIAL_MOBILE_ITEMS = 8
 const renderAllMobileItems = ref(typeof requestAnimationFrame !== 'function')
 let cancelMobileHydrate: (() => void) | null = null
 
@@ -1271,7 +1271,7 @@ onViewDeactivated(() => {
             <div
               v-for="(v, idx) in renderedMobileItems"
               :key="`m-${v.viewkey}`"
-              :class="['px-3.5 py-3 space-y-2', idx >= 4 && 'cv-deferred-history-card']"
+              :class="['px-3.5 py-3 space-y-2', idx >= 6 && 'cv-deferred-history-card']"
             >
               <div class="flex items-start gap-2.5">
                 <button

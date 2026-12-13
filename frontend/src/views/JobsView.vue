@@ -23,7 +23,7 @@ import ConfirmPopover from '../components/ui/ConfirmPopover.vue'
 import JobCard from '../components/JobCard.vue'
 import Select from '../components/ui/Select.vue'
 import { JOB_LIMITS } from '../utils/listPreferences'
-import { scheduleAfterPaint } from '../utils/afterPaint'
+import { isCompactViewport, scheduleAfterPaint } from '../utils/afterPaint'
 
 const store = useAppStore()
 const route = useRoute()
@@ -62,7 +62,8 @@ const categoryPills = computed(() => {
   return pills
 })
 
-const INITIAL_RENDER_JOBS = 8
+const INITIAL_RENDER_JOBS = isCompactViewport() ? 8 : 20
+const DEFERRED_JOB_CARD_INDEX = isCompactViewport() ? 8 : 16
 const renderAllJobs = ref(typeof requestAnimationFrame !== 'function')
 let cancelRenderJobs: (() => void) | null = null
 
@@ -440,7 +441,7 @@ onBeforeUnmount(() => {
           :id="`job-${job.id}`"
           :key="job.id"
           v-memo="[job, job.id === runningJobId, job.id === focusedJobId, selectedJobIds.has(job.id), isRouteActive]"
-          :class="[idx >= 8 && job.id !== runningJobId && 'cv-deferred-job-card']"
+          :class="[idx >= DEFERRED_JOB_CARD_INDEX && job.id !== runningJobId && 'cv-deferred-job-card']"
           :job="job"
           :default-expanded="job.id === runningJobId || job.id === focusedJobId"
           :focused="job.id === focusedJobId"

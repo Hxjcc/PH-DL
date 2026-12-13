@@ -392,9 +392,54 @@ const recentJobCards = computed(() => {
   cachedRecentJobCards = next
   return next
 })
+const QUICK_EAGER_COLS = 8
+
+const vSoftAvatarCleanups = new WeakMap<HTMLImageElement, () => void>()
+
+const vSoftAvatar = {
+  mounted(el: HTMLImageElement) {
+    if (el.complete && el.naturalWidth > 0) return
+    if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches) {
+      return
+    }
+    el.style.opacity = '0'
+    el.style.transition = 'opacity 180ms ease-out'
+    const reveal = () => {
+      el.style.opacity = '1'
+      vSoftAvatarCleanups.delete(el)
+    }
+    el.addEventListener('load', reveal, { once: true })
+    el.addEventListener('error', reveal, { once: true })
+    vSoftAvatarCleanups.set(el, () => {
+      el.removeEventListener('load', reveal)
+      el.removeEventListener('error', reveal)
+    })
+  },
+  beforeUnmount(el: HTMLImageElement) {
+    vSoftAvatarCleanups.get(el)?.()
+    vSoftAvatarCleanups.delete(el)
+  },
+}
+
 const quickTargets = computed(() =>
   (store.targetsCache || []).filter((target) => target.enabled)
 )
+const quickTargetRows = computed<TargetRecord[][]>(() => {
+  const list = quickTargets.value
+  if (list.length === 0) return []
+  if (list.length <= 4) return [list]
+  const top: TargetRecord[] = []
+  const bottom: TargetRecord[] = []
+  for (let i = 0; i < list.length; i += 1) {
+    if (i % 2 === 0) top.push(list[i])
+    else bottom.push(list[i])
+  }
+  return [top, bottom]
+})
+
+function hasQuickAvatar(target: TargetRecord) {
+  return Boolean(target.avatar_url && !brokenRecentAvatars.value.has(target.avatar_url))
+}
 const quickTargetsByName = computed(() => {
   const map = new Map<string, TargetRecord>()
   for (const t of quickTargets.value) {
@@ -1036,7 +1081,7 @@ async function handleClearTemp() {
                 </div>
 
                 <div v-if="quickTargets.length > 0" class="quick-targets">
-                  <span class="text-[11px] text-muted-foreground shrink-0">快速填入</span>
+                  <span class="quick-targets-label text-[11px] text-muted-foreground shrink-0">快速填入</span>
                   <div class="quick-targets-stage">
                     <div
                       ref="quickRailRef"
@@ -1044,37 +1089,51 @@ async function handleClearTemp() {
                       @scroll.passive="updateQuickScrollState"
                       @wheel="handleQuickTargetsWheel"
                     >
-                      <Button
-                        v-for="target in quickTargets"
-                        :key="target.id"
-                        variant="outline"
-                        size="xs"
-                        :aria-pressed="isQuickTargetSelected(target)"
-                        :title="isQuickTargetSelected(target) ? `点击取消选择 ${targetName(target)}` : `点击加入 ${targetName(target)}（可多选）`"
-                        :class="[
-                          'h-7 sm:h-[26px] shrink-0 gap-1.5 rounded-full px-2.5 sm:px-2 text-[11px] shadow-none hover:shadow-none',
-                          isQuickTargetSelected(target)
-                            ? 'border-brand/40 bg-brand/10 text-brand hover:border-brand/40 hover:bg-brand/10'
-                            : 'border-border text-muted-foreground hover:text-foreground',
-                        ]"
-                        @click="fillQuickTarget(target)"
-                      >
-                        <span class="relative w-4 h-4 rounded-full overflow-hidden bg-secondary flex items-center justify-center text-[9px] shrink-0">
-                          <span>{{ targetName(target).slice(0, 1).toUpperCase() }}</span>
-                          <img
-                            v-if="target.avatar_url && !brokenRecentAvatars.has(target.avatar_url)"
-                            :src="target.avatar_url"
-                            alt=""
-                            aria-hidden="true"
-                            class="absolute inset-0 w-full h-full object-cover"
-                            decoding="async"
-                            referrerpolicy="no-referrer"
-                            @error="markRecentAvatarBroken(target.avatar_url)"
-                          />
-                        </span>
-                        <span class="max-w-24 truncate">{{ targetName(target) }}</span>
-                        <SiteBadge :site="target.site" size="xs" />
-                      </Button>
+                      <div class="quick-targets-tracks">
+                        <div
+                          v-for="(row, rowIdx) in quickTargetRows"
+                          :key="rowIdx"
+                          class="quick-targets-row"
+                        >
+                          <Button
+                            v-for="(target, colIdx) in row"
+                            :key="target.id"
+                            variant="outline"
+                            size="xs"
+                            :aria-pressed="isQuickTargetSelected(target)"
+                            :title="isQuickTargetSelected(target) ? `点击取消选择 ${targetName(target)}` : `点击加入 ${targetName(target)}（可多选）`"
+                            :class="[
+                              'quick-target-pill h-7 sm:h-[26px] shrink-0 gap-1.5 rounded-full px-2.5 sm:px-2 text-[11px] shadow-none hover:shadow-none',
+                              isQuickTargetSelected(target)
+                                ? 'border-brand/40 bg-brand/10 text-brand hover:border-brand/40 hover:bg-brand/10'
+                                : 'border-border text-muted-foreground hover:text-foreground',
+                            ]"
+                            @click="fillQuickTarget(target)"
+                          >
+                            <span class="relative w-4 h-4 rounded-full overflow-hidden bg-secondary ring-1 ring-inset ring-black/6 dark:ring-white/10 flex items-center justify-center text-[9px] shrink-0">
+                              <img
+                                v-if="hasQuickAvatar(target)"
+                                :key="target.avatar_url"
+                                v-soft-avatar
+                                :src="target.avatar_url"
+                                alt=""
+                                aria-hidden="true"
+                                width="16"
+                                height="16"
+                                class="block w-full h-full object-cover"
+                                :loading="colIdx < QUICK_EAGER_COLS ? 'eager' : 'lazy'"
+                                :decoding="colIdx < QUICK_EAGER_COLS ? 'sync' : 'async'"
+                                :fetchpriority="colIdx < QUICK_EAGER_COLS ? undefined : 'low'"
+                                referrerpolicy="no-referrer"
+                                @error="markRecentAvatarBroken(target.avatar_url)"
+                              />
+                              <span v-else>{{ targetName(target).slice(0, 1).toUpperCase() }}</span>
+                            </span>
+                            <span class="max-w-24 truncate">{{ targetName(target) }}</span>
+                            <SiteBadge :site="target.site" size="xs" />
+                          </Button>
+                        </div>
+                      </div>
                     </div>
 
                     <button
@@ -1383,6 +1442,24 @@ async function handleClearTemp() {
                       <Bookmark class="w-3.5 h-3.5 fill-white/95" />
                     </div>
                     <div
+                      v-else-if="isRecentAvatarValid(entry.visual.avatars[0])"
+                      class="relative w-8 h-8 rounded-full overflow-hidden bg-secondary ring-1 ring-border/70"
+                    >
+                      <img
+                        :key="entry.visual.avatars[0].avatarUrl"
+                        v-soft-avatar
+                        :src="entry.visual.avatars[0].avatarUrl"
+                        :alt="entry.visual.avatars[0].name"
+                        width="32"
+                        height="32"
+                        class="block w-full h-full object-cover"
+                        loading="eager"
+                        decoding="sync"
+                        referrerpolicy="no-referrer"
+                        @error="markRecentAvatarBroken(entry.visual.avatars[0].avatarUrl)"
+                      />
+                    </div>
+                    <div
                       v-else
                       :class="[
                         'relative w-8 h-8 rounded-full overflow-hidden bg-gradient-to-br text-white flex items-center justify-center text-[11px] font-semibold ring-1 ring-border/70',
@@ -1390,15 +1467,6 @@ async function handleClearTemp() {
                       ]"
                     >
                       <span>{{ entry.visual.avatars[0].name.slice(0, 1).toUpperCase() }}</span>
-                      <img
-                        v-if="isRecentAvatarValid(entry.visual.avatars[0])"
-                        :src="entry.visual.avatars[0].avatarUrl"
-                        :alt="entry.visual.avatars[0].name"
-                        class="absolute inset-0 w-full h-full object-cover"
-                        decoding="async"
-                        referrerpolicy="no-referrer"
-                        @error="markRecentAvatarBroken(entry.visual.avatars[0].avatarUrl)"
-                      />
                     </div>
                   </template>
                   <div
@@ -1660,16 +1728,34 @@ async function handleClearTemp() {
 }
 
 .quick-targets-rail {
-  display: flex;
+  display: block;
   flex: 1;
   min-width: 0;
-  flex-wrap: nowrap;
-  align-items: center;
-  gap: 6px;
   overflow-x: auto;
+  overflow-y: hidden;
   padding: 2px 0;
   scrollbar-width: none;
   -ms-overflow-style: none;
+}
+
+.quick-targets-tracks {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  width: max-content;
+  min-width: 100%;
+}
+
+.quick-targets-row {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.quick-target-pill {
+  transition-property: color, background-color, border-color, transform;
 }
 
 .quick-targets-rail::-webkit-scrollbar {
@@ -1795,7 +1881,7 @@ async function handleClearTemp() {
 }
 
 .url-textarea {
-  min-height: 124px;
+  min-height: 132px;
   max-height: 320px;
   line-height: 1.65;
   overflow-y: auto;
