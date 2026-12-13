@@ -1794,7 +1794,10 @@ async def upload_file_batch(
                     result.failed_viewkeys.append(vk)
                     verify_error = verify_error or reason
 
-        if renamed_entries:
+        if renamed_entries and (result.fatal_limit_error or (cancel_event and cancel_event.is_set())):
+            result.failed_viewkeys.extend(renamed_entries)
+            await _stop_prehashes(list(renamed_entries))
+        elif renamed_entries:
             transfer_sem = asyncio.Semaphore(max(1, int(settings.rclone_transfers)))
 
             async def _copy_and_verify_renamed(

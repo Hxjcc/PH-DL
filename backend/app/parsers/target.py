@@ -291,6 +291,10 @@ async def fetch_subscriptions(
         if res is None or res.status_code >= 400:
             incomplete(f"订阅第 {page_num} 页获取失败，请重试")
             break
+        final_path = urllib.parse.urlparse(res.final_url or "").path.lower() if res.final_url else ""
+        if final_path and ("/login" in final_path or "/subscriptions" not in final_path):
+            incomplete(f"订阅第 {page_num} 页重定向异常，请检查登录状态后重试")
+            break
 
         tree = HTMLParser(res.text)
         container = select_one(tree, main_sels)

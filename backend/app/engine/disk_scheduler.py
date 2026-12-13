@@ -92,7 +92,12 @@ class AdaptiveDiskScheduler:
 
     def compute_waterline(self, *, sampled_free: Optional[int] = None) -> Tuple[str, int, int, int]:
         """Only status broadcasts may use a cached sample. Admission always probes live space."""
-        free = self.free_bytes() if sampled_free is None else sampled_free
+        if sampled_free is None:
+            free = self.free_bytes()
+            self._sampled_free = free
+            self._sampled_at = time.monotonic()
+        else:
+            free = sampled_free
         if self.keep_free_bytes <= 0:
             if sampled_free is None:
                 self._waterline_level = "green"

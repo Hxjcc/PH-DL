@@ -1651,3 +1651,157 @@ async def test_detail_404_does_not_turn_catch_up_into_full_scan(job_engine, monk
         assert job["status"] == "completed"
         assert not (await repo.get_target(target["id"]))["download_gap"]
     assert flags == [True, True]
+
+
+async def test_auto_update_cancel_sets_download_gap_and_rescan_preserves_gap_on_refail(job_engine, monkeypatch):
+    manager, repo, _ = job_engine
+    target = await repo.upsert_target("fixture")
+    await repo.update_settings_patch({"uploader_enabled": False, "max_concurrent_list_pages": 1})
+
+    async def fetch(ctx, url, **kw):
+        number = int(parse_qs(urlparse(url).query).get("page", ["1"])[0])
+        if number > 2:
+            return PowFetchResult("", url, 404, 0, False), None
+        return PowFetchResult(page_html([f"gap{number}"]), url, 200, 0, False), None
+
+    async def details(ctx, items, *args, **kw):
+        return [detail(url.split("viewkey=")[1]) for url, _, _ in items]
+
+    mode = {"phase": "cancel"}
+
+    async def download(**kw):
+        if mode["phase"] == "cancel" and kw["viewkey"] == "gap2":
+            kw["cancel_event"].set()
+            return DownloadOutcome(False, cancelled=True, error="已取消")
+        if mode["phase"] == "refail" and kw["viewkey"] == "gap2":
+            return DownloadOutcome(False, error="still broken")
+        return await fixture_download(**kw)
+
+    monkeypatch.setattr(TaskHttpContext, "fetch_with_pow", fetch)
+    monkeypatch.setattr(engine, "fetch_video_details_batch", details)
+    monkeypatch.setattr(engine, "download_mp4_with_resume", download)
+
+    cancelled_job = await run_job(manager, repo, "auto_update")
+    assert cancelled_job["status"] == "cancelled"
+    assert bool((await repo.get_target(target["id"]))["download_gap"]) is True
+
+    # Rescan retry of the cancelled job: gap2 fails again -> download_gap must stay True.
+    mode["phase"] = "refail"
+    await repo.update_job(cancelled_job["id"], error_message="1 个目标检查失败")
+    requeued, _, status = await manager.resume_job_in_place(cancelled_job["id"])
+    assert status == 200 and requeued is not None and requeued["params"].get("resume_mode") == "rescan"
+    await manager._run_job(cancelled_job["id"])
+    assert bool((await repo.get_target(target["id"]))["download_gap"]) is True
+
+    # Rescan retry succeeds -> download_gap clears to False.
+    mode["phase"] = "ok"
+    await repo.update_job(cancelled_job["id"], error_message="1 个目标检查失败")
+    requeued2, _, status2 = await manager.resume_job_in_place(cancelled_job["id"])
+    assert status2 == 200 and requeued2 is not None and requeued2["params"].get("resume_mode") == "rescan"
+    await manager._run_job(cancelled_job["id"])
+    assert bool((await repo.get_target(target["id"]))["download_gap"]) is False
+
+
+async def test_list_scanner_page2_unrecognized_and_subs_redirect_rejected(monkeypatch):
+    from app.parsers.list_scanner import scan_list_pages
+    from app.parsers.target import SubscriptionFetchError, fetch_subscriptions
+
+    ctx = TaskHttpContext()
+    errors: list[str] = []
+
+    async def fake_list_fetch(url, **kwargs):
+        if "page=2" in url:
+            return PowFetchResult("<html><body>WAF maintenance</body></html>", url, 200, 0, False), None
+        return PowFetchResult(page_html(["ok1"]), url, 200, 0, False), None
+
+    monkeypatch.setattr(ctx, "fetch_with_pow", fake_list_fetch)
+    items = await scan_list_pages(
+        ctx,
+        "https://www.pornhub.com/model/fixture/videos",
+        SelectorSettings(),
+        delay_max=0,
+        page_concurrency=1,
+        on_error=errors.append,
+    )
+    assert [it.viewkey for it in items] == ["ok1"]
+    assert any("第 2 页" in err for err in errors)
+
+    async def fake_subs_redirect(url, **kwargs):
+        return PowFetchResult(
+            '<div id="profileContent"></div>',
+            "https://www.pornhub.com/users/fixture",
+            200,
+            0,
+            False,
+        ), None
+
+    monkeypatch.setattr(ctx, "fetch_with_pow", fake_subs_redirect)
+    with pytest.raises(SubscriptionFetchError):
+        await fetch_subscriptions(ctx, "fixture", SelectorSettings())
+
+
+def test_disk_scheduler_live_probe_refreshes_telemetry_cache(tmp_path):
+    from app.engine.disk_scheduler import AdaptiveDiskScheduler
+    from app.services.downloader import DownloadDiskBudget
+
+    GIB = 1024 ** 3
+    free_state = {"bytes": 10 * GIB}
+    events: list[dict] = []
+    budget = DownloadDiskBudget(tmp_path, 2 * GIB)
+    sched = AdaptiveDiskScheduler(
+        tmp_path,
+        budget,
+        max_downloads=4,
+        max_uploads=2,
+        min_free_disk_gb=2.0,
+        on_status=events.append,
+        telemetry_ttl=60.0,
+    )
+    sched.free_bytes = lambda: free_state["bytes"]  # type: ignore[method-assign]
+    sched.emit_status(force=True)
+    assert events[-1]["level"] == "green"
+
+    free_state["bytes"] = 1 * GIB
+    level, _, _, _ = sched.compute_waterline()
+    assert level == "red"
+    sched.emit_status(force=True)
+    assert events[-1]["level"] == "red" and events[-1]["free_bytes"] == 1 * GIB
+
+
+async def test_pending_upload_tail_ghosts_wrap_cursor_and_infer_mirror_site(job_engine, monkeypatch):
+    from app.db.repo import _infer_site_from_url
+
+    assert _infer_site_from_url("https://xhamster19.com/videos/clip-xh12345") == "xhamster"
+    assert _infer_site_from_url("https://www.pornhub.com/view_video.php?viewkey=ph123") == ""
+
+    manager, repo, env = job_engine
+    payload = mp4_payload()
+    rows = []
+    for i in range(102):
+        key = f"w{i:03}"
+        path = env.downloads_dir / f"{key}.mp4"
+        if i < 100:
+            path.write_bytes(payload)
+        rows.append(dict(
+            viewkey=key,
+            local_path=str(path),
+            status="downloaded",
+            uploader="user",
+            file_size=len(payload),
+            upload_requested=True,
+        ))
+    await repo.upsert_videos_batch(rows)
+    attempts = []
+
+    async def transfer(*, files_by_viewkey, **kwargs):
+        attempts.extend(files_by_viewkey)
+        return UploadBatchResult(failed_viewkeys=list(files_by_viewkey), error="fixture")
+
+    monkeypatch.setattr(engine, "upload_file_batch", transfer)
+    await run_job(manager, repo, "auto_update")
+    assert len(attempts) == 100
+    attempts.clear()
+    await run_job(manager, repo, "auto_update")
+    # Tail had 2 ghosts (w100, w101): they must be cleared AND cursor must wrap to pick up w000..w099!
+    assert len(attempts) == 100
+    assert (await repo.get_video("w100"))["upload_requested"] == 0

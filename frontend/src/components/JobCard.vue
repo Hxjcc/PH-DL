@@ -591,6 +591,8 @@ onBeforeUnmount(() => {
   clearSwitchLoadingTimer()
 })
 
+let detailsSettled = props.defaultExpanded
+
 async function ensureItemsLoaded(force = false) {
   if (hasNoJobItems.value) return
   if (!force && loadingItems.value) return
@@ -598,6 +600,19 @@ async function ensureItemsLoaded(force = false) {
     store.touchJobDetail(props.job.id)
     warmHotFilterSlices()
     return
+  }
+  if (!force && shouldPaginate.value) {
+    const query = currentItemQuery()
+    if (query) {
+      const cached = store.activateJobDetailSlice(props.job.id, query)
+      if (cached.hit) {
+        itemsLoadError.value = ''
+        if (cached.fresh) {
+          warmHotFilterSlices()
+          return
+        }
+      }
+    }
   }
   const seq = ++itemsLoadSeq
   const isSwitch = totalAllItems.value > 0
@@ -647,6 +662,10 @@ async function toggleExpand() {
     detailsMounted.value = true
     await ensureItemsLoaded()
   } else {
+    detailsSettled = false
+    ++itemsLoadSeq
+    loadingItems.value = false
+    clearSwitchLoadingTimer()
     // Trim scrolled-off rows before collapsing so the 240ms clip transition only carries the visible viewport.
     if (!itemListScrollRef.value || itemListScrollRef.value.scrollTop <= 4) {
       renderFullPage.value = false
@@ -663,12 +682,14 @@ function ensureFullPageRendered() {
 }
 
 function handleDetailsSettled() {
+  detailsSettled = true
   if (expanded.value && visibleItems.value.length > INITIAL_RENDER_ITEMS) {
     scheduleFullPageRender()
   }
 }
 
 function handleDetailsAfterLeave() {
+  detailsSettled = false
   stopFullPageRenderSchedule()
   if (!expanded.value) {
     detailsMounted.value = false
@@ -676,6 +697,15 @@ function handleDetailsAfterLeave() {
     itemPage.value = 1
   }
 }
+
+watch(
+  () => visibleItems.value.length,
+  (len) => {
+    if (detailsSettled && expanded.value && detailsMounted.value && !renderFullPage.value && len > INITIAL_RENDER_ITEMS) {
+      scheduleFullPageRender()
+    }
+  }
+)
 
 watch(
   () => props.defaultExpanded,

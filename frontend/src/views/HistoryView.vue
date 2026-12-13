@@ -335,7 +335,9 @@ let activatedOnce = false
 let routeActive = false
 let syncingOwnHistoryCache = false
 let activeAbortController: AbortController | null = null
-let lastApplied: { key: string; revision: number; loadedAt: number } | null = null
+let lastApplied: { key: string; revision: number; loadedAt: number } | null = initialHydratedList
+  ? { key: initialQueryKey, revision: store.historyRevision, loadedAt: store.historyLoadedAt || Date.now() }
+  : null
 
 function currentQueryCacheKey(overrides: Partial<Pick<VideoFilters, 'site' | 'uploader' | 'page'>> = {}) {
   return buildHistoryQueryKey({
@@ -925,7 +927,7 @@ function applyRouteQueryFilters() {
   const siteChanged = filters.site !== next.site
   const changed =
     siteChanged ||
-    filters.search !== next.search ||
+    filters.search.trim() !== next.search.trim() ||
     filters.uploader !== next.uploader ||
     filters.status !== next.status ||
     filters.quality !== next.quality ||
@@ -997,15 +999,19 @@ onViewActivated(() => {
     }
     return
   }
+  const applied = lastApplied
+  const appliedMatchesCurrent =
+    applied !== null &&
+    applied.key === currentQueryCacheKey() &&
+    applied.revision === store.historyRevision
   if (!isDefaultFilters()) {
-    if (!lastApplied || lastApplied.key !== currentQueryCacheKey() ||
-      lastApplied.revision !== store.historyRevision || Date.now() - lastApplied.loadedAt > staleMs) {
+    if (!applied || !appliedMatchesCurrent || Date.now() - applied.loadedAt > staleMs) {
       void loadVideos({ silent: items.value.length > 0, includeMeta: true })
     }
     return
   }
-  if (!store.hasRouteCache('history') || Date.now() - store.historyLoadedAt > staleMs) {
-    loadVideos({ silent: true, includeMeta: true })
+  if (!appliedMatchesCurrent || !store.hasRouteCache('history') || Date.now() - store.historyLoadedAt > staleMs) {
+    loadVideos({ silent: items.value.length > 0, includeMeta: true })
   }
 })
 

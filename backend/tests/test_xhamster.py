@@ -2912,3 +2912,79 @@ async def test_download_prefers_same_height_mp4_over_separate_audio_but_playback
     assert download.download_url == mp4 and download.video_format == "mp4"
     playback = await fetch_xhamster_video_detail(ctx, page, preferred_qualities={"720"}, include_mp4_sources=True)
     assert playback.download_url == master and playback.hls_sources[0].audio_url.endswith("/audio.m3u8")
+
+
+async def test_download_separate_audio_falls_back_to_next_codec_muxed_or_mp4(monkeypatch):
+    page = "https://xhamster.com/videos/fixture-xhClip02"
+    av1_master = "https://media.xhcdn.com/clip/av1-master.m3u8"
+    h264_master = "https://media.xhcdn.com/clip/h264-master.m3u8"
+    mp4_720 = "https://media.xhcdn.com/clip/720p/video.mp4"
+    av1_playlist = (
+        '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Default",DEFAULT=YES,URI="audio.m3u8"\n'
+        '#EXT-X-STREAM-INF:BANDWIDTH=2000,RESOLUTION=1920x1080,AUDIO="a"\n1080p-av1.m3u8\n'
+    )
+    h264_playlist = (
+        "#EXTM3U\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=1800,RESOLUTION=1920x1080\n1080p-h264.m3u8\n"
+    )
+    html_two_codecs = "<script>window.initials=" + json.dumps({
+        "videoModel": {"title": "Fixture"},
+        "xplayerSettings": {"sources": {
+            "hls": {"av1": {"url": av1_master}, "h264": {"url": h264_master}},
+            "standard": {"h264": [{"url": mp4_720}]},
+        }},
+    }) + ";</script>"
+    ctx = TaskHttpContext(site="xhamster")
+
+    async def fetch_two(url, **kwargs):
+        if url == page:
+            return PowFetchResult(html_two_codecs, url, 200, 0, False), None
+        if url == av1_master:
+            return PowFetchResult(av1_playlist, url, 200, 0, False), None
+        return PowFetchResult(h264_playlist, url, 200, 0, False), None
+
+    monkeypatch.setattr(ctx, "fetch_with_pow", fetch_two)
+    res_muxed = await fetch_xhamster_video_detail(ctx, page, preferred_codec="av1")
+    assert res_muxed.video_format == "hls" and res_muxed.download_url.endswith("/1080p-h264.m3u8")
+
+    # Without h264 muxed HLS, fallback should pick 720p MP4 instead of un-downloadable 1080p sep-audio HLS.
+    html_only_av1 = "<script>window.initials=" + json.dumps({
+        "videoModel": {"title": "Fixture"},
+        "xplayerSettings": {"sources": {
+            "hls": {"av1": {"url": av1_master}},
+            "standard": {"h264": [{"url": mp4_720}]},
+        }},
+    }) + ";</script>"
+
+    async def fetch_one(url, **kwargs):
+        return PowFetchResult(html_only_av1 if url == page else av1_playlist, url, 200, 0, False), None
+
+    monkeypatch.setattr(ctx, "fetch_with_pow", fetch_one)
+    res_mp4 = await fetch_xhamster_video_detail(ctx, page, preferred_codec="av1")
+    assert res_mp4.video_format == "mp4" and res_mp4.download_url == mp4_720
+
+
+async def test_xplayer_v2_config_transient_failure_is_not_cached(monkeypatch):
+    from app.parsers import xhamster as xh
+
+    script_url = "https://static-ah.xhcdn.com/xh-shared/js/vtransient99.xplayer.js"
+    html = f'<script src="{script_url}"></script>'
+    xh._XH_SCRIPT_CONFIG_CACHE.pop(script_url, None)
+    calls = {"n": 0}
+    ctx = TaskHttpContext(site="xhamster")
+
+    async def fake_fetch(url, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return None, "timeout"
+        return PowFetchResult('function f(){return "no-config"}', url, 200, 0, False), None
+
+    monkeypatch.setattr(ctx, "fetch_with_pow", fake_fetch)
+    try:
+        assert await xh._refresh_xhamster_v2_config_from_html(ctx, html, "https://xhamster.com/", 5.0) is None
+        assert script_url not in xh._XH_SCRIPT_CONFIG_CACHE
+        assert await xh._refresh_xhamster_v2_config_from_html(ctx, html, "https://xhamster.com/", 5.0) is None
+        assert calls["n"] == 2
+        assert script_url in xh._XH_SCRIPT_CONFIG_CACHE
+    finally:
+        xh._XH_SCRIPT_CONFIG_CACHE.pop(script_url, None)

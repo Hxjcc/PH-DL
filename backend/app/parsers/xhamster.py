@@ -506,7 +506,9 @@ async def _refresh_xhamster_v2_config_from_html(
                 max_retries=1,
                 log_label="xHamster xplayer.js 密钥配置",
             )
-            cfg = extract_xhamster_v2_config_from_js(res.text) if (res is not None and res.status_code < 400 and res.text) else None
+            if res is None or res.status_code >= 400 or not res.text:
+                continue
+            cfg = extract_xhamster_v2_config_from_js(res.text)
             if len(_XH_SCRIPT_CONFIG_CACHE) >= _XH_SCRIPT_CACHE_MAX:
                 _XH_SCRIPT_CONFIG_CACHE.clear()
             _XH_SCRIPT_CONFIG_CACHE[script_url] = cfg
@@ -1934,6 +1936,8 @@ async def scan_xhamster_list_pages(
 
             if not raw_items:
                 if skipped_locked > 0:
+                    if specific_map and selection is not None and any(index >= selection.total for index in specific_map[current_page]):
+                        report_error(current_page, f"部分指定位置超出此页 {selection.total} 个视频")
                     consecutive_locked_only_pages += 1
                     if is_natural and (
                         (known_max_pages is not None and current_page >= known_max_pages)
@@ -2651,6 +2655,8 @@ async def fetch_xhamster_video_detail(
 
     selected_variant: Optional[HlsVariant] = None
     selected_master_url = ""
+    fallback_muxed: Optional[Tuple[HlsVariant, str]] = None
+    fallback_separate: Optional[Tuple[HlsVariant, str]] = None
     had_any_variants = False
     hls_sources_tuple: Tuple[MediaSource, ...] = ()
 
@@ -2684,22 +2690,43 @@ async def fetch_xhamster_video_detail(
                 # Keep checking other codec only if current codec lacks requested height
                 continue
             usable = filtered
-        selected_variant = usable[0]
-        if not include_mp4_sources and selected_variant.has_separate_audio:
-            # Playback asks for the source list and supports independent audio. The downloader
-            # needs a multiplexed source at the same height, or a progressive MP4 fallback.
-            height = selected_variant.height
-            selected_variant = next(
-                (v for v in usable if v.height == height and not v.has_separate_audio), selected_variant,
-            )
-            if selected_variant.has_separate_audio and height > 0:
-                direct, _, _ = select_best_mp4_option(mp4_options, {str(height)})
-                if direct:
-                    selected_variant = None
-                    effective_qualities = {str(height)}
-                    break
-        selected_master_url = effective_master_url
-        break
+        candidate = usable[0]
+        if include_mp4_sources or not candidate.has_separate_audio:
+            selected_variant = candidate
+            selected_master_url = effective_master_url
+            break
+        # Playback asks for the source list and supports independent audio. The downloader
+        # needs a multiplexed source at the same height, or a progressive MP4 fallback.
+        height = candidate.height
+        same_muxed = next((v for v in usable if v.height == height and not v.has_separate_audio), None)
+        if same_muxed is not None:
+            selected_variant = same_muxed
+            selected_master_url = effective_master_url
+            break
+        if height > 0:
+            direct, _, _ = select_best_mp4_option(mp4_options, {str(height)})
+            if direct:
+                selected_variant = None
+                fallback_muxed = None
+                fallback_separate = None
+                effective_qualities = {str(height)}
+                break
+        lower_muxed = next((v for v in usable if not v.has_separate_audio), None)
+        if lower_muxed is not None and (fallback_muxed is None or lower_muxed.height > fallback_muxed[0].height):
+            fallback_muxed = (lower_muxed, effective_master_url)
+        if fallback_separate is None:
+            fallback_separate = (candidate, effective_master_url)
+
+    if selected_variant is None and (fallback_muxed is not None or fallback_separate is not None):
+        mp4_url, mp4_quality, mp4_err = (
+            select_best_mp4_option(mp4_options, effective_qualities) if mp4_options else (None, None, None)
+        )
+        mp4_height = int(re.sub(r"\D+", "", str(mp4_quality or "")) or 0) if (mp4_url and not mp4_err) else 0
+        if fallback_muxed is not None:
+            if not (mp4_url and not mp4_err and mp4_height > fallback_muxed[0].height):
+                selected_variant, selected_master_url = fallback_muxed
+        elif not (mp4_url and not mp4_err):
+            selected_variant, selected_master_url = fallback_separate
 
     if selected_variant is not None:
         return VideoDetail(

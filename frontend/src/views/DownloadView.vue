@@ -177,15 +177,24 @@ function clearQuality() {
   form.quality = ''
 }
 
+function normalizePageRange() {
+  const start = Math.max(1, Math.trunc(Number(pageStart.value)) || 1)
+  const end = Math.max(start, Math.trunc(Number(pageEnd.value)) || start)
+  pageStart.value = start
+  pageEnd.value = end
+}
+
+function normalizeSpecificPage() {
+  specificPage.value = Math.max(1, Math.trunc(Number(specificPage.value)) || 1)
+}
+
 watch([pageMode, pageStart, pageEnd], () => {
   if (pageMode.value === 'all') {
     form.pages = ''
     return
   }
-  const start = Math.max(1, Number(pageStart.value) || 1)
-  const end = Math.max(start, Number(pageEnd.value) || start)
-  pageStart.value = start
-  pageEnd.value = end
+  const start = Math.max(1, Math.trunc(Number(pageStart.value)) || 1)
+  const end = Math.max(start, Math.trunc(Number(pageEnd.value)) || start)
   form.pages = start === end ? String(start) : `${start}-${end}`
 })
 
@@ -204,14 +213,13 @@ watch([videoMode, specificPage, specificPositions], () => {
     if (pageMode.value === 'all') {
       form.pages = ''
     } else {
-      const start = Math.max(1, Number(pageStart.value) || 1)
-      const end = Math.max(start, Number(pageEnd.value) || start)
+      const start = Math.max(1, Math.trunc(Number(pageStart.value)) || 1)
+      const end = Math.max(start, Math.trunc(Number(pageEnd.value)) || start)
       form.pages = start === end ? String(start) : `${start}-${end}`
     }
     return
   }
-  const page = Math.max(1, Number(specificPage.value) || 1)
-  specificPage.value = page
+  const page = Math.max(1, Math.trunc(Number(specificPage.value)) || 1)
   form.pages = ''
   form.videos = serializeSpecificVideoSpecs(specificPositions.value, page)
 })
@@ -1373,12 +1381,12 @@ async function handleClearTemp() {
                             从第 1 页扫描至末页
                           </div>
                           <div :class="['mode-panel scope-range', { 'mode-panel-inactive': downloadScope !== 'range' }]" :inert="downloadScope !== 'range'" :aria-hidden="downloadScope !== 'range'">
-                            <Input v-model="pageStart" type="number" :min="1" class="min-w-0 px-2 text-base sm:text-xs" aria-label="起始页码" />
+                            <Input v-model="pageStart" type="number" :min="1" class="min-w-0 px-2 text-base sm:text-xs" aria-label="起始页码" @blur="normalizePageRange" />
                             <span class="text-[11px] text-muted-foreground">至</span>
-                            <Input v-model="pageEnd" type="number" :min="1" class="min-w-0 px-2 text-base sm:text-xs" aria-label="结束页码" />
+                            <Input v-model="pageEnd" type="number" :min="1" class="min-w-0 px-2 text-base sm:text-xs" aria-label="结束页码" @blur="normalizePageRange" />
                           </div>
                           <div :class="['mode-panel scope-specific', { 'mode-panel-inactive': downloadScope !== 'specific' }]" :inert="downloadScope !== 'specific'" :aria-hidden="downloadScope !== 'specific'">
-                            <Input v-model="specificPage" type="number" :min="1" class="min-w-0 px-2 text-base sm:text-xs" title="页码" aria-label="指定视频页码" />
+                            <Input v-model="specificPage" type="number" :min="1" class="min-w-0 px-2 text-base sm:text-xs" title="页码" aria-label="指定视频页码" @blur="normalizeSpecificPage" />
                             <TagsInput
                               v-model="specificPositions"
                               :commit-keys="['Enter', ';', '；']"

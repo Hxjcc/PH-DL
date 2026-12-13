@@ -79,12 +79,13 @@ interface AppState {
   liveProgress: Partial<Record<string, LiveProgressEntry>>
   schedulerStatus: Partial<Record<number, SchedulerStatus>>
   scanStatus: Partial<Record<number, ScanStatusEntry>>
-  cancellingJobIds: Partial<Record<number, number>>
+  cancellingJobIds: Partial<Record<number, number | null>>
   logs: LogEntry[]
   logsLoaded: boolean
   logWatermark: LogClearWatermark | null
   _wsClient: Pick<EventStreamClient, 'connect' | 'disconnect'> | null
   _wsOpenedOnce: boolean
+  _wsDisconnectedOnce: boolean
   _wsGraceTimer: Timer | null
   _resyncTimer: Timer | null
   _overviewTimer: Timer | null
@@ -173,6 +174,7 @@ const terminalProgressGuards = new Map<number, number>()
 const TERMINAL_PROGRESS_GUARD_MS = 3_000
 const MAX_TERMINAL_GUARDS = 2048
 let terminalGuardTimer: Timer | null = null
+let liveLogVersion = 0
 
 function pruneTerminalGuards(now: number) {
   for (const [id, at] of terminalProgressGuards) {
@@ -906,13 +908,20 @@ export const useAppStore = defineStore('app', {
       schedulerStatus: {},
       scanStatus: {},
       cancellingJobIds: cached?.overview?.cancelling_job_id
-        ? { [cached.overview.cancelling_job_id]: Number(cached.overview.current_job?.params?.resume_count || 0) }
+        ? {
+            [cached.overview.cancelling_job_id]:
+              cached.overview.current_job?.id === cached.overview.cancelling_job_id &&
+              isActiveJobStatus(cached.overview.current_job.status)
+                ? Number(cached.overview.current_job.params?.resume_count || 0)
+                : null,
+          }
         : {},
       logs: hasCache && Array.isArray(cached.logs) ? cached.logs : [],
       logsLoaded: Boolean(hasCache && Array.isArray(cached.logs)),
       logWatermark: null,
       _wsClient: null,
       _wsOpenedOnce: false,
+      _wsDisconnectedOnce: false,
       _wsGraceTimer: null,
       _resyncTimer: null,
       _overviewTimer: null,
@@ -1150,13 +1159,31 @@ export const useAppStore = defineStore('app', {
       this.logWatermark = null
     },
 
-    async logout() {
+    async logout(beforeClear?: (finish: () => void) => Promise<void> | void) {
       this._cacheSuspended = true
       clearSessionCache()
       const result = await api.logout()
       if (result?.authenticated !== false) throw new Error('服务端未确认退出登录')
-      this.handleUnauthorized()
+      if (!beforeClear) {
+        this.handleUnauthorized()
+        this._logoutTimestamp = broadcastSessionLogout()
+        return
+      }
+      this.stopRealtime()
+      resetInflight()
       this._logoutTimestamp = broadcastSessionLogout()
+      let cleared = false
+      const finish = () => {
+        if (cleared) return
+        cleared = true
+        this._resetSessionState()
+        this.authChecked = true
+      }
+      try {
+        await beforeClear(finish)
+      } finally {
+        finish()
+      }
     },
 
     handleCrossTabLogout(timestamp: number): boolean {
@@ -1190,17 +1217,32 @@ export const useAppStore = defineStore('app', {
 
     _clearPreviousCancellation(job: JobRecord) {
       const run = this.cancellingJobIds[job.id]
-      if (run !== undefined && Number(job.params?.resume_count || 0) > run) {
+      if (run === undefined) return
+      const jobRun = Number(job.params?.resume_count || 0)
+      if (run === null) {
+        if (isActiveJobStatus(job.status)) {
+          this.cancellingJobIds[job.id] = jobRun
+        }
+        return
+      }
+      if (jobRun > run) {
         this.clearJobCancelling(job.id)
       }
     },
 
-    markJobCancelling(jobId: number, confirmed = false, run?: number) {
-      const current = this.overview?.current_job
-      this.cancellingJobIds[jobId] = run ?? Math.max(
-        Number(this.jobs.find(job => job.id === jobId)?.params?.resume_count || 0),
-        current?.id === jobId ? Number(current.params?.resume_count || 0) : 0,
-      )
+    markJobCancelling(jobId: number, confirmed = false, run?: number | null) {
+      const existingJob = this.jobs.find(job => job.id === jobId)
+      const current = this.overview?.current_job?.id === jobId ? this.overview.current_job : undefined
+      const knownRuns: number[] = []
+      if (typeof run === 'number') knownRuns.push(run)
+      if (typeof this.cancellingJobIds[jobId] === 'number') knownRuns.push(this.cancellingJobIds[jobId] as number)
+      if (existingJob && isActiveJobStatus(existingJob.status)) {
+        knownRuns.push(Number(existingJob.params?.resume_count || 0))
+      }
+      if (current && isActiveJobStatus(current.status)) {
+        knownRuns.push(Number(current.params?.resume_count || 0))
+      }
+      this.cancellingJobIds[jobId] = knownRuns.length > 0 ? Math.max(...knownRuns) : null
       this._clearJobTelemetry(jobId)
       // A reload should restore the server's state even if the original request failed in flight.
       if (confirmed && this.overview?.current_job?.id === jobId && this.overview.cancelling_job_id !== jobId) {
@@ -1226,7 +1268,11 @@ export const useAppStore = defineStore('app', {
         this._clearPreviousCancellation(data.current_job)
       }
       if (data.cancelling_job_id != null) {
-        this.markJobCancelling(data.cancelling_job_id, true, Number(data.current_job?.params?.resume_count || 0))
+        const cancellingRun =
+          data.current_job?.id === data.cancelling_job_id && isActiveJobStatus(data.current_job.status)
+            ? Number(data.current_job.params?.resume_count || 0)
+            : null
+        this.markJobCancelling(data.cancelling_job_id, true, cancellingRun)
       }
       this.overview = data.running && jobId != null && this.overview?.cancelling_job_id === jobId
         ? { ...data, cancelling_job_id: jobId }
@@ -1405,9 +1451,9 @@ export const useAppStore = defineStore('app', {
       if (this.jobsLoadedAt > 0 && this.jobsFetchedLimit >= limit) return this.jobs
       const existing = getInflight('jobs')
       let pending: Promise<JobRecord[]> =
-        existing && this._jobsRequestedLimit === limit ? existing : this.refreshJobs(limit)
+        existing && this._jobsRequestedLimit >= limit ? existing : this.refreshJobs(limit)
       let result = await pending
-      while (!this.jobsLoaded && this.authenticated) {
+      while ((this.jobsLoadedAt === 0 || this.jobsFetchedLimit < limit) && this.authenticated) {
         const next = getInflight('jobs')
         if (!next || next === pending) break
         pending = next
@@ -1693,8 +1739,13 @@ export const useAppStore = defineStore('app', {
       this.persistCache()
     },
 
-    _applyLogsSnapshot(incoming: LogEntry[]) {
+    _applyLogsSnapshot(incoming: LogEntry[], preserveLiveOnEmpty = false) {
       if (!Array.isArray(incoming)) return
+      if (incoming.length === 0 && preserveLiveOnEmpty && this.logs.length > 0) {
+        this.logsLoaded = true
+        this.persistCache()
+        return
+      }
       const mark = this.logWatermark
       if (mark && incoming.length) {
         incoming = incoming.filter(entry => entry.boot_id !== mark.boot_id || entry.id > mark.through_id)
@@ -1711,10 +1762,11 @@ export const useAppStore = defineStore('app', {
     async refreshLogs(): Promise<LogEntry[]> {
       if (!this.authenticated) return []
       return runRequest('logs', async ({ isLatest }) => {
+        const liveBefore = liveLogVersion
         try {
           const res = await api.getLogs()
           if (isLatest()) {
-            this._applyLogsSnapshot(res.items || [])
+            this._applyLogsSnapshot(res.items || [], liveLogVersion > liveBefore)
           }
           return this.logs
         } catch {
@@ -1729,10 +1781,11 @@ export const useAppStore = defineStore('app', {
     ensureLogs() {
       if (!this.authenticated) return Promise.resolve()
       return ensureRequest('logs', () => this.logsLoaded, async ({ isLatest }) => {
+        const liveBefore = liveLogVersion
         try {
           const res = await api.getLogs()
           if (isLatest()) {
-            this._applyLogsSnapshot(res.items || [])
+            this._applyLogsSnapshot(res.items || [], liveLogVersion > liveBefore)
           }
         } catch {
           if (isLatest()) {
@@ -2197,6 +2250,7 @@ export const useAppStore = defineStore('app', {
     startRealtime() {
       if (this._wsClient) return
       this._wsOpenedOnce = false
+      this._wsDisconnectedOnce = false
       if (this._wsGraceTimer) {
         clearTimeout(this._wsGraceTimer)
         this._wsGraceTimer = null
@@ -2213,7 +2267,8 @@ export const useAppStore = defineStore('app', {
             clearTimeout(this._wsGraceTimer)
             this._wsGraceTimer = null
           }
-          const reconnected = ok && this._wsOpenedOnce && !this.wsConnected
+          if (!ok) this._wsDisconnectedOnce = true
+          const reconnected = ok && (this._wsOpenedOnce || this._wsDisconnectedOnce) && !this.wsConnected
           if (ok) this._wsOpenedOnce = true
           this.wsConnected = ok
           const cancelling = Object.keys(this.cancellingJobIds).length > 0
@@ -2260,6 +2315,7 @@ export const useAppStore = defineStore('app', {
             const entry = msg.data
             const mark = this.logWatermark
             if (mark && entry.boot_id === mark.boot_id && entry.id <= mark.through_id) return
+            liveLogVersion++
             const nextLogs = appendLiveLog(this.logs, entry, 500)
             if (nextLogs !== this.logs) {
               this.logs = nextLogs

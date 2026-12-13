@@ -771,9 +771,20 @@ onUnmounted(() => {
 let scheduleSave = Promise.resolve(true)
 let scheduleSaveSeq = 0
 
+function revertScheduleFromCache() {
+  const cached = store.settingsCache
+  if (!cached) return
+  schedule.enabled = Boolean(cached.schedule_enabled)
+  schedule.time = cached.schedule_time || '04:00'
+  schedule.scan_mode = cached.update_scan_mode === 'full' ? 'full' : 'catch_up'
+}
+
 function saveSchedule() {
-  if (!schedule.time) return Promise.resolve(false)
   const seq = ++scheduleSaveSeq
+  if (!schedule.time) {
+    scheduleSave = scheduleSave.then(() => false)
+    return scheduleSave
+  }
   const patch = {
     schedule_enabled: schedule.enabled,
     schedule_time: schedule.time,
@@ -789,7 +800,10 @@ function saveSchedule() {
       }
       return true
     } catch (err: unknown) {
-      if (seq === scheduleSaveSeq) store.notify(getErrorMessage(err), 'error')
+      if (seq === scheduleSaveSeq) {
+        revertScheduleFromCache()
+        store.notify(getErrorMessage(err), 'error')
+      }
       return false
     }
   })

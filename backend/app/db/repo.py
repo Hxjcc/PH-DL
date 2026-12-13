@@ -12,6 +12,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 import aiosqlite
 
 from ..config import RuntimeSettings, parse_hhmm
+from ..parsers.urls import is_site_url
 from ..parsers.video import build_video_page_url
 from ..redaction import redact_diagnostic
 from .database import Database
@@ -57,7 +58,7 @@ def normalize_site(site: Optional[str]) -> str:
 
 def _infer_site_from_url(url: Optional[str]) -> str:
     low = str(url or "").strip().lower()
-    if "xhamster." in low:
+    if low and is_site_url(low, "xhamster", legacy_http=True):
         return "xhamster"
     return ""
 
@@ -744,21 +745,33 @@ class Repository:
         )
 
     async def reconcile_download_gaps(
-        self, job_id: int, target_by_key: Dict[str, int], previously_incomplete: Set[int],
+        self,
+        job_id: int,
+        target_by_key: Dict[str, int],
+        previously_incomplete: Set[int],
+        *,
+        allow_clear: bool = True,
+        extra_incomplete: Optional[Set[int]] = None,
     ) -> None:
-        """Only actual download failures missing from the ledger require another full scan."""
-        failed = await self.db.fetch_all(
+        """Mark targets whose new videos were not saved to the ledger so the next catch_up revisits them."""
+        unfinished = await self.db.fetch_all(
             """SELECT i.viewkey FROM job_items i
-               WHERE i.job_id=? AND i.status='failed'
+               WHERE i.job_id=? AND i.status IN ('failed', 'cancelled', 'pending', 'downloading', 'remuxing')
                  AND NOT EXISTS (SELECT 1 FROM videos v WHERE v.viewkey=i.viewkey AND v.site=i.site)""",
             (job_id,),
         )
-        incomplete = {target_by_key[row["viewkey"]] for row in failed if row["viewkey"] in target_by_key}
-        changed = previously_incomplete ^ incomplete
-        if changed:
+        incomplete = {target_by_key[row["viewkey"]] for row in unfinished if row["viewkey"] in target_by_key}
+        if extra_incomplete:
+            incomplete.update(extra_incomplete)
+        if allow_clear:
+            changed = previously_incomplete ^ incomplete
+            updates = [(int(tid in incomplete), tid) for tid in changed]
+        else:
+            updates = [(1, tid) for tid in (incomplete - previously_incomplete)]
+        if updates:
             await self.db.executemany(
                 "UPDATE targets SET download_gap=? WHERE id=?",
-                [(int(tid in incomplete), tid) for tid in changed],
+                updates,
             )
 
     async def delete_target(self, target_id: int) -> bool:

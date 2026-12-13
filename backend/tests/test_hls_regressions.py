@@ -292,3 +292,104 @@ async def test_corrupt_hls_input_is_isolated_for_one_fresh_fetch(tmp_path, monke
     assert result.success and result.local_path.read_bytes() == good
     assert hits == ["/seg.ts", "/seg.ts"]
     assert not list((tmp_path / "temp").iterdir())
+
+
+async def test_corrupt_hls_second_failure_cleans_bad_stream_and_excludes_from_temp(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from app.engine.events import EventBus
+    from app.engine.task_manager import TaskManager
+
+    bad_bytes = b"x" * 16384
+    hls_dir = tmp_path / "temp" / "clip [xhBad1].hls"
+    hls_dir.mkdir(parents=True)
+    (hls_dir / hls._BAD_STREAM).write_bytes(bad_bytes)
+    assert hls._media_dir_size(hls_dir) == 0
+
+    env = SimpleNamespace(temp_dir=tmp_path / "temp", downloads_dir=tmp_path / "dl")
+    manager = TaskManager(env, None, EventBus())
+    assert manager._existing_temp_size(str(hls_dir)) == 0
+    assert manager._hls_dir_has_segments(hls_dir) is False
+    assert manager.list_temp_files() == []
+
+    async def serve(request):
+        if request.path.endswith(".m3u8"):
+            return web.Response(text="#EXTM3U\n#EXTINF:4,\nseg.ts\n#EXT-X-ENDLIST\n")
+        return web.Response(body=bad_bytes)
+
+    async def always_corrupt(input_path, output_path, **kwargs):
+        return False, "moov atom not found"
+
+    app = web.Application()
+    app.router.add_get("/{path:.*}", serve)
+    monkeypatch.setattr(hls.shutil, "which", lambda _: "ffmpeg")
+    monkeypatch.setattr(hls, "_remux_stream_to_mp4", always_corrupt)
+    async with TestServer(app) as server, aiohttp.ClientSession() as session:
+        result = await hls.download_hls_to_mp4(**hls_download_args(
+            tmp_path, session=session, playlist_url=str(server.make_url("/stream.m3u8")),
+            viewkey="xhBad2", max_attempts=3, retry_delay_base=0,
+        ))
+    assert not result.success and not result.retryable and result.temp_path is None and result.file_size == 0
+    assert not (tmp_path / "temp" / "clip [xhBad2].hls").exists()
+
+
+async def test_refresh_playlist_rejects_mp4_and_mp4_refresh_rejects_hls(tmp_path, monkeypatch):
+    from app.parsers.video import VideoDetail
+    from app.services import downloader
+
+    async def serve(request):
+        return web.Response(status=403)
+
+    app = web.Application()
+    app.router.add_get("/{path:.*}", serve)
+
+    async def fake_mp4_detail(*args, **kwargs):
+        return VideoDetail(
+            viewkey="xhFmt1",
+            title="Fmt",
+            page_url="https://xhamster.com/videos/fmt-xhFmt1",
+            referer_url="https://xhamster.com/videos/fmt-xhFmt1",
+            download_url="https://cdn.example/video.mp4",
+            quality="720p",
+            video_format="mp4",
+        )
+
+    async def fake_hls_detail(*args, **kwargs):
+        return VideoDetail(
+            viewkey="xhFmt2",
+            title="Fmt",
+            page_url="https://xhamster.com/videos/fmt-xhFmt2",
+            referer_url="https://xhamster.com/videos/fmt-xhFmt2",
+            download_url="https://cdn.example/master.m3u8",
+            quality="720p",
+            video_format="hls",
+        )
+
+    monkeypatch.setattr(hls, "fetch_single_video_detail", fake_mp4_detail)
+    monkeypatch.setattr(downloader, "fetch_single_video_detail", fake_hls_detail)
+
+    async with TestServer(app) as server, aiohttp.ClientSession() as session:
+        hls_url = str(server.make_url("/expired.m3u8"))
+        hls_res = await hls.download_hls_to_mp4(**hls_download_args(
+            tmp_path, session=session, playlist_url=hls_url, viewkey="xhFmt1",
+            max_attempts=2, retry_delay_base=0,
+        ))
+        assert not hls_res.success and hls_res.retryable and hls_res.download_url == hls_url
+
+        mp4_url = str(server.make_url("/expired.mp4"))
+        mp4_res = await downloader.download_mp4_with_resume(
+            session=session,
+            parse_ctx=TaskHttpContext(),
+            selectors=SelectorSettings(),
+            viewkey="xhFmt2",
+            title="Fmt",
+            download_url=mp4_url,
+            page_url="https://xhamster.com/videos/fmt-xhFmt2",
+            referer_url="https://xhamster.com/videos/fmt-xhFmt2",
+            quality="720p",
+            download_dir=tmp_path / "dl",
+            temp_dir=tmp_path / "tmp",
+            max_attempts=2,
+            retry_delay_base=0,
+            retry_delay_max=0,
+        )
+        assert not mp4_res.success and mp4_res.download_url == mp4_url

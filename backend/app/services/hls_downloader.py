@@ -212,7 +212,12 @@ def _media_dir_size(path: Path) -> int:
         for entry in path.iterdir():
             if not entry.is_file():
                 continue
-            if entry.name in _META_FILENAMES or entry.name.endswith(".ytdl") or entry.name.startswith(".checkpoint-"):
+            if (
+                entry.name in _META_FILENAMES
+                or entry.name == _BAD_STREAM
+                or entry.name.endswith(".ytdl")
+                or entry.name.startswith(".checkpoint-")
+            ):
                 continue
             with contextlib.suppress(OSError):
                 total += entry.stat().st_size
@@ -1146,7 +1151,12 @@ async def download_hls_to_mp4(
             on_progress(dl_bytes, tot_bytes, speed_bps)
 
     async def incomplete(
-        error: str, *, cancelled: bool = False, disk_wait_bytes: int = 0, retryable: bool = True,
+        error: str,
+        *,
+        cancelled: bool = False,
+        disk_wait_bytes: int = 0,
+        disk_wait: bool = False,
+        retryable: bool = True,
     ) -> DownloadOutcome:
         size = await asyncio.to_thread(_media_dir_size, hls_dir)
         if size <= 0 and hls_dir.is_dir():
@@ -1161,6 +1171,7 @@ async def download_hls_to_mp4(
             download_url=url,
             error=error,
             disk_wait_bytes=max(0, int(disk_wait_bytes)),
+            disk_wait=bool(disk_wait or disk_wait_bytes > 0),
             retryable=retryable,
         )
 
@@ -1187,6 +1198,9 @@ async def download_hls_to_mp4(
                 timeout=request_timeout,
             )
         if not detail.download_url:
+            return False
+        refreshed_fmt = str(detail.video_format or "").strip().lower()
+        if (refreshed_fmt and refreshed_fmt != "hls") or (not refreshed_fmt and not is_hls_url(detail.download_url)):
             return False
         url = detail.download_url
         referer = detail.referer_url or referer
@@ -1282,6 +1296,9 @@ async def download_hls_to_mp4(
                                 last_error = f"HLS 封装失败: {remux_err}"
                                 if _corrupt_input(remux_err):
                                     if retried_corrupt_stream:
+                                        for bad_file in (raw_stream, hls_dir / "manifest.json", hls_dir / "manifest.json.tmp"):
+                                            with contextlib.suppress(OSError):
+                                                await _write_in_thread(bad_file.unlink, missing_ok=True)
                                         return await incomplete(last_error, retryable=False)
                                     await _write_in_thread(os.replace, raw_stream, hls_dir / _BAD_STREAM)
                                     retried_corrupt_stream = True
@@ -1320,7 +1337,7 @@ async def download_hls_to_mp4(
                         )
 
             except _DiskSpaceError as err:
-                return await incomplete(str(err), disk_wait_bytes=err.required_bytes)
+                return await incomplete(str(err), disk_wait_bytes=err.required_bytes, disk_wait=True)
             except ValueError as err:
                 return await incomplete(str(err))
 

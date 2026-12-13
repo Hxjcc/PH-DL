@@ -2257,7 +2257,7 @@ class TaskManager:
                             outcome is not None
                             and not outcome.success
                             and not outcome.cancelled
-                            and getattr(outcome, "disk_wait_bytes", 0) > 0
+                            and (getattr(outcome, "disk_wait", False) or getattr(outcome, "disk_wait_bytes", 0) > 0)
                             and will_upload
                             and not ctx.cancel_event.is_set()
                             and disk_wait_rounds < max_disk_wait_rounds
@@ -3821,6 +3821,9 @@ class TaskManager:
                     return
                 if missing_vkeys:
                     cleared_ghosts += await self.repo.clear_missing_pending_uploads(missing_vkeys)
+                if not valid_pending and cursor is not None:
+                    cursor = None
+                    continue
                 if not missing_vkeys or len(pending_videos) < 100:
                     break
             self._pending_upload_cursor = (
@@ -3881,6 +3884,7 @@ class TaskManager:
         check_notes: List[str] = []
         target_error_count = 0
         target_by_new_key: Dict[str, int] = {}
+        scanned_new_targets: Set[int] = set()
         checked_gaps: Set[int] = set()
 
         target_concurrency = max(1, min(6, int(getattr(settings, "update_target_concurrency", 2) or 1)))
@@ -3931,6 +3935,8 @@ class TaskManager:
                     display = uname
                     display_label = (target.get("display_name") or "").strip() or uname
                     default_uploader = uname
+                orig_utype = utype
+                orig_default_uploader = default_uploader
                 qual_set = _quality_set(target.get("preferred_quality") or settings.preferred_quality)
 
                 self.events.emit_scan_status(
@@ -4068,7 +4074,22 @@ class TaskManager:
                 if errors:
                     target_error_count += 1
                 if auto_download:
-                    target_by_new_key.update((d.viewkey, tid) for d in valid_new)
+                    if valid_new:
+                        scanned_new_targets.add(tid)
+                        target_by_new_key.update((d.viewkey, tid) for d in valid_new)
+                    if rescan and historical_items:
+                        uploader_names = {orig_default_uploader.lower(), default_uploader.lower()}
+                        target_types = {orig_utype, utype}
+                        for hist in historical_items:
+                            hvkey = str(hist.get("viewkey") or "").strip()
+                            if (
+                                hvkey
+                                and hist.get("status") in {"failed", "cancelled", "pending", "downloading", "remuxing"}
+                                and _item_site(hist) == tsite
+                                and str(hist.get("uploader") or "").strip().lower() in uploader_names
+                                and str(hist.get("target_type") or "") in target_types
+                            ):
+                                target_by_new_key.setdefault(hvkey, tid)
                     if target.get("download_gap") and not errors:
                         checked_gaps.add(tid)
                 await self.repo.mark_target_checked(
@@ -4176,6 +4197,14 @@ class TaskManager:
             self.events.emit_log("WARNING", message, job_id=job_id)
 
         if ctx.cancel_event.is_set():
+            if auto_download and (scanned_new_targets or target_by_new_key):
+                await self.repo.reconcile_download_gaps(
+                    job_id,
+                    target_by_new_key,
+                    checked_gaps,
+                    allow_clear=False,
+                    extra_incomplete=scanned_new_targets,
+                )
             return
 
         if auto_download:
@@ -4204,9 +4233,14 @@ class TaskManager:
                     parse_specs=parse_specs or None,
                     uploader_display_names=auto_display_names,
                 )
+                if target_by_new_key or checked_gaps:
+                    await self.repo.reconcile_download_gaps(
+                        job_id,
+                        target_by_new_key,
+                        checked_gaps,
+                        allow_clear=not ctx.cancel_event.is_set(),
+                    )
                 if not ctx.cancel_event.is_set():
-                    if target_by_new_key or checked_gaps:
-                        await self.repo.reconcile_download_gaps(job_id, target_by_new_key, checked_gaps)
                     if pending_upload_ids and not new_item_ids:
                         self.events.emit_log(
                             "INFO",
@@ -4652,7 +4686,12 @@ class TaskManager:
                 for child in p.iterdir():
                     if child.name.startswith("seg_") and child.suffix == ".tmp":
                         continue
-                    if not child.is_symlink() and child.is_file() and child.name not in {"manifest.json", "manifest.json.tmp"} and not child.name.endswith(".ytdl"):
+                    if (
+                        not child.is_symlink()
+                        and child.is_file()
+                        and child.name not in {"manifest.json", "manifest.json.tmp", "invalid-stream.mp4"}
+                        and not child.name.endswith(".ytdl")
+                    ):
                         with contextlib.suppress(OSError):
                             total += child.stat().st_size
                 return total
@@ -4688,7 +4727,13 @@ class TaskManager:
             )
             parent = self.env.temp_dir / "xHamster" / folder if site == "xhamster" else self.env.temp_dir / folder
             base_name = video_filename_base(item.get("title") or "", item["viewkey"])
-            suffixes = (".hls", ".mp4.tmp") if is_hls_url(item.get("download_url")) else (".mp4.tmp", ".hls")
+            fmt = str(item.get("video_format") or "").strip().lower()
+            if fmt == "hls":
+                suffixes: Tuple[str, ...] = (".hls",)
+            elif fmt == "mp4":
+                suffixes = (".mp4.tmp",)
+            else:
+                suffixes = (".hls", ".mp4.tmp") if is_hls_url(item.get("download_url")) else (".mp4.tmp", ".hls")
             for suffix in suffixes:
                 candidate = str(parent / f"{base_name}{suffix}")
                 size = self._existing_temp_size(candidate)
@@ -5013,7 +5058,7 @@ class TaskManager:
                     name = entry.name
                     if (
                         (name.startswith("seg_") and name.endswith(".tmp"))
-                        or name in {"manifest.json", "manifest.json.tmp"}
+                        or name in {"manifest.json", "manifest.json.tmp", "invalid-stream.mp4"}
                         or name.endswith(".ytdl")
                     ):
                         continue

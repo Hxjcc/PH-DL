@@ -64,6 +64,7 @@ class DownloadOutcome:
     download_url: str = ""
     error: str = ""
     disk_wait_bytes: int = 0
+    disk_wait: bool = False
     retryable: bool = True
 
 
@@ -703,6 +704,7 @@ async def download_mp4_with_resume(
         *,
         cancelled: bool = False,
         disk_wait_bytes: int = 0,
+        disk_wait: bool = False,
         retryable: bool = True,
     ) -> DownloadOutcome:
         try:
@@ -725,6 +727,7 @@ async def download_mp4_with_resume(
             download_url=url,
             error=error,
             disk_wait_bytes=max(0, int(disk_wait_bytes)),
+            disk_wait=bool(disk_wait or disk_wait_bytes > 0),
             retryable=retryable,
         )
 
@@ -760,6 +763,13 @@ async def download_mp4_with_resume(
                 timeout=request_timeout,
             )
         if not detail.download_url:
+            return False
+        refreshed_fmt = str(detail.video_format or "").strip().lower()
+        try:
+            refreshed_path = urlsplit(detail.download_url).path.lower()
+        except ValueError:
+            refreshed_path = ""
+        if refreshed_fmt == "hls" or ".m3u8" in refreshed_path:
             return False
         renewed_from = (url, validated_response_url or url) if (
             url and locked and detail.viewkey == viewkey
@@ -1072,7 +1082,7 @@ async def download_mp4_with_resume(
             except ValueError as err:
                 last_error = f"代理或下载参数无效: {err}"
             except _DiskSpaceError as err:
-                return incomplete(str(err), disk_wait_bytes=err.required_bytes)
+                return incomplete(str(err), disk_wait_bytes=err.required_bytes, disk_wait=True)
 
             if attempt < attempts - 1:
                 if on_progress and last_speed > 0.0:

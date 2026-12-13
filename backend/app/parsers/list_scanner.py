@@ -763,7 +763,7 @@ async def scan_list_pages(
                 raw_items, avatar_url, display_name, subscribe_action = _parse_list_page(*parse_args)
             del parse_args
 
-            if raw_items is None and current_page == 1:
+            if raw_items is None:
                 report_error(current_page, "页面结构异常或未识别")
                 batch_failed = True
                 if is_natural:

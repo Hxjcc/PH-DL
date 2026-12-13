@@ -1560,3 +1560,98 @@ test('clear watermark prevents late log replay and keeps new events across tabs'
     assert.equal(store.historyRevision, 0)
   } finally { store.handleUnauthorized() }
 })
+
+test('cancelling resumed job stays cancelling when snapshot arrives before jobs list', () => {
+  mockSessionStorage('/jobs')
+  const store = seedRouteStore()
+  store.jobs = []
+  store.overview = null
+  const send = startTestEventStream(store)
+  try {
+    send({
+      type: 'snapshot',
+      data: {
+        logs: [],
+        live_progress: {},
+        scheduler_status: {},
+        scan_status: {},
+        cancelling_jobs: [42],
+      },
+    })
+    assert.equal(store.isJobCancelling(42), true)
+    send({
+      type: 'job_updated',
+      ts: '',
+      data: { ...makeJob(42, 'running', { resume_count: 2 }) },
+    })
+    assert.equal(store.isJobCancelling(42), true)
+    send({
+      type: 'job_updated',
+      ts: '',
+      data: { ...makeJob(42, 'running', { resume_count: 3 }) },
+    })
+    assert.equal(store.isJobCancelling(42), false)
+  } finally { store.handleUnauthorized() }
+})
+
+test('warm ensureJobs waits for superseding WS refresh even when jobsLoaded is true', async () => {
+  mockSessionStorage('/jobs')
+  const store = seedRouteStore()
+  store.jobsLoaded = true
+  store.jobsLoadedAt = 0
+  store.jobsFetchedLimit = 10
+  store.jobs = [makeJob(1, 'completed', {})]
+  let resolveFirst!: (v: { items: JobRecord[] }) => void
+  let resolveSecond!: (v: { items: JobRecord[] }) => void
+  vi.spyOn(api, 'listJobs')
+    .mockImplementationOnce(() => new Promise(r => { resolveFirst = r }))
+    .mockImplementationOnce(() => new Promise(r => { resolveSecond = r }))
+  try {
+    const waiting = store.ensureJobs(50)
+    await Promise.resolve()
+    const wsRefresh = store.refreshJobs(50, true)
+    await Promise.resolve()
+    resolveFirst({ items: [makeJob(1, 'completed', {})] })
+    await Promise.resolve()
+    assert.equal(store.jobsFetchedLimit, 10)
+    resolveSecond({ items: [makeJob(1, 'completed', {}), makeJob(2, 'running', {})] })
+    await Promise.all([waiting, wsRefresh])
+    assert.equal(store.jobsFetchedLimit, 50)
+    assert.equal(store.jobs.length, 2)
+  } finally { store.handleUnauthorized() }
+})
+
+test('empty refreshLogs snapshot does not erase live WS logs received while in flight', async () => {
+  mockSessionStorage('/logs')
+  const store = seedRouteStore()
+  store.logs = []
+  const send = startTestEventStream(store)
+  let resolve!: (v: { items: typeof log[] }) => void
+  vi.spyOn(api, 'getLogs').mockImplementationOnce(() => new Promise(r => { resolve = r }))
+  try {
+    const pending = store.refreshLogs()
+    await Promise.resolve()
+    send({ type: 'log', ts: '', data: { ...log, boot_id: 'live-1', id: 99 } })
+    resolve({ items: [] })
+    await pending
+    assert.deepEqual(store.logs.map(item => item.id), [99])
+  } finally { store.handleUnauthorized() }
+})
+
+test('logout transition callback clears session state only when invoked', async () => {
+  mockSessionStorage('/jobs')
+  const store = seedRouteStore()
+  store.jobs = [makeJob(1, 'completed', {})]
+  vi.spyOn(api, 'logout').mockResolvedValue({ authenticated: false })
+  let sawJobsBeforeFinish = false
+  try {
+    await store.logout(async (finish) => {
+      sawJobsBeforeFinish = store.jobs.length > 0 && store.authenticated
+      finish()
+      assert.equal(store.authenticated, false)
+      assert.equal(store.jobs.length, 0)
+    })
+    assert.equal(sawJobsBeforeFinish, true)
+    assert.equal(store.authenticated, false)
+  } finally { store._resetSessionState() }
+})

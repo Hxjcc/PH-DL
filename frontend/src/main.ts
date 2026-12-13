@@ -87,7 +87,7 @@ export function restoreWarmReloadScroll() {
       const observer = new ResizeObserver(() => {
         if (controller.signal.aborted || document.documentElement.scrollHeight - window.innerHeight < y - 1) return
         cancel()
-        if (currentScrollRouteUrl() === parsed.url && window.scrollY === initialTop) {
+        if (currentScrollRouteUrl() === parsed.url && Math.abs(window.scrollY - initialTop) <= 1) {
           window.scrollTo({ top: y, behavior: 'instant' as ScrollBehavior })
         }
       })
@@ -103,7 +103,7 @@ export function restoreWarmReloadScroll() {
         window.addEventListener(event, cancel, { passive: true, signal: controller.signal })
       }
       window.addEventListener('scroll', () => {
-        if (window.scrollY !== initialTop) cancel()
+        if (Math.abs(window.scrollY - initialTop) > 1) cancel()
       }, { passive: true, signal: controller.signal })
       observer.observe(root)
     }

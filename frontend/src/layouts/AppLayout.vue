@@ -177,8 +177,12 @@ async function handleLogout() {
   loggingOut.value = true
   mobileAccountOpen.value = false
   try {
-    await store.logout()
-    await runAuthTransition('logout', () => router.replace({ name: 'login' }))
+    await store.logout((finish) =>
+      runAuthTransition('logout', async () => {
+        finish()
+        await router.replace({ name: 'login' })
+      }),
+    )
   } catch (err: unknown) {
     store.notify(`退出登录失败，请重试。 ${getErrorMessage(err)}`, 'error')
   } finally {
