@@ -1399,13 +1399,21 @@ export const useAppStore = defineStore('app', {
       })
     },
 
-    ensureJobs(limit?: number): Promise<JobRecord[] | void> {
+    async ensureJobs(limit?: number): Promise<JobRecord[] | void> {
       if (limit === undefined) limit = this.jobsLimit
-      if (!this.authenticated) return Promise.resolve()
-      if (this.jobsLoadedAt > 0 && this.jobsFetchedLimit >= limit) return Promise.resolve(this.jobs)
+      if (!this.authenticated) return
+      if (this.jobsLoadedAt > 0 && this.jobsFetchedLimit >= limit) return this.jobs
       const existing = getInflight('jobs')
-      if (existing && this._jobsRequestedLimit === limit) return existing
-      return this.refreshJobs(limit)
+      let pending: Promise<JobRecord[]> =
+        existing && this._jobsRequestedLimit === limit ? existing : this.refreshJobs(limit)
+      let result = await pending
+      while (!this.jobsLoaded && this.authenticated) {
+        const next = getInflight('jobs')
+        if (!next || next === pending) break
+        pending = next
+        result = await pending
+      }
+      return result
     },
 
     async refreshTempFiles(): Promise<TempFileEntry[]> {

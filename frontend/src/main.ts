@@ -85,7 +85,7 @@ export function restoreWarmReloadScroll() {
       const initialTop = window.scrollY
       const controller = new AbortController()
       const observer = new ResizeObserver(() => {
-        if (controller.signal.aborted || document.documentElement.scrollHeight - window.innerHeight < y) return
+        if (controller.signal.aborted || document.documentElement.scrollHeight - window.innerHeight < y - 1) return
         cancel()
         if (currentScrollRouteUrl() === parsed.url && window.scrollY === initialTop) {
           window.scrollTo({ top: y, behavior: 'instant' as ScrollBehavior })
@@ -268,7 +268,9 @@ export function boot(preloadedRoute?: PreloadedRoute): Promise<void> {
   })
 
   // The head only validates the envelope. Fall back to a cold start if the payload was malformed.
-  if (window.__PHDL_MANUAL_BOOT__ && !store.hydratedFromCache && window.location.pathname !== '/login') {
+  const currentPath = window.location.pathname || '/'
+  const isLoginPath = currentPath === '/login' || currentPath.startsWith('/login/')
+  if (window.__PHDL_MANUAL_BOOT__ && !store.hydratedFromCache && !isLoginPath) {
     document.documentElement.classList.add('boot-splash-active')
   }
   const hasBootSplash = document.documentElement.classList.contains('boot-splash-active')

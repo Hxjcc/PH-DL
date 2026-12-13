@@ -527,42 +527,59 @@ def test_worker_supervisor_recovers_after_retry_exhaustion(client, monkeypatch):
     assert manager._worker_task is None
 
 
-@pytest.mark.parametrize("case", ["first", "second", "timeout", "end", "limit", "xh-partial"])
+@pytest.mark.parametrize("case", ["first", "second", "timeout", "end", "empty-profile", "limit", "xh-partial", "xh-empty-dict", "xh-empty-redirect", "xh-logged-out"])
 def test_subscriptions_completeness_and_errors(client, monkeypatch, case):
     from app.parsers.http_session import PowFetchResult, TaskHttpContext
 
     async def fetch(ctx, url, **kwargs):
-        if case == "xh-partial":
-            if url.endswith("/channels"):
+        if case.startswith("xh-"):
+            if case == "xh-logged-out":
+                if url.endswith("/users"):
+                    return PowFetchResult("", "https://xhamster.com/login?source=minorSecureRoutes", 200, 0, False), None
+                payload = {"subscriptionsEmptyStateComponent": {"isAuth": False, "isContentEmpty": True}}
+                return PowFetchResult("<script>window.initials=" + json.dumps(payload) + ";</script>", "https://xhamster.com/my/subscriptions", 200, 0, False), None
+            if case == "xh-partial" and url.endswith("/channels"):
                 return None, "timeout"
-            payload = {"subscriptionsUsersCollection": []} if url.endswith("/users") else {
-                "layoutPage": {"pornstars": [{
-                    "pageURL": "https://xhamster.com/creators/alice",
-                    "subscriptionModel": {"subscribed": True}, "name": "Alice",
-                }]},
-            }
+            if case == "xh-empty-redirect" and url.endswith("/channels"):
+                payload = {"userId": 123, "subscriptionsEmptyStateComponent": {"isAuth": True, "isContentEmpty": True}}
+                return PowFetchResult("<script>window.initials=" + json.dumps(payload) + ";</script>", "https://xhamster.com/my/subscriptions", 200, 0, False), None
+            if url.endswith("/channels"):
+                payload = {"layoutPage": {"channels": {}}}
+            elif url.endswith("/users"):
+                payload = {"subscriptionsUsersCollection": {} if case == "xh-empty-dict" else []}
+            else:
+                payload = {
+                    "layoutPage": {"pornstars": [{
+                        "pageURL": "https://xhamster.com/creators/alice",
+                        "subscriptionModel": {"subscribed": True}, "name": "Alice",
+                    }]},
+                }
             return PowFetchResult("<script>window.initials=" + json.dumps(payload) + ";</script>", url, 200, 0, False), None
         number = int(url.split("page=")[-1])
         if case == "timeout" and number == 2:
             raise TimeoutError
         if case == "first" or (case == "second" and number == 2):
             return None, "timeout"
-        html = '<ul id="moreData"></ul>' if number == 2 and case == "end" else (
-            f'<ul id="moreData"><li><div class="user-flag"><a class="userLink" href="/model/u{number}">A</a></div></li></ul>'
-        )
+        if case == "empty-profile" and number == 2:
+            html = '<div id="profileContent"><div class="noSubscriptions">None</div></div>'
+        elif number == 2 and case == "end":
+            html = '<ul id="moreData"></ul>'
+        else:
+            html = f'<ul id="moreData"><li><div class="user-flag"><a class="userLink" href="/model/u{number}">A</a></div></li></ul>'
         return PowFetchResult(html, url, 200, 0, False), None
 
     monkeypatch.setattr(TaskHttpContext, "fetch_with_pow", fetch)
     client.put("/api/settings", json={"ph_cookie": "sess=x", "ph_logged_in_username": "owner", "xh_cookie": "sess=x"})
-    response = client.get("/api/subscriptions", params={"site": "xhamster" if case == "xh-partial" else "pornhub"})
-    if case == "first":
+    response = client.get("/api/subscriptions", params={"site": "xhamster" if case.startswith("xh-") else "pornhub"})
+    if case in ("first", "xh-logged-out"):
         assert response.status_code == 502
         return
     assert response.status_code == 200
     body = response.json()
     assert len(body["subscriptions"]) == (50 if case == "limit" else 1)
-    assert body["complete"] == (case == "end")
-    assert bool(body["warning"]) == (case != "end")
+    expected_complete = case in ("end", "empty-profile", "xh-empty-dict", "xh-empty-redirect")
+    assert body["complete"] == expected_complete
+    assert bool(body["warning"]) == (not expected_complete)
 
 
 def test_manual_targets_broadcast_once_and_log_clear_carries_watermark(client):

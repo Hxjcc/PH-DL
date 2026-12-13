@@ -2863,20 +2863,43 @@ async def fetch_xhamster_subscriptions_detailed(
         except OSError:
             warnings.append(f"{label}订阅第 {number} 页连接中断或超时")
             return None
-        if (res is None or res.status_code >= 400 or
-                f"/my/subscriptions/{section}" not in (res.final_url or "").lower() or
-                "/login" in (res.final_url or "").lower()):
+        final_url = res.final_url or "" if res is not None else ""
+        final_low = final_url.lower()
+        if res is None or res.status_code >= 400 or "/login" in final_low:
             warnings.append(f"{label}订阅第 {number} 页获取失败")
             return None
+        final_path = urllib.parse.urlparse(final_url).path.rstrip("/").lower()
         initials = extract_xhamster_initials(res.text) or {}
+        if f"/my/subscriptions/{section}" not in final_path:
+            # xHamster redirects an empty subscriptions tab (e.g. 0 channels) back to /my/subscriptions.
+            empty_state = initials.get("subscriptionsEmptyStateComponent")
+            is_logged_out = isinstance(empty_state, dict) and empty_state.get("isAuth") is False
+            if final_path == "/my/subscriptions" and not is_logged_out and (
+                initials.get("userId")
+                or isinstance(initials.get("profile"), dict)
+                or (isinstance(empty_state, dict) and empty_state.get("isAuth") is True)
+                or isinstance(initials.get("subscriptionsPageComponent"), dict)
+            ):
+                if number == 1:
+                    successful_sections += 1
+                return {}
+            warnings.append(f"{label}订阅第 {number} 页获取失败")
+            return None
         layout = initials.get("layoutPage") or {}
         channel_section = initials.get("channelsSectionComponent") or {}
         if section == "users":
-            valid = isinstance(initials.get("subscriptionsUsersCollection"), list)
+            users_col = initials.get("subscriptionsUsersCollection")
+            valid = (
+                isinstance(users_col, list)
+                or users_col == {}
+                or isinstance(initials.get("subscriptionsUsersPaging"), dict)
+            )
         else:
-            valid = isinstance(layout, dict) and isinstance(layout.get(section), list)
-            if section == "channels" and isinstance(channel_section, dict):
-                valid = valid or isinstance(channel_section.get("channels"), list)
+            sec_items = layout.get(section) if isinstance(layout, dict) else None
+            valid = isinstance(sec_items, list) or sec_items == {}
+            if not valid and section == "channels" and isinstance(channel_section, dict):
+                ch_items = channel_section.get("channels")
+                valid = isinstance(ch_items, list) or ch_items == {}
         if not valid:
             warnings.append(f"{label}订阅第 {number} 页结构异常")
             return None

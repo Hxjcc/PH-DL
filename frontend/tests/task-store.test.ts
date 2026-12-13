@@ -8,7 +8,7 @@ import { SESSION_CACHE_KEY, SESSION_CACHE_MAX_CHARS, SESSION_LOGOUT_KEY } from '
 import { buildExportFilename } from '../src/utils/exportFilename'
 import { isDefaultHistoryQuery, parseHistoryRouteQuery } from '../src/utils/historyRoute'
 import { computeJobLiveMetrics, resolveJobVisual } from '../src/utils/jobMeta'
-import type { JobDetailResponse, JobStatus, OverviewResponse, RuntimeSettings, TargetRecord, VideoListResponse, WsMessage } from '../src/types/api'
+import type { JobDetailResponse, JobRecord, JobStatus, OverviewResponse, RuntimeSettings, TargetRecord, VideoListResponse, WsMessage } from '../src/types/api'
 import { makeJob, makeJobItem } from './fixtures'
 
 afterEach(() => {
@@ -1371,6 +1371,37 @@ test('initial WS with cached jobs and reconnect supersede stale list requests', 
     resolve({ items: [active] })
     await vi.advanceTimersByTimeAsync(0)
     assert.equal(store.jobs[0].status, 'completed')
+  } finally { store.handleUnauthorized() }
+})
+
+test('cold-boot ensureJobs waits for a superseding WS-triggered refresh before resolving', async () => {
+  vi.useFakeTimers()
+  mockSessionStorage('/jobs')
+  const store = useAppStore(createPinia())
+  store.authenticated = true
+  let resolveFirst!: (value: { items: JobRecord[] }) => void
+  let resolveSecond!: (value: { items: JobRecord[] }) => void
+  vi.spyOn(api, 'listJobs')
+    .mockImplementationOnce(() => new Promise(ready => { resolveFirst = ready }))
+    .mockImplementationOnce(() => new Promise(ready => { resolveSecond = ready }))
+  startTestEventStream(store)
+  try {
+    const client = store._wsClient as EventStreamClient
+    const pending = store.ensureJobs()
+    let settled = false
+    void pending.then(() => { settled = true })
+    await vi.advanceTimersByTimeAsync(0)
+    client.ws!.onopen?.(new Event('open'))
+    await vi.advanceTimersByTimeAsync(0)
+    resolveFirst({ items: [job(1, 'running', 1)] })
+    await vi.advanceTimersByTimeAsync(0)
+    assert.equal(settled, false)
+    assert.equal(store.jobsLoaded, false)
+    resolveSecond({ items: [job(1, 'completed', 2)] })
+    await pending
+    assert.equal(settled, true)
+    assert.equal(store.jobsLoaded, true)
+    assert.equal(store.jobs[0]?.status, 'completed')
   } finally { store.handleUnauthorized() }
 })
 

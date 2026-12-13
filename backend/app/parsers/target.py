@@ -295,6 +295,14 @@ async def fetch_subscriptions(
         tree = HTMLParser(res.text)
         container = select_one(tree, main_sels)
         if not container:
+            if select_one(tree, [
+                "#profileContent",
+                ".subscriptionsContainer",
+                "#subscriptionsContainer",
+                ".noSubscriptions",
+                ".emptySubscriptions",
+            ]):
+                break
             incomplete(f"订阅第 {page_num} 页未识别到订阅列表，请重试")
             break
 
