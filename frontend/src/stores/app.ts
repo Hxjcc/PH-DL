@@ -973,7 +973,7 @@ export const useAppStore = defineStore('app', {
       this.authChecked = true
       this.hydratedFromCache = false
       if (this.authenticated) {
-        if (!deferPrefetch) this.startRealtime()
+        this.startRealtime()
         if (initialRouteName) {
           await this.ensureRouteData(initialRouteName, filteredHistory)
         } else {

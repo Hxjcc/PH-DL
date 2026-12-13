@@ -172,7 +172,7 @@ async function handleClear() {
         <div class="min-w-0">
           <h1 class="text-lg sm:text-xl font-bold tracking-tight text-foreground">实时日志</h1>
           <p class="text-xs sm:text-sm text-muted-foreground mt-0.5">
-            后端解析、下载与 rclone 上传的实时输出流
+            后端解析、下载与 Rclone 上传的实时输出流
           </p>
         </div>
       </div>

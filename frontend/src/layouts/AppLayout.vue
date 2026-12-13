@@ -400,7 +400,7 @@ onMounted(() => {
                 ? 'bg-emerald-500 status-dot-glow-emerald'
                 : 'bg-zinc-400'
             "
-            class="h-8 w-8 sm:h-7 px-0 justify-center sm:w-auto sm:px-2.5"
+            class="h-8 w-8 sm:h-7 sm:min-w-[82px] px-0 justify-center sm:w-auto sm:px-2.5"
             :title="store.wsConnected ? 'WebSocket 实时同步已连接' : '连接中断，正在重连'"
           >
             <span class="hidden sm:inline">{{ store.wsConnected ? '实时同步' : '重连中' }}</span>

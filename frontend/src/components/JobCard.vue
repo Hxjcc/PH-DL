@@ -1212,15 +1212,16 @@ async function downloadExportTxt() {
         <div v-else class="space-y-2.5">
           <div v-if="itemFilterPills.length > 1" class="flex flex-wrap items-center justify-between gap-2">
             <div class="flex items-center gap-1.5 flex-nowrap overflow-x-auto no-scrollbar mobile-scroll-fade-r pr-5 max-sm:py-0.5 max-sm:-my-0.5 sm:pr-0 sm:overflow-visible max-w-full sm:flex-wrap">
-              <button
+              <Button
                 v-for="pill in itemFilterPills"
                 :key="pill.value"
-                type="button"
+                variant="outline"
+                size="xs"
                 :aria-pressed="itemStatusFilter === pill.value"
                 :class="[
-                  'inline-flex items-center gap-1.5 h-7 sm:h-6 px-2.5 rounded-full border text-[11px] font-medium shrink-0 transition-colors cursor-pointer select-none tabular-nums',
+                  'h-7 sm:h-6 px-2.5 rounded-full text-[11px] font-medium gap-1.5 shrink-0 shadow-none hover:shadow-none tabular-nums',
                   itemStatusFilter === pill.value
-                    ? 'border-brand/35 bg-brand/10 dark:bg-brand/15 text-brand'
+                    ? 'border-brand/35 bg-brand/10 dark:bg-brand/15 text-brand hover:bg-brand/10 hover:border-brand/35 dark:hover:bg-brand/15'
                     : 'border-border bg-card text-muted-foreground hover:text-foreground hover:border-foreground/20',
                 ]"
                 @pointerenter="prefetchFilterPill(pill.value)"
@@ -1229,7 +1230,7 @@ async function downloadExportTxt() {
                 <span v-if="pill.dot" :class="['w-1.5 h-1.5 rounded-full shrink-0', pill.dot]" />
                 <span>{{ pill.label }}</span>
                 <span class="font-mono text-[10px] opacity-80">{{ pill.count }}</span>
-              </button>
+              </Button>
             </div>
             <span v-if="filteredTotal > ITEMS_PER_PAGE || showSwitchLoading" class="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground tabular-nums">
               <Loader2 v-if="showSwitchLoading" class="w-3 h-3 animate-spin shrink-0 text-brand" />

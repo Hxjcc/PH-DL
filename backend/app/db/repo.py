@@ -20,6 +20,7 @@ STATUS_RANK = {"baseline": 1, "downloaded": 2, "uploaded": 3}
 _SCAN_JOB_KINDS = frozenset({"manual_target", "manual_urls", "auto_update", "check_updates", "baseline_sync", "resume_temp"})
 _BASELINE_METADATA_FILTER = """
     status = 'baseline' AND (video_page_url != '') = 1
+    AND metadata_unavailable = 0
     AND (quality = '' OR (site != 'xhamster' AND file_size <= 0))
 """
 _RECALCULATE_JOB_COUNTS = """
@@ -949,8 +950,16 @@ class Repository:
             size = update.get("file_size")
             published = update.get("published_at")
             duration = update.get("duration_seconds")
-            if quality or size or published or duration:
-                videos.append((quality or None, size or None, published or None, duration or None, update["viewkey"]))
+            unavailable = 1 if update.get("mark_unavailable") else (0 if update.get("status") == "done" else None)
+            if quality or size or published or duration or unavailable is not None:
+                videos.append((
+                    quality or None,
+                    size or None,
+                    published or None,
+                    duration or None,
+                    unavailable,
+                    update["viewkey"],
+                ))
             items.append((
                 update["status"], quality, size, self.redact_diagnostic(update.get("error_message", "")),
                 now, update["item_id"], update["viewkey"],
@@ -959,7 +968,8 @@ class Repository:
             if videos:
                 async with conn.executemany(
                     """UPDATE videos SET quality=COALESCE(?, quality), file_size=COALESCE(?, file_size),
-                           published_at=COALESCE(?, published_at), duration_seconds=COALESCE(?, duration_seconds)
+                           published_at=COALESCE(?, published_at), duration_seconds=COALESCE(?, duration_seconds),
+                           metadata_unavailable=COALESCE(?, metadata_unavailable)
                        WHERE viewkey=? AND status='baseline'""", videos,
                 ):
                     pass
@@ -1027,7 +1037,8 @@ class Repository:
             END,
             upload_requested = COALESCE(?, videos.upload_requested),
             published_at = CASE WHEN excluded.published_at != '' THEN excluded.published_at ELSE videos.published_at END,
-            duration_seconds = CASE WHEN excluded.duration_seconds > 0 THEN excluded.duration_seconds ELSE videos.duration_seconds END
+            duration_seconds = CASE WHEN excluded.duration_seconds > 0 THEN excluded.duration_seconds ELSE videos.duration_seconds END,
+            metadata_unavailable = CASE WHEN excluded.status != 'baseline' THEN 0 ELSE videos.metadata_unavailable END
         WHERE excluded.status != 'baseline'
            OR (? != '' AND excluded.site != videos.site)
            OR (excluded.title != '' AND excluded.title != videos.title)

@@ -393,22 +393,23 @@ function confirm() {
 
       <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
         <div class="flex flex-wrap items-center gap-1.5" role="group" aria-label="按追更状态筛选">
-          <button
+          <Button
             v-for="pill in trackFilterPills"
             :key="pill.value"
-            type="button"
+            variant="outline"
+            size="xs"
             :aria-pressed="trackFilter === pill.value"
             :class="[
-              'inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors cursor-pointer select-none tabular-nums',
+              'h-6 px-2.5 rounded-full text-[11px] font-medium gap-1 shadow-none hover:shadow-none tabular-nums',
               trackFilter === pill.value
-                ? 'border-brand/40 bg-brand/10 dark:bg-brand/15 text-brand'
+                ? 'border-brand/40 bg-brand/10 dark:bg-brand/15 text-brand hover:bg-brand/10 hover:border-brand/40 dark:hover:bg-brand/15'
                 : 'border-border bg-card text-muted-foreground hover:text-foreground',
             ]"
             @click="trackFilter = pill.value"
           >
             <span>{{ pill.label }}</span>
             <span class="font-mono text-[10px] opacity-80">{{ pill.count }}</span>
-          </button>
+          </Button>
           <span v-if="filtered.length !== availableItems.length" class="ml-1 tabular-nums">
             当前显示 {{ filtered.length }} 个
           </span>

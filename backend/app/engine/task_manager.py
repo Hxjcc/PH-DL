@@ -4383,6 +4383,7 @@ class TaskManager:
         chunk_size = max(20, min(50, int(settings.max_concurrent_video_details) * 2))
         detail_failures = 0
         size_failures = 0
+        skipped_count = 0
         completed_count = 0
 
         timeout = aiohttp.ClientTimeout(total=25.0, connect=10.0, sock_read=20.0)
@@ -4426,10 +4427,12 @@ class TaskManager:
                     detail = detail_by_viewkey.get(candidate["viewkey"])
                     if detail is not None and detail.error == "操作已取消":
                         continue
-                    if detail is not None and detail.filtered_out:
+                    if detail is not None and (detail.filtered_out or (not detail.download_url and detail.error == "404 无效/已删除视频")):
+                        skipped_count += 1
                         updates.append({
                             "item_id": item_ids[candidate["viewkey"]], "viewkey": candidate["viewkey"],
                             "status": "skipped", "error_message": detail.error or "已跳过",
+                            "mark_unavailable": True,
                         })
                         continue
                     if detail is None or not detail.download_url:
@@ -4471,6 +4474,7 @@ class TaskManager:
                         elif probe_status in {404, 410} and quality_val:
                             status_val = "skipped"
                             err_msg = f"画质已保存，但源站媒体文件已失效 (HTTP {probe_status})"
+                            skipped_count += 1
                         else:
                             status_val = "failed"
                             err_msg = "画质已保存，但无法确认媒体文件大小"
@@ -4481,6 +4485,7 @@ class TaskManager:
                             "published_at": (detail.published_at or "").strip(),
                             "duration_seconds": max(0, int(detail.duration_seconds or 0)),
                             "status": status_val, "error_message": err_msg,
+                            "mark_unavailable": status_val == "skipped",
                         })
 
                 if ctx.cancel_event.is_set():
@@ -4500,9 +4505,10 @@ class TaskManager:
             )
             return
 
+        skipped_part = f"，跳过 {skipped_count} 条" if skipped_count else ""
         self.events.emit_log(
             "INFO",
-            f"元数据补全完成：成功 {completed_count} 条，"
+            f"元数据补全完成：成功 {completed_count} 条{skipped_part}，"
             f"详情失败 {detail_failures} 条，大小获取失败 {size_failures} 条。",
             job_id=job_id,
         )

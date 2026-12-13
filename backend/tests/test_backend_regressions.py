@@ -1369,6 +1369,64 @@ async def test_enrich_metadata_skips_disabled_and_410_dead_cdn_while_failing_tra
     assert items["vk_timeout"]["status"] == "failed"
     assert items["vk_timeout"]["error_message"] == "画质已保存，但无法确认媒体文件大小"
     assert job["failed_items"] == 1 and job["skipped_items"] == 2
+    # Permanently unavailable disabled/410 baseline records leave the enrichment queue; transient failure remains.
+    assert await repo.count_baseline_metadata_candidates() == 1
+    remaining = await repo.list_baseline_metadata_candidates()
+    assert [row["viewkey"] for row in remaining] == ["vk_timeout"]
+    assert (await repo.get_video("vk_disabled"))["metadata_unavailable"] == 1
+    assert (await repo.get_video("vk_gone410"))["metadata_unavailable"] == 1
+    assert (await repo.get_video("vk_timeout"))["metadata_unavailable"] == 0
+    stats = await repo.get_video_stats()
+    assert stats["baseline_missing_metadata"] == 1
+
+
+async def test_schema_v19_migration_backfills_unavailable_baseline_metadata_and_keeps_covering_index(tmp_path):
+    import sqlite3
+    from contextlib import closing
+    from app.db.schema import MIGRATIONS, SCHEMA_SQL, SCHEMA_VERSION
+
+    db_path = tmp_path / "v18.db"
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.executescript(SCHEMA_SQL)
+        for version, commands in MIGRATIONS:
+            if version <= 18:
+                for sql in commands:
+                    conn.execute(sql)
+        conn.execute("PRAGMA user_version = 18")
+        conn.execute(
+            "INSERT INTO videos(viewkey, site, title, uploader, target_type, quality, video_page_url, status, created_at) "
+            "VALUES ('dead1', 'pornhub', 'Dead', 'u', 'model', '', 'https://www.pornhub.com/view_video.php?viewkey=dead1', 'baseline', '2026-01-01T00:00:00Z'),"
+            "       ('gone1', 'pornhub', 'Gone', 'u', 'model', '2160p', 'https://www.pornhub.com/view_video.php?viewkey=gone1', 'baseline', '2026-01-01T00:00:01Z'),"
+            "       ('live1', 'pornhub', 'Live', 'u', 'model', '', 'https://www.pornhub.com/view_video.php?viewkey=live1', 'baseline', '2026-01-01T00:00:02Z')"
+        )
+        conn.execute(
+            "INSERT INTO jobs(id, kind, status, label, params_json, created_at) "
+            "VALUES (157, 'enrich_metadata', 'completed', '基线画质与大小补全', '{}', '2026-12-13T05:17:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO job_items(job_id, viewkey, status, error_message, updated_at) "
+            "VALUES (157, 'dead1', 'skipped', '视频已被禁用/下架', '2026-12-13T05:17:04Z'),"
+            "       (157, 'gone1', 'skipped', '画质已保存，但源站媒体文件已失效 (HTTP 410)', '2026-12-13T05:17:04Z')"
+        )
+        conn.commit()
+
+    db = Database(db_path)
+    await db.connect()
+    try:
+        assert await db.schema_version() == SCHEMA_VERSION
+        repo = Repository(db)
+        assert await repo.count_baseline_metadata_candidates() == 1
+        assert (await repo.get_video_stats())["baseline_missing_metadata"] == 1
+        assert [row["viewkey"] for row in await repo.list_baseline_metadata_candidates()] == ["live1"]
+        plan = await db.fetch_all(
+            "EXPLAIN QUERY PLAN SELECT COUNT(*), "
+            "COALESCE(SUM(CASE WHEN status = 'baseline' AND (video_page_url != '') = 1 AND metadata_unavailable = 0 "
+            "AND (quality = '' OR (site != 'xhamster' AND file_size <= 0)) THEN 1 ELSE 0 END), 0) "
+            "FROM videos"
+        )
+        assert "COVERING INDEX idx_videos_stats_cover" in str(plan)
+    finally:
+        await db.close()
 
 
 async def test_download_mp4_fast_fails_non_retryable_when_refreshed_url_still_returns_410(tmp_path, monkeypatch):

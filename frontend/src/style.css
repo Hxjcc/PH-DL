@@ -156,10 +156,19 @@
     background-color: var(--background);
     color: var(--foreground);
     font-family: var(--font-sans);
+    font-size-adjust: from-font;
     font-optical-sizing: auto;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
+  }
+
+  @supports not (font-size-adjust: from-font) {
+    html,
+    body,
+    #app {
+      line-height: 1.5;
+    }
   }
 
   ::-webkit-scrollbar {

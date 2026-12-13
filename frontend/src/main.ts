@@ -22,12 +22,55 @@ const preferNativeSystemFonts =
   typeof window !== 'undefined' &&
   Boolean(window.matchMedia?.('(pointer: coarse)')?.matches)
 
-let webFontsTriggered = Boolean(document.getElementById('app-fonts-stylesheet')) || preferNativeSystemFonts
+let webFontsPromise: Promise<void> | null = null
 
-function loadDeferredWebFonts(): void {
-  if (webFontsTriggered) return
-  webFontsTriggered = true
-  void import('./fonts').catch(() => {})
+function loadWebFonts(): Promise<void> {
+  if (preferNativeSystemFonts || document.getElementById('app-fonts-stylesheet')) {
+    return Promise.resolve()
+  }
+  if (!webFontsPromise) {
+    webFontsPromise = import('./fonts').then(
+      () => {},
+      () => {},
+    )
+  }
+  return webFontsPromise
+}
+
+function waitForFontsStylesheet(): Promise<void> {
+  const link = document.getElementById('app-fonts-stylesheet') as HTMLLinkElement | null
+  if (!link) return Promise.resolve()
+  return waitForSingleStylesheet(link)
+}
+
+function waitForNextFrame(): Promise<void> {
+  if (typeof requestAnimationFrame !== 'function') return Promise.resolve()
+  return new Promise((resolve) => requestAnimationFrame(() => resolve()))
+}
+
+async function waitForBootFonts(maxWaitMs = 900): Promise<void> {
+  if (preferNativeSystemFonts || typeof document === 'undefined' || !('fonts' in document)) return
+  let timer: ReturnType<typeof setTimeout> | null = null
+  try {
+    await Promise.race([
+      (async () => {
+        await loadWebFonts()
+        await waitForFontsStylesheet()
+        // Wait two rAF ticks so the browser commits style/layout for the mounted #app
+        // with fonts.css active and queues every visible unicode-range slice before fonts.ready.
+        await waitForNextFrame()
+        await waitForNextFrame()
+        await document.fonts.ready
+      })(),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, maxWaitMs)
+      }),
+    ])
+  } catch {
+    // Never block boot splash dismissal if font loading fails.
+  } finally {
+    if (timer !== null) clearTimeout(timer)
+  }
 }
 
 function waitForSingleStylesheet(link: HTMLLinkElement): Promise<void> {
@@ -135,7 +178,7 @@ export function boot(preloadedRoute?: PreloadedRoute): void {
       store.startRealtime()
     }
     const run = () => {
-      loadDeferredWebFonts()
+      void loadWebFonts()
       if (store.authenticated) {
         if (includeRealtimeAndData) {
           store.prefetchAll(filteredHistory)
@@ -161,16 +204,22 @@ export function boot(preloadedRoute?: PreloadedRoute): void {
     void (async () => {
       let filteredHistory = false
       try {
-        await Promise.all([router.isReady(), waitForAppStylesheet(), waitForMountTarget()])
+        await Promise.all([
+          router.isReady(),
+          waitForAppStylesheet(),
+          waitForMountTarget(),
+          !preferNativeSystemFonts ? loadWebFonts() : Promise.resolve(),
+        ])
         const route = router.currentRoute.value
         filteredHistory = hasHistoryFilters(route)
         // The pre-paint #boot-splash already covered cold JS/CSS/auth bootstrap from 0ms,
-        // so mount behind it and reveal once without flashing a second entry loader.
+        // so mount behind it and reveal once without flashing a second entry loader or font swap.
         if (store.authenticated && !route.meta.public) {
           markBrowserEntry()
         }
         app.mount('#app')
         await nextTick()
+        await waitForBootFonts(900)
         await waitForCalmFrames({ requiredFrames: 2, minCalmMs: 80, maxFrameMs: 30, maxWaitMs: 360 })
         dismissBootSplash(true, () => scheduleDeferredWarmup(true, filteredHistory))
       } catch {

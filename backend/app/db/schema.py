@@ -1,6 +1,6 @@
 """Unified SQLite database schema and versioned migrations."""
 
-SCHEMA_VERSION = 18
+SCHEMA_VERSION = 19
 
 TARGET_IDENTITY_TYPE = """
     CASE
@@ -382,6 +382,22 @@ MIGRATIONS: list[tuple[int, list[str]]] = [
             "CREATE INDEX IF NOT EXISTS idx_videos_quality_published "
             "ON videos(quality, published_at DESC, "
             "COALESCE(downloaded_at, uploaded_at, created_at) DESC, viewkey DESC);",
+        ],
+    ),
+    (
+        19,
+        [
+            "ALTER TABLE videos ADD COLUMN metadata_unavailable INTEGER NOT NULL DEFAULT 0;",
+            "UPDATE videos SET metadata_unavailable = 1 "
+            "WHERE status = 'baseline' AND EXISTS ("
+            "SELECT 1 FROM job_items ji JOIN jobs j ON j.id = ji.job_id "
+            "WHERE j.kind = 'enrich_metadata' AND ji.viewkey = videos.viewkey AND ji.status = 'skipped' "
+            "AND (ji.error_message LIKE '%禁用%' OR ji.error_message LIKE '%下架%' OR ji.error_message LIKE '%删除%' "
+            "OR ji.error_message LIKE '%私密%' OR ji.error_message LIKE '%HTTP 410%' "
+            "OR ji.error_message LIKE '%HTTP 404%' OR ji.error_message LIKE '%HTTP 423%'));",
+            "DROP INDEX IF EXISTS idx_videos_stats_cover;",
+            "CREATE INDEX IF NOT EXISTS idx_videos_stats_cover "
+            "ON videos(site, status, published_at, quality, file_size, metadata_unavailable, (video_page_url != ''));",
         ],
     ),
 ]

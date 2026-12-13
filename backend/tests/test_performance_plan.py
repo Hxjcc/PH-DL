@@ -19,7 +19,7 @@ from app.api.jobs import get_job_detail
 from app.config import EnvSettings, RuntimeSettings
 from app.db.database import Database
 from app.db.repo import Repository
-from app.db.schema import MIGRATIONS, SCHEMA_SQL
+from app.db.schema import MIGRATIONS, SCHEMA_SQL, SCHEMA_VERSION
 from app.engine import task_manager
 from app.engine.disk_scheduler import AdaptiveDiskScheduler, GIB, MIB, SmartUploadPool, UploadQueuedItem
 from app.engine.events import EventBus, SubscriberQueue
@@ -131,7 +131,7 @@ async def test_v18_history_reader_isolation_and_query_plan(tmp_path):
     db = Database(path)
     await db.connect()
     try:
-        assert await db.schema_version() == 18
+        assert await db.schema_version() == SCHEMA_VERSION
         repo = Repository(db)
         await repo.upsert_video("sample", quality="720")
         async with db.history_read() as hist:

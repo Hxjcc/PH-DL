@@ -1163,7 +1163,7 @@ async function handleClearTemp() {
             <div class="download-options">
               <label :class="{ 'download-option-disabled': form.export_only }" :title="form.export_only ? '仅导出链接时不执行下载或上传' : undefined">
                 <Switch v-model="form.auto_upload" :disabled="form.export_only" />
-                <span>自动 rclone 上传并删本地</span>
+                <span>自动 Rclone 上传并删本地</span>
               </label>
               <label :class="{ 'download-option-disabled': form.export_only }" :title="form.export_only ? '仅导出链接时不执行下载或上传' : undefined">
                 <Switch v-model="form.redownload" :disabled="form.export_only" />

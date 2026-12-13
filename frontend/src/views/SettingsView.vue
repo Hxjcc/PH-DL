@@ -121,8 +121,8 @@ const RCLONE_STRATEGY_OPTIONS = [
 
 const RCLONE_CHECKSUM_MODE_OPTIONS = [
   { label: '按网盘自动（推荐）', value: 'auto' },
-  { label: '始终跳过 rclone 校验', value: 'ignore' },
-  { label: '始终启用 rclone 校验', value: 'always' },
+  { label: '始终跳过 Rclone 校验', value: 'ignore' },
+  { label: '始终启用 Rclone 校验', value: 'always' },
 ] as const
 
 function cloneSettings(src: RuntimeSettings): SettingsInput
@@ -507,7 +507,7 @@ watch(activeRemoteType, (rtype) => {
 const tabs = [
   { value: 'cookie', label: 'Cookie 与账号', icon: Cookie },
   { value: 'download', label: '下载与背压', icon: Sliders },
-  { value: 'rclone', label: 'rclone 上传', icon: CloudUpload },
+  { value: 'rclone', label: 'Rclone 上传', icon: CloudUpload },
   { value: 'notify', label: '追更与通知', icon: Bell },
   { value: 'selectors', label: '解析选择器', icon: Code2 },
 ] as const
@@ -839,7 +839,7 @@ async function handleTestNotify() {
         <div class="min-w-0">
           <h1 class="text-lg sm:text-xl font-bold tracking-tight text-foreground">系统设置</h1>
           <p class="text-xs sm:text-sm text-muted-foreground mt-0.5">
-            管理登录 Cookie、下载并发与磁盘背压、rclone 云端上传及通知策略
+            管理登录 Cookie、下载并发与磁盘背压、Rclone 云端上传及通知策略
           </p>
         </div>
       </div>
@@ -1210,7 +1210,7 @@ async function handleTestNotify() {
         <div>
           <h3 class="text-sm font-semibold text-foreground">并发与磁盘背压控制</h3>
           <p class="text-xs text-muted-foreground mt-0.5">
-            当待上传文件堆积或剩余磁盘空间低于阈值时，引擎会自动降档并发并等待 rclone 释放空间
+            当待上传文件堆积或剩余磁盘空间低于阈值时，引擎会自动降档并发并等待 Rclone 释放空间
           </p>
         </div>
 
@@ -1287,7 +1287,7 @@ async function handleTestNotify() {
           <div class="flex items-center gap-3">
             <Switch v-model="form.uploader_enabled" />
             <div>
-              <div class="text-sm font-semibold text-foreground">启用 rclone 自动上传并删除本地文件</div>
+              <div class="text-sm font-semibold text-foreground">启用 Rclone 自动上传并删除本地文件</div>
               <div class="text-[11px] text-muted-foreground">
                 边下边传：校验网盘文件无误后即刻清理本地副本
               </div>
@@ -1421,7 +1421,7 @@ async function handleTestNotify() {
           <div class="grid grid-cols-1 md:grid-cols-3 gap-3 items-end pt-0.5">
             <div
               class="space-y-1"
-              title="按网盘自动：Google Drive / OneDrive / Dropbox 自动走 rclone 流式内置校验（免二次读盘）；PikPak / S3 / WebDAV / 包装盘自动加 --ignore-checksum 并走外部 lsjson 复核；多盘接力按当前目标盘实时切换"
+              title="按网盘自动：Google Drive / OneDrive / Dropbox 自动走 Rclone 流式内置校验（免二次读盘）；PikPak / S3 / WebDAV / 包装盘自动加 --ignore-checksum 并走外部 lsjson 复核；多盘接力按当前目标盘实时切换"
             >
               <label class="text-xs font-medium text-foreground">校验策略（多盘接力自动切换）</label>
               <Select v-model="form.rclone_checksum_mode" :options="RCLONE_CHECKSUM_MODE_OPTIONS" />
@@ -1429,7 +1429,7 @@ async function handleTestNotify() {
             <div class="md:col-span-2 flex flex-wrap items-center gap-x-6 gap-y-2 md:h-9">
               <label class="inline-flex items-center gap-2 text-xs text-foreground/85 cursor-pointer">
                 <Switch v-model="form.rclone_ignore_size" />
-                <span>跳过 rclone 大小检查</span>
+                <span>跳过 Rclone 大小检查</span>
               </label>
               <label
                 class="inline-flex items-center gap-2 text-xs text-foreground/85 cursor-pointer"
