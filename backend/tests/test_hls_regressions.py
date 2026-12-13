@@ -342,7 +342,10 @@ async def test_refresh_playlist_rejects_mp4_and_mp4_refresh_rejects_hls(tmp_path
     app = web.Application()
     app.router.add_get("/{path:.*}", serve)
 
+    refresh_calls = {"hls": 0, "mp4": 0}
+
     async def fake_mp4_detail(*args, **kwargs):
+        refresh_calls["hls"] += 1
         return VideoDetail(
             viewkey="xhFmt1",
             title="Fmt",
@@ -354,6 +357,7 @@ async def test_refresh_playlist_rejects_mp4_and_mp4_refresh_rejects_hls(tmp_path
         )
 
     async def fake_hls_detail(*args, **kwargs):
+        refresh_calls["mp4"] += 1
         return VideoDetail(
             viewkey="xhFmt2",
             title="Fmt",
@@ -364,6 +368,7 @@ async def test_refresh_playlist_rejects_mp4_and_mp4_refresh_rejects_hls(tmp_path
             video_format="hls",
         )
 
+    monkeypatch.setattr(hls.shutil, "which", lambda _: "ffmpeg")
     monkeypatch.setattr(hls, "fetch_single_video_detail", fake_mp4_detail)
     monkeypatch.setattr(downloader, "fetch_single_video_detail", fake_hls_detail)
 
@@ -373,6 +378,7 @@ async def test_refresh_playlist_rejects_mp4_and_mp4_refresh_rejects_hls(tmp_path
             tmp_path, session=session, playlist_url=hls_url, viewkey="xhFmt1",
             max_attempts=2, retry_delay_base=0,
         ))
+        assert refresh_calls["hls"] >= 1
         assert not hls_res.success and hls_res.retryable and hls_res.download_url == hls_url
 
         mp4_url = str(server.make_url("/expired.mp4"))
@@ -392,4 +398,5 @@ async def test_refresh_playlist_rejects_mp4_and_mp4_refresh_rejects_hls(tmp_path
             retry_delay_base=0,
             retry_delay_max=0,
         )
+        assert refresh_calls["mp4"] >= 1
         assert not mp4_res.success and mp4_res.download_url == mp4_url
