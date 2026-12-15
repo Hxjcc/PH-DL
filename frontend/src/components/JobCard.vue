@@ -105,6 +105,7 @@ const loadingItems = ref(false)
 const showSwitchLoading = ref(false)
 const busyAction = ref(false)
 const detailsMounted = ref(props.defaultExpanded)
+const detailsSettled = ref(props.defaultExpanded)
 const renderFullPage = ref(false)
 let cancelFullPageRender: (() => void) | null = null
 const itemsLoaded = ref(false)
@@ -114,6 +115,7 @@ const deletePopoverDefaultOpen = ref(false)
 const itemStatusFilter = ref('all')
 const ITEMS_PER_PAGE = 50
 const INITIAL_RENDER_ITEMS = 12
+const SCROLL_VIEWPORT_ROWS = 9
 const itemPage = ref(1)
 const itemListScrollRef = ref<HTMLElement | null>(null)
 
@@ -195,12 +197,24 @@ const hasNoJobItems = computed(
     props.job.kind === 'baseline_sync'
 )
 const detailsOpen = computed(() => expanded.value)
+const loadingFirstPage = computed<boolean>((wasLoading) => {
+  // While leaving, keep the loader even if the request finishes and warms the cache.
+  if (!expanded.value && detailsMounted.value) return wasLoading ?? false
+  return loadingItems.value && totalAllItems.value === 0 && items.value.length === 0
+})
+// A finished task with a full viewport has a predictable toolbar, list and optional pager.
+// Give the loading state the same layout key so a fast response doesn't restart the reveal.
+const reserveListHeight = computed(() =>
+  loadingFirstPage.value && !isActive.value && itemStatusFilter.value === 'all' &&
+  itemPage.value === 1 && props.job.total_items >= SCROLL_VIEWPORT_ROWS
+)
 const detailsContentKey = computed(() => {
-  if (loadingItems.value && totalAllItems.value === 0 && items.value.length === 0) return 'loading'
+  if (loadingFirstPage.value && !reserveListHeight.value) return 'loading'
   if (itemsLoadError.value && totalAllItems.value === 0 && items.value.length === 0) return 'error'
-  if (totalAllItems.value === 0) return 'empty'
-  const heightBucket = visibleItems.value.length >= 9 ? '9+' : String(visibleItems.value.length)
-  return `ready:${heightBucket}:${totalItemPages.value > 1 ? 1 : 0}`
+  if (!reserveListHeight.value && totalAllItems.value === 0) return 'empty'
+  const rows = reserveListHeight.value ? props.job.total_items : visibleItems.value.length
+  const hasPager = reserveListHeight.value ? props.job.total_items > ITEMS_PER_PAGE : totalItemPages.value > 1
+  return `ready:${Math.min(rows, SCROLL_VIEWPORT_ROWS)}:${hasPager ? 1 : 0}`
 })
 
 function statusPillClass(variant: ReturnType<typeof jobStatusMeta>['variant']) {
@@ -270,10 +284,9 @@ const visibleItems = computed(() =>
     ? items.value
     : filteredItems.value.slice(itemPageStart.value, itemPageStart.value + ITEMS_PER_PAGE)
 )
+const stagingItems = computed(() => !renderFullPage.value && visibleItems.value.length > INITIAL_RENDER_ITEMS)
 const renderedItems = computed(() =>
-  renderFullPage.value || visibleItems.value.length <= INITIAL_RENDER_ITEMS
-    ? visibleItems.value
-    : visibleItems.value.slice(0, INITIAL_RENDER_ITEMS)
+  stagingItems.value ? visibleItems.value.slice(0, INITIAL_RENDER_ITEMS) : visibleItems.value
 )
 const itemIndexWidthClass = computed(() => {
   const maxIndex = itemPageStart.value + visibleItems.value.length
@@ -532,13 +545,13 @@ function cancelPrefetchItems() {
 }
 
 function schedulePrefetchItems() {
-  if (!props.routeActive || expanded.value || hasNoJobItems.value || loadingItems.value || hoverPrefetch || !store.authenticated || hasMatchingItemsCache()) {
+  if (!props.routeActive || detailsMounted.value || hasNoJobItems.value || loadingItems.value || hoverPrefetch || !store.authenticated || hasMatchingItemsCache()) {
     return
   }
   cancelPrefetchItems()
   prefetchTimer = setTimeout(() => {
     prefetchTimer = null
-    if (!props.routeActive || expanded.value || hasNoJobItems.value || !store.authenticated || hasMatchingItemsCache()) return
+    if (!props.routeActive || detailsMounted.value || hasNoJobItems.value || !store.authenticated || hasMatchingItemsCache()) return
     const controller = new AbortController()
     hoverPrefetch = controller
     void store.prefetchJobDetail(props.job.id, currentItemQuery(), controller.signal).finally(() => {
@@ -550,17 +563,6 @@ function schedulePrefetchItems() {
 function stopFullPageRenderSchedule() {
   cancelFullPageRender?.()
   cancelFullPageRender = null
-}
-
-function scheduleFullPageRender() {
-  if (renderFullPage.value || !expanded.value || visibleItems.value.length <= INITIAL_RENDER_ITEMS) return
-  stopFullPageRenderSchedule()
-  cancelFullPageRender = scheduleAfterPaint(() => {
-    cancelFullPageRender = null
-    if (expanded.value && detailsMounted.value) {
-      renderFullPage.value = true
-    }
-  })
 }
 
 function stopSpeculativePrefetches() {
@@ -579,8 +581,6 @@ onBeforeUnmount(() => {
   stopSpeculativePrefetches()
   clearSwitchLoadingTimer()
 })
-
-let detailsSettled = props.defaultExpanded
 
 async function ensureItemsLoaded(force = false) {
   if (hasNoJobItems.value) return
@@ -644,26 +644,22 @@ async function ensureItemsLoaded(force = false) {
 
 async function toggleExpand() {
   cancelPrefetchItems()
-  stopFullPageRenderSchedule()
   expanded.value = !expanded.value
   emit('activate', props.job.id, expanded.value)
   if (expanded.value) {
     detailsMounted.value = true
     await ensureItemsLoaded()
   } else {
-    detailsSettled = false
+    detailsSettled.value = false
     ++itemsLoadSeq
     loadingItems.value = false
     clearSwitchLoadingTimer()
-    // Trim scrolled-off rows before collapsing so the 240ms clip transition only carries the visible viewport.
-    if (!itemListScrollRef.value || itemListScrollRef.value.scrollTop <= 4) {
-      renderFullPage.value = false
-    }
     stopSpeculativePrefetches()
   }
 }
 
 function ensureFullPageRendered() {
+  if (!expanded.value || !props.routeActive) return
   stopFullPageRenderSchedule()
   if (!renderFullPage.value) {
     renderFullPage.value = true
@@ -671,48 +667,38 @@ function ensureFullPageRendered() {
 }
 
 function handleDetailsSettled() {
-  detailsSettled = true
-  if (expanded.value && visibleItems.value.length > INITIAL_RENDER_ITEMS) {
-    scheduleFullPageRender()
-  }
+  if (expanded.value) detailsSettled.value = true
 }
 
 function handleDetailsAfterLeave() {
-  detailsSettled = false
-  stopFullPageRenderSchedule()
-  if (!expanded.value) {
-    detailsMounted.value = false
-    renderFullPage.value = false
-    itemPage.value = 1
-  }
+  if (expanded.value) return
+  // Trimming earlier changes the scrollbar thumb while the list is still visible.
+  detailsMounted.value = false
+  renderFullPage.value = false
+  itemPage.value = 1
 }
 
+// A click also updates defaultExpanded via the parent. Only the actual transition
+// and the available rows determine when the rest of the page can render.
 watch(
-  () => visibleItems.value.length,
-  (len) => {
-    if (detailsSettled && expanded.value && detailsMounted.value && !renderFullPage.value && len > INITIAL_RENDER_ITEMS) {
-      scheduleFullPageRender()
-    }
-  }
-)
-
-watch(
-  () => props.defaultExpanded,
-  async (val) => {
-    if (!val) return
-    const alreadyExpanded = expanded.value && detailsMounted.value
-    if (!expanded.value) {
-      expanded.value = true
-    }
-    detailsMounted.value = true
-    if (!alreadyExpanded) {
-      await ensureItemsLoaded()
-    } else if (visibleItems.value.length > INITIAL_RENDER_ITEMS) {
-      scheduleFullPageRender()
-    }
+  () => detailsSettled.value && expanded.value && props.routeActive && stagingItems.value,
+  (ready) => {
+    stopFullPageRenderSchedule()
+    if (!ready) return
+    cancelFullPageRender = scheduleAfterPaint(() => {
+      cancelFullPageRender = null
+      renderFullPage.value = true
+    })
   },
   { immediate: true }
 )
+
+watch(() => props.defaultExpanded, async (open) => {
+  if (!open || expanded.value) return
+  expanded.value = true
+  detailsMounted.value = true
+  await ensureItemsLoaded()
+})
 
 watch(
   [() => props.job.total_items, () => props.job.status],
@@ -724,12 +710,14 @@ watch(
 )
 
 watch(
-  () => props.routeActive && expanded.value ? props.job.id : null,
+  // Releasing a pin can evict the rows immediately, even mid-collapse.
+  () => props.routeActive && detailsMounted.value ? props.job.id : null,
   (id, _, onCleanup) => {
     if (id === null || hasNoJobItems.value) return
+    onCleanup(store.pinJobDetail(id))
+    if (!expanded.value) return
     // Expanding can reuse the request from hovering over the collapsed card.
     hoverPrefetch = undefined
-    onCleanup(store.pinJobDetail(id))
     ensureItemsLoaded()
   },
   { immediate: true, flush: 'sync' }
@@ -1176,6 +1164,7 @@ async function downloadExportTxt() {
     <AnimatedCollapse
       :id="`job-details-${job.id}`"
       :open="detailsOpen"
+      :paused="detailsOpen && !routeActive"
       :content-key="detailsContentKey"
       @after-enter="handleDetailsSettled"
       @after-resize="handleDetailsSettled"
@@ -1186,9 +1175,13 @@ async function downloadExportTxt() {
         class="job-details border-t border-border bg-surface-subtle/50 dark:bg-surface-subtle/25 px-2.5 sm:px-5 py-2.5 sm:py-3.5"
         @click="!focused && emit('activate', job.id, true)"
       >
-        <div v-if="loadingItems && totalAllItems === 0 && items.length === 0" class="py-5 flex items-center justify-center gap-2 text-xs text-muted-foreground leading-none">
-          <Loader2 class="w-3.5 h-3.5 animate-spin shrink-0 text-brand" />
-          <span>加载视频明细...</span>
+        <div v-if="loadingFirstPage" class="space-y-2.5">
+          <div class="flex items-center justify-center gap-2 text-xs text-muted-foreground leading-none" :class="reserveListHeight ? 'h-7 sm:h-6' : 'py-5'">
+            <Loader2 class="w-3.5 h-3.5 animate-spin shrink-0 text-brand" />
+            <span>加载视频明细...</span>
+          </div>
+          <div v-if="reserveListHeight" class="h-96" aria-hidden="true" />
+          <div v-if="reserveListHeight && job.total_items > ITEMS_PER_PAGE" class="h-9 sm:h-8" aria-hidden="true" />
         </div>
 
         <div v-else-if="itemsLoadError && totalAllItems === 0 && items.length === 0" class="py-4 flex flex-wrap items-center justify-center gap-2 text-xs text-muted-foreground">
@@ -1268,6 +1261,7 @@ async function downloadExportTxt() {
             ref="itemListScrollRef"
             :class="[
               'job-items-scroll space-y-1.5 max-h-96 overflow-y-auto pr-0.5 sm:pr-1 transition-opacity duration-150',
+              stagingItems && 'job-items-staging',
               showSwitchLoading && 'opacity-65',
             ]"
             @scroll.passive="ensureFullPageRendered"
@@ -1278,6 +1272,7 @@ async function downloadExportTxt() {
               :class="[
                 'job-item-row rounded-lg border border-border/80 bg-card px-2.5 sm:px-3.5 py-2 sm:py-2.5 space-y-1.5 sm:space-y-2 transition-colors hover:border-foreground/20',
                 idx >= 8 && 'cv-deferred-job-item',
+                idx >= 8 && (item.status === 'done' || item.status === 'downloaded') && !item.error_message && 'job-item-compact',
               ]"
             >
               <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 sm:gap-2.5">
@@ -1525,5 +1520,27 @@ async function downloadExportTxt() {
 
 .job-items-scroll {
   contain: layout style paint;
+}
+
+/* Estimate just the content box while offscreen. Keep the measured size once painted. */
+.job-item-compact {
+  contain-intrinsic-block-size: auto 3.375rem; /* status, gap, link */
+}
+
+@media (min-width: 40rem) {
+  .job-item-compact {
+    contain-intrinsic-block-size: auto 1.5rem; /* single row with a 24px link */
+  }
+}
+
+/* Keep the gutter and native scrolling while the first 12 rows are staged. */
+.job-items-staging::-webkit-scrollbar-thumb {
+  background: transparent;
+}
+
+@supports not selector(::-webkit-scrollbar-thumb) {
+  .job-items-staging {
+    scrollbar-color: transparent transparent;
+  }
 }
 </style>

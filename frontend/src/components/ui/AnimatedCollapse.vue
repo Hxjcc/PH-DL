@@ -3,9 +3,11 @@ import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 const props = withDefaults(defineProps<{
   open?: boolean
+  paused?: boolean
   contentKey?: string | number | boolean
 }>(), {
   open: false,
+  paused: false,
   contentKey: '',
 })
 
@@ -113,6 +115,13 @@ function fallbackDelayFor(phase: Phase) {
   return RESIZE_DURATION_MS + 80
 }
 
+function scheduleFallback(token: number, phase: Phase, extraMs = 0) {
+  clearFallback()
+  // The view host pauses the CSS transition while hidden. Its timeout must wait too.
+  if (props.paused) return
+  fallbackTimer = setTimeout(() => finishTransition(token, phase), fallbackDelayFor(phase) + extraMs)
+}
+
 function animateHeight(fromPx: number, toPx: number, phase: Phase) {
   const el = wrapper.value
   if (!el) return
@@ -139,14 +148,13 @@ function animateHeight(fromPx: number, toPx: number, phase: Phase) {
     // the browser interpolates cleanly to the natural block-size without a second layout lock.
     wrapper.value.style.blockSize =
       supportsIntrinsicSize && phase !== 'leave' ? '' : `${toPx}px`
-    clearFallback()
-    fallbackTimer = setTimeout(() => finishTransition(token, phase), fallbackDelayFor(phase))
+    scheduleFallback(token, phase)
   }
 
   // Commit the initial fixed block-size cleanly, then start the transition on the next VSync frame.
   void el.offsetHeight
   if (typeof requestAnimationFrame === 'function') {
-    fallbackTimer = setTimeout(() => finishTransition(token, phase), fallbackDelayFor(phase) + 60)
+    scheduleFallback(token, phase, 60)
     rafId = requestAnimationFrame(() => {
       rafId = null
       startTransition()
@@ -172,8 +180,8 @@ onMounted(() => {
 })
 
 watch(
-  [() => props.open, () => props.contentKey],
-  async ([isOpen], [wasOpen]) => {
+  [() => props.open, () => props.contentKey, () => props.paused],
+  async ([isOpen, key], [wasOpen, oldKey]) => {
     const el = wrapper.value
     if (!el) return
     if (isOpen !== wasOpen) {
@@ -188,7 +196,7 @@ watch(
           return
         }
         activePhase = phase
-        fallbackTimer = setTimeout(() => finishTransition(token, phase), fallbackDelayFor(phase))
+        scheduleFallback(token, phase)
         return
       }
 
@@ -205,6 +213,10 @@ watch(
         const startHeight = Math.ceil(el.getBoundingClientRect().height)
         animateHeight(startHeight, 0, 'leave')
       }
+      return
+    }
+    if (key === oldKey) {
+      if (activePhase) scheduleFallback(animToken, activePhase)
       return
     }
     if (!isOpen) return

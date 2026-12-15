@@ -8,6 +8,7 @@ import { compileScript, compileTemplate, parse as parseSfc } from 'vue/compiler-
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { api } from '../src/api/client'
 import JobCard from '../src/components/JobCard.vue'
+import AnimatedCollapse from '../src/components/ui/AnimatedCollapse.vue'
 import Button from '../src/components/ui/Button.vue'
 import Select from '../src/components/ui/Select.vue'
 import VideoPlaybackDialog from '../src/components/VideoPlaybackDialog.vue'
@@ -354,6 +355,171 @@ test('an open JobCard warms two idle filters, keeps hover prefetch, and cancels 
     app.unmount()
     store.handleUnauthorized()
   }
+})
+
+test('focused JobCard stages the first 12 rows until enter and keeps the same scroll extent until leave', async () => {
+  vi.useFakeTimers()
+  vi.stubGlobal('requestAnimationFrame', (fn: () => void) => setTimeout(fn, 16))
+  vi.stubGlobal('cancelAnimationFrame', clearTimeout)
+  const pinia = createPinia()
+  const store = useAppStore(pinia)
+  store.authenticated = true
+  const job = { ...makeJob(161, 'completed', {}), total_items: 37 }
+  store.jobs = [job]
+  store.jobItems[161] = Array.from({ length: 37 }, (_, i) => makeJobItem(i + 1, 161, { status: 'done' }))
+  const getJob = vi.spyOn(api, 'getJob')
+  const focused = ref(false)
+  const active = ref(true)
+  let b!: Record<string, unknown>
+  const view = setupOnly(JobCard, bindings => { b = bindings })
+  const app = createTestApp(defineComponent({
+    render: () => h(view, {
+      job, defaultExpanded: focused.value, focused: focused.value, routeActive: active.value,
+      onActivate: (_id: number, open: boolean) => { focused.value = open },
+    }),
+  })).use(pinia)
+  app.mount(node())
+  const toggle = b.toggleExpand as () => Promise<void>
+  const settle = b.handleDetailsSettled as () => void
+  const leave = b.handleDetailsAfterLeave as () => void
+  const rendered = b.renderedItems as Ref<unknown[]>
+  const mounted = b.detailsMounted as Ref<boolean>
+  try {
+    await toggle()
+    await vi.advanceTimersByTimeAsync(200)
+    assert.equal(rendered.value.length, 12, 'focus feedback must not fill the list on the first frame')
+    settle()
+    active.value = false
+    await vi.advanceTimersByTimeAsync(40)
+    assert.equal(rendered.value.length, 12, 'leaving the view cancels the pending render')
+    active.value = true
+    await vi.advanceTimersByTimeAsync(20)
+    assert.equal(rendered.value.length, 37)
+    ;(b.itemListScrollRef as Ref<{ scrollTop: number }>).value = { scrollTop: 0 }
+    await toggle()
+    assert.equal(mounted.value, true)
+    assert.equal(rendered.value.length, 37)
+    await toggle()
+    leave() // A stale leave event cannot tear down a rapid reopen.
+    assert.equal(mounted.value, true)
+    assert.equal(rendered.value.length, 37)
+    await toggle()
+    leave()
+    assert.equal(mounted.value, false)
+    await toggle()
+    assert.equal(rendered.value.length, 12)
+    ;(b.ensureFullPageRendered as () => void)()
+    assert.equal(rendered.value.length, 37, 'manual scrolling still fills the list immediately')
+    assert.equal(getJob.mock.calls.length, 0)
+  } finally { app.unmount(); store.handleUnauthorized() }
+})
+
+function mountPendingJob(total: number) {
+  const pinia = createPinia()
+  const store = useAppStore(pinia)
+  store.authenticated = true
+  const job = { ...makeJob(161, 'completed', {}), total_items: total }
+  store.jobs = [job]
+  let release!: () => void
+  const pending = new Promise<void>(resolve => { release = resolve })
+  const getJob = vi.spyOn(api, 'getJob').mockImplementation(async () => {
+    await pending
+    return {
+      job, total, total_all: total, page: 1, page_size: 50, status: 'all', paginated: total > 500,
+      items: Array.from({ length: Math.min(total, 50) }, (_, i) => makeJobItem(i + 1, 161, { status: 'done' })),
+    }
+  })
+  let b!: Record<string, unknown>
+  const app = createTestApp(setupOnly(JobCard, bindings => { b = bindings }), { job }).use(pinia)
+  app.mount(node())
+  return {
+    b, store, getJob, release,
+    toggle: b.toggleExpand as () => Promise<void>,
+    unmount() { app.unmount(); store.handleUnauthorized() },
+  }
+}
+
+test.each([4, 37, 601])('first detail response keeps the reveal target for a capped list of %i items', async total => {
+  const { b, getJob, release, toggle, unmount } = mountPendingJob(total)
+  try {
+    const opening = toggle()
+    await nextTick()
+    const key = b.detailsContentKey as Ref<string>
+    const initialKey = key.value
+    assert.equal((b.reserveListHeight as Ref<boolean>).value, total >= 9)
+    release()
+    await opening
+    await vi.waitFor(() => assert.equal((b.loadingItems as Ref<boolean>).value, false))
+    assert.equal(key.value === initialKey, total >= 9)
+    assert.equal((b.renderedItems as Ref<unknown[]>).value.length, Math.min(total, 12))
+    assert.equal(getJob.mock.calls.length, 1)
+  } finally { unmount() }
+})
+
+test('closing while loading keeps the placeholder until leave even when the response arrives', async () => {
+  const { b, store, getJob, release, toggle, unmount } = mountPendingJob(37)
+  const loader = b.loadingFirstPage as Ref<boolean>
+  const reserved = b.reserveListHeight as Ref<boolean>
+  try {
+    const opening = toggle()
+    await nextTick()
+    assert.ok(loader.value && reserved.value)
+    await toggle()
+    assert.ok(loader.value && reserved.value)
+    release()
+    await opening
+    await vi.waitFor(() => assert.equal(store.jobItems[161]?.length, 37))
+    assert.ok(loader.value && reserved.value)
+    ;(b.handleDetailsAfterLeave as () => void)()
+    assert.equal(loader.value, false)
+    await toggle()
+    assert.equal(loader.value, false)
+    assert.equal((b.renderedItems as Ref<unknown[]>).value.length, 12)
+    assert.equal(getJob.mock.calls.length, 1)
+  } finally { unmount() }
+})
+
+test('an older job stays pinned until its leave finishes even when the detail cache is full', async () => {
+  const { b, store, release, toggle, unmount } = mountPendingJob(37)
+  try {
+    release()
+    await toggle()
+    await vi.waitFor(() => assert.equal(store.jobItems[161]?.length, 37))
+    ;(b.handleDetailsSettled as () => void)()
+    await nextTick()
+    assert.equal((b.renderedItems as Ref<unknown[]>).value.length, 37)
+    for (let id = 1; id <= 8; id++) {
+      store.jobItems[id] = [makeJobItem(1, id)]
+      store.touchJobDetail(id)
+    }
+    await toggle()
+    assert.equal((b.renderedItems as Ref<unknown[]>).value.length, 37)
+    ;(b.handleDetailsAfterLeave as () => void)()
+    assert.equal(store.jobItems[161], undefined)
+  } finally { unmount() }
+})
+
+test('a paused reveal waits for the view to resume before the fallback can finish it', async () => {
+  vi.useFakeTimers()
+  vi.stubGlobal('CSS', { supports: () => true })
+  const open = ref(false)
+  const paused = ref(false)
+  const entered = vi.fn()
+  const view = setupOnly(AnimatedCollapse, b => { (b.wrapper as Ref<object>).value = { style: {} } })
+  const app = createTestApp(defineComponent({
+    render: () => h(view, { open: open.value, paused: paused.value, onAfterEnter: entered }),
+  }))
+  app.mount(node())
+  try {
+    open.value = true
+    await vi.advanceTimersByTimeAsync(100)
+    paused.value = true
+    await vi.advanceTimersByTimeAsync(600)
+    assert.equal(entered.mock.calls.length, 0)
+    paused.value = false
+    await vi.advanceTimersByTimeAsync(400)
+    assert.equal(entered.mock.calls.length, 1)
+  } finally { app.unmount() }
 })
 
 test('history initializes its single list branch synchronously and keeps selection when the viewport changes', async () => {
