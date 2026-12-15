@@ -384,10 +384,12 @@ test('focused JobCard stages the first 12 rows until enter and keeps the same sc
   const leave = b.handleDetailsAfterLeave as () => void
   const rendered = b.renderedItems as Ref<unknown[]>
   const mounted = b.detailsMounted as Ref<boolean>
+  const spacer = b.stagedSpacerStyle as Ref<Record<string, string> | undefined>
   try {
     await toggle()
     await vi.advanceTimersByTimeAsync(200)
     assert.equal(rendered.value.length, 12, 'focus feedback must not fill the list on the first frame')
+    assert.deepEqual(spacer.value, { '--staged-compact': '25', '--staged-regular': '0' })
     settle()
     active.value = false
     await vi.advanceTimersByTimeAsync(40)
@@ -395,6 +397,7 @@ test('focused JobCard stages the first 12 rows until enter and keeps the same sc
     active.value = true
     await vi.advanceTimersByTimeAsync(20)
     assert.equal(rendered.value.length, 37)
+    assert.equal(spacer.value, undefined)
     ;(b.itemListScrollRef as Ref<{ scrollTop: number }>).value = { scrollTop: 0 }
     await toggle()
     assert.equal(mounted.value, true)

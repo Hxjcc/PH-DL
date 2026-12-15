@@ -284,7 +284,23 @@ const visibleItems = computed(() =>
     ? items.value
     : filteredItems.value.slice(itemPageStart.value, itemPageStart.value + ITEMS_PER_PAGE)
 )
+function isCompactDeferredItem(item: JobItemRecord) {
+  return (item.status === 'done' || item.status === 'downloaded') && !item.error_message
+}
 const stagingItems = computed(() => !renderFullPage.value && visibleItems.value.length > INITIAL_RENDER_ITEMS)
+const stagedSpacerStyle = computed<Record<string, string> | undefined>(() => {
+  if (!stagingItems.value) return undefined
+  let compact = 0
+  let regular = 0
+  for (let i = INITIAL_RENDER_ITEMS; i < visibleItems.value.length; i += 1) {
+    if (isCompactDeferredItem(visibleItems.value[i])) compact += 1
+    else regular += 1
+  }
+  return {
+    '--staged-compact': String(compact),
+    '--staged-regular': String(regular),
+  }
+})
 const renderedItems = computed(() =>
   stagingItems.value ? visibleItems.value.slice(0, INITIAL_RENDER_ITEMS) : visibleItems.value
 )
@@ -1261,7 +1277,6 @@ async function downloadExportTxt() {
             ref="itemListScrollRef"
             :class="[
               'job-items-scroll space-y-1.5 max-h-96 overflow-y-auto pr-0.5 sm:pr-1 transition-opacity duration-150',
-              stagingItems && 'job-items-staging',
               showSwitchLoading && 'opacity-65',
             ]"
             @scroll.passive="ensureFullPageRendered"
@@ -1272,7 +1287,7 @@ async function downloadExportTxt() {
               :class="[
                 'job-item-row rounded-lg border border-border/80 bg-card px-2.5 sm:px-3.5 py-2 sm:py-2.5 space-y-1.5 sm:space-y-2 transition-colors hover:border-foreground/20',
                 idx >= 8 && 'cv-deferred-job-item',
-                idx >= 8 && (item.status === 'done' || item.status === 'downloaded') && !item.error_message && 'job-item-compact',
+                idx >= 8 && isCompactDeferredItem(item) && 'job-item-compact',
               ]"
             >
               <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 sm:gap-2.5">
@@ -1476,6 +1491,12 @@ async function downloadExportTxt() {
                 {{ visibleItemError(item) }}
               </div>
             </div>
+            <div
+              v-if="stagedSpacerStyle"
+              aria-hidden="true"
+              class="job-items-spacer pointer-events-none"
+              :style="stagedSpacerStyle"
+            />
           </div>
 
           <div
@@ -1533,14 +1554,21 @@ async function downloadExportTxt() {
   }
 }
 
-/* Keep the gutter and native scrolling while the first 12 rows are staged. */
-.job-items-staging::-webkit-scrollbar-thumb {
-  background: transparent;
+/* Reserve exact offscreen extent for staged rows so the scrollbar appears immediately at final proportion. */
+.job-items-spacer {
+  --row-compact: calc(3.375rem + 1rem + 2px);
+  --row-regular: calc(74px + 1rem + 2px);
+  height: calc(
+    var(--staged-compact, 0) * var(--row-compact) +
+    var(--staged-regular, 0) * var(--row-regular) +
+    (var(--staged-compact, 0) + var(--staged-regular, 0) - 1) * 0.375rem
+  );
 }
 
-@supports not selector(::-webkit-scrollbar-thumb) {
-  .job-items-staging {
-    scrollbar-color: transparent transparent;
+@media (min-width: 40rem) {
+  .job-items-spacer {
+    --row-compact: calc(1.5rem + 1.25rem + 2px);
+    --row-regular: calc(74px + 1.25rem + 2px);
   }
 }
 </style>
