@@ -36,6 +36,9 @@ const props = withDefaults(
 )
 
 const targetSrc = computed(() => resolveEffectiveAvatarSrc(props.src, props.fallbackSrc))
+const hasExplicitPosition = computed(() =>
+  /(?:^|\s)(?:[a-z0-9-]+:)*(?:absolute|fixed|sticky|static)(?:\s|$)/.test(props.containerClass),
+)
 const displayedSrc = ref(targetSrc.value)
 const revealed = ref(Boolean(displayedSrc.value && isAvatarDecoded(displayedSrc.value)))
 const imgRef = ref<HTMLImageElement | null>(null)
@@ -114,7 +117,8 @@ function handleError() {
 <template>
   <span
     :class="[
-      'relative inline-flex items-center justify-center overflow-hidden shrink-0',
+      !hasExplicitPosition && 'relative',
+      'inline-flex items-center justify-center overflow-hidden shrink-0',
       displayedSrc ? 'bg-secondary' : fallbackClass || 'bg-secondary',
       containerClass,
     ]"

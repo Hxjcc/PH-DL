@@ -8,6 +8,7 @@ import { compileScript, compileTemplate, parse as parseSfc } from 'vue/compiler-
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { api } from '../src/api/client'
 import JobCard from '../src/components/JobCard.vue'
+import SoftAvatar from '../src/components/SoftAvatar.vue'
 import AnimatedCollapse from '../src/components/ui/AnimatedCollapse.vue'
 import Button from '../src/components/ui/Button.vue'
 import Select from '../src/components/ui/Select.vue'
@@ -1380,4 +1381,41 @@ test.each([false, true])('deep task focus waits for the deferred rows and respec
     await vi.advanceTimersByTimeAsync(10)
     assert.equal(scrollIntoView.mock.calls.length, interrupted ? 0 : 1)
   } finally { app.unmount(); store.handleUnauthorized() }
+})
+
+test('SoftAvatar preserves explicit positioning and JobCard renders staggered pair and trio avatar clusters', async () => {
+  const { createSSRApp } = await import('vue')
+  const { renderToString } = await import('vue/server-renderer')
+
+  const plainHtml = await renderToString(
+    createSSRApp(SoftAvatar, { width: 24, height: 24, containerClass: 'w-6 h-6 rounded-full' }),
+  )
+  assert.match(plainHtml, /class="[^"]*\brelative\b[^"]*"/)
+
+  const absHtml = await renderToString(
+    createSSRApp(SoftAvatar, { width: 24, height: 24, containerClass: 'w-6 h-6 rounded-full absolute top-0 left-0' }),
+  )
+  assert.doesNotMatch(absHtml, /class="[^"]*\brelative\b[^"]*"/)
+  assert.match(absHtml, /class="[^"]*\babsolute\b[^"]*"/)
+
+  const pinia = createPinia()
+  const store = useAppStore(pinia)
+  store.authenticated = true
+  const mkTarget = (id: number, name: string): TargetRecord => ({
+    id, site: 'pornhub', username: name, display_name: name, target_type: 'model',
+    avatar_url: `https://cdn.example/${name}.jpg`, enabled: true, preferred_quality: '', created_at: '',
+    last_checked_at: null, last_new_count: 0, last_error: '',
+  })
+  store.targetsCache = [mkTarget(1, 'alpha'), mkTarget(2, 'beta'), mkTarget(3, 'gamma'), mkTarget(4, 'delta')]
+  try {
+    const pairApp = createSSRApp(JobCard, { job: { ...makeJob(163, 'completed', { target_ids: [1, 2] }), kind: 'auto_update' as const } }).use(pinia)
+    const pairHtml = await renderToString(pairApp)
+    assert.match(pairHtml, /\bjob-avatar-cluster--pair\b/)
+    assert.equal(pairHtml.match(/\bjob-avatar-cluster-item--\d\b/g)?.length, 2)
+
+    const trioApp = createSSRApp(JobCard, { job: { ...makeJob(164, 'completed', {}), kind: 'auto_update' as const } }).use(pinia)
+    const trioHtml = await renderToString(trioApp)
+    assert.match(trioHtml, /\bjob-avatar-cluster--trio\b/)
+    assert.equal(trioHtml.match(/\bjob-avatar-cluster-item--\d\b/g)?.length, 3)
+  } finally { store.handleUnauthorized() }
 })

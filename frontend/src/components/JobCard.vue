@@ -891,21 +891,44 @@ async function downloadExportTxt() {
 
             <!-- Multi-Creator Avatar Cluster -->
             <template v-else-if="visual.avatars.length > 1">
-              <div class="w-9 h-9 sm:w-10 sm:h-10 relative">
-                <template v-for="(av, idx) in visual.avatars.slice(0, 2)" :key="av.key">
+              <div
+                aria-hidden="true"
+                :class="[
+                  'job-avatar-cluster relative',
+                  visual.avatars.length === 2 ? 'job-avatar-cluster--pair' : 'job-avatar-cluster--trio',
+                ]"
+              >
+                <span
+                  v-for="(av, idx) in visual.avatars.slice(0, 3)"
+                  :key="av.key"
+                  :class="['job-avatar-cluster-item', `job-avatar-cluster-item--${idx}`]"
+                >
+                  <span
+                    v-if="av.isLiked"
+                    class="w-full h-full rounded-full bg-gradient-to-br from-rose-500 to-pink-600 text-white flex items-center justify-center"
+                  >
+                    <Heart class="w-2.5 h-2.5 fill-white/95" />
+                  </span>
+                  <span
+                    v-else-if="av.isFavorites"
+                    class="w-full h-full rounded-full bg-gradient-to-br from-red-500 to-rose-600 text-white flex items-center justify-center"
+                  >
+                    <Bookmark class="w-2.5 h-2.5 fill-white/95" />
+                  </span>
                   <SoftAvatar
+                    v-else
                     :src="av.avatarUrl"
                     :fallback-src="av.fallbackAvatarUrl"
-                    :width="24"
-                    :height="24"
-                    :container-class="`w-5.5 h-5.5 sm:w-6 sm:h-6 rounded-full ring-2 ring-card absolute ${idx === 0 ? 'top-0 left-0 z-10' : 'bottom-0 right-0'}`"
+                    :width="26"
+                    :height="26"
+                    container-class="w-full h-full rounded-full"
                     :fallback-class="`bg-gradient-to-br text-white text-[10px] font-semibold ${avatarGradient(av.name)}`"
                   >
                     <template #fallback>
                       <span>{{ av.name.slice(0, 1).toUpperCase() }}</span>
                     </template>
                   </SoftAvatar>
-                </template>
+                </span>
               </div>
             </template>
 
@@ -1533,6 +1556,133 @@ async function downloadExportTxt() {
 .job-card {
   overflow-anchor: none;
   contain: layout style;
+}
+
+.job-avatar-cluster {
+  --cluster-size: 2.25rem;
+  --cut-aa: 0.75px;
+  width: var(--cluster-size);
+  height: var(--cluster-size);
+}
+
+@media (min-width: 40rem) {
+  .job-avatar-cluster {
+    --cluster-size: 2.5rem;
+  }
+}
+
+.job-avatar-cluster-item {
+  position: absolute;
+  display: block;
+  width: var(--item-size);
+  height: var(--item-size);
+  border-radius: 9999px;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+.job-avatar-cluster-item::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  box-shadow: inset 0 0 0 1px rgba(128, 128, 128, 0.18);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--foreground) 12%, transparent);
+}
+
+/* 2-avatar diagonal staggered overlap with crescent cutout */
+.job-avatar-cluster--pair {
+  --item-size: calc(var(--cluster-size) * 0.65);
+  --cut-in: calc(var(--item-size) / 2 + 1.75px);
+  --cut-out: calc(var(--cut-in) + var(--cut-aa));
+}
+
+.job-avatar-cluster--pair .job-avatar-cluster-item--0 {
+  top: 0;
+  left: 0;
+  z-index: 2;
+}
+
+.job-avatar-cluster--pair .job-avatar-cluster-item--1 {
+  top: calc(var(--cluster-size) - var(--item-size));
+  left: calc(var(--cluster-size) - var(--item-size));
+  z-index: 1;
+  -webkit-mask-image: radial-gradient(
+    circle at calc(var(--cluster-size) * -0.025) calc(var(--cluster-size) * -0.025),
+    transparent var(--cut-in),
+    #000 var(--cut-out)
+  );
+  mask-image: radial-gradient(
+    circle at calc(var(--cluster-size) * -0.025) calc(var(--cluster-size) * -0.025),
+    transparent var(--cut-in),
+    #000 var(--cut-out)
+  );
+}
+
+/* 3-avatar equilateral staggered cluster with intersecting crescent cutouts */
+.job-avatar-cluster--trio {
+  --item-size: calc(var(--cluster-size) * 0.56);
+  --cut-in: calc(var(--item-size) / 2 + 1.5px);
+  --cut-out: calc(var(--cut-in) + var(--cut-aa));
+}
+
+.job-avatar-cluster--trio .job-avatar-cluster-item--0 {
+  top: calc(var(--cluster-size) * 0.0295);
+  left: calc(var(--cluster-size) * 0.22);
+  z-index: 3;
+}
+
+.job-avatar-cluster--trio .job-avatar-cluster-item--1 {
+  top: calc(var(--cluster-size) * 0.4105);
+  left: 0;
+  z-index: 2;
+  -webkit-mask-image: radial-gradient(
+    circle at calc(var(--cluster-size) * 0.5) calc(var(--cluster-size) * -0.101),
+    transparent var(--cut-in),
+    #000 var(--cut-out)
+  );
+  mask-image: radial-gradient(
+    circle at calc(var(--cluster-size) * 0.5) calc(var(--cluster-size) * -0.101),
+    transparent var(--cut-in),
+    #000 var(--cut-out)
+  );
+}
+
+.job-avatar-cluster--trio .job-avatar-cluster-item--2 {
+  top: calc(var(--cluster-size) * 0.4105);
+  left: calc(var(--cluster-size) * 0.44);
+  z-index: 1;
+  -webkit-mask-image:
+    radial-gradient(
+      circle at calc(var(--cluster-size) * 0.06) calc(var(--cluster-size) * -0.101),
+      transparent var(--cut-in),
+      #000 var(--cut-out)
+    ),
+    radial-gradient(
+      circle at calc(var(--cluster-size) * -0.16) calc(var(--cluster-size) * 0.28),
+      transparent var(--cut-in),
+      #000 var(--cut-out)
+    );
+  mask-image:
+    radial-gradient(
+      circle at calc(var(--cluster-size) * 0.06) calc(var(--cluster-size) * -0.101),
+      transparent var(--cut-in),
+      #000 var(--cut-out)
+    ),
+    radial-gradient(
+      circle at calc(var(--cluster-size) * -0.16) calc(var(--cluster-size) * 0.28),
+      transparent var(--cut-in),
+      #000 var(--cut-out)
+    );
+  -webkit-mask-composite: source-in;
+  mask-composite: intersect;
+}
+
+@supports not ((mask-image: radial-gradient(#000, transparent)) and (mask-composite: intersect)) {
+  .job-avatar-cluster-item {
+    box-shadow: 0 0 0 2px var(--card);
+  }
 }
 
 .job-details {
