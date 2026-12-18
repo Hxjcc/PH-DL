@@ -16,7 +16,7 @@ use phdl_backend::api::build_router;
 use phdl_backend::auth::{AuthManager, SESSION_COOKIE_NAME};
 use phdl_backend::config::EnvSettings;
 use phdl_backend::db::repo::{JobItemInput, TargetUpsert, VideoQuery, VideoUpsert};
-use phdl_backend::db::schema::SCHEMA_VERSION;
+use phdl_backend::db::schema::{SCHEMA_SQL, SCHEMA_VERSION};
 use phdl_backend::db::{Database, Repository};
 use phdl_backend::events::EventBus;
 use phdl_backend::loop_monitor::EventLoopMonitor;
@@ -760,74 +760,10 @@ async fn cookie_test_broadcasts_overview_changed_and_redacts_secrets() {
     state.db.close().await.expect("close db");
 }
 
-#[tokio::test]
-async fn python_sqlite_database_opens_losslessly_and_queries_cleanly() {
-    let guard = TempDirGuard(unique_dir("sqlite-compat"));
-    let copy_path = guard.0.join("phdl-copy.db");
-
-    // Prefer the real Python SQLite DB in the repository if present; otherwise create a
-    // synthetic legacy v19 database to verify migration and read parity in CI.
-    let repo_db = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .map(|root| root.join("data").join("phdl.db"));
-    let using_real_db = if let Some(ref src) = repo_db
-        && src.is_file()
-    {
-        std::fs::copy(src, &copy_path).expect("copy real phdl.db to temp dir");
-        true
-    } else {
-        // Synthetic Python-shaped database with pre-existing tables.
-        let conn = rusqlite::Connection::open(&copy_path).expect("create synthetic db");
-        conn.execute_batch(
-            "CREATE TABLE settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at TEXT NOT NULL);
-             CREATE TABLE targets (
-                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                 site TEXT NOT NULL DEFAULT 'pornhub',
-                 username TEXT NOT NULL,
-                 target_type TEXT NOT NULL DEFAULT 'model',
-                 display_name TEXT NOT NULL DEFAULT '',
-                 avatar_url TEXT NOT NULL DEFAULT '',
-                 enabled INTEGER NOT NULL DEFAULT 1,
-                 preferred_quality TEXT NOT NULL DEFAULT '',
-                 created_at TEXT NOT NULL DEFAULT '2026-01-01T00:00:00+00:00',
-                 last_checked_at TEXT,
-                 last_new_count INTEGER NOT NULL DEFAULT 0,
-                 last_error TEXT NOT NULL DEFAULT '',
-                 baseline_pending INTEGER NOT NULL DEFAULT 0,
-                 today_new_date TEXT NOT NULL DEFAULT '',
-                 today_new_count INTEGER NOT NULL DEFAULT 0,
-                 UNIQUE(site, username, target_type)
-             );
-             CREATE TABLE videos (
-                 viewkey TEXT PRIMARY KEY,
-                 site TEXT NOT NULL DEFAULT 'pornhub',
-                 title TEXT NOT NULL DEFAULT '',
-                 uploader TEXT NOT NULL DEFAULT '',
-                 target_type TEXT NOT NULL DEFAULT '',
-                 video_page_url TEXT NOT NULL DEFAULT '',
-                 quality TEXT NOT NULL DEFAULT '',
-                 status TEXT NOT NULL DEFAULT 'baseline',
-                 file_size INTEGER NOT NULL DEFAULT 0,
-                 duration_seconds INTEGER NOT NULL DEFAULT 0,
-                 published_at TEXT NOT NULL DEFAULT '',
-                 created_at TEXT NOT NULL DEFAULT '2026-01-01T00:00:00+00:00',
-                 downloaded_at TEXT,
-                 uploaded_at TEXT,
-                 local_path TEXT NOT NULL DEFAULT '',
-                 remote_path TEXT NOT NULL DEFAULT '',
-                 upload_requested INTEGER NOT NULL DEFAULT 0
-             );
-             INSERT INTO targets (site, username, target_type, display_name) VALUES ('pornhub', 'legacy_user', 'model', 'Legacy User');
-             INSERT INTO videos (viewkey, site, title, uploader, status) VALUES ('vk_legacy_1', 'pornhub', 'Legacy Video', 'legacy_user', 'uploaded');
-             PRAGMA user_version = 19;",
-        )
-        .expect("seed synthetic legacy db");
-        false
-    };
-
+async fn assert_sqlite_db_opens_losslessly(copy_path: &Path) {
     // Snapshot pre-open row counts directly with rusqlite before Rust Database touches it.
     let (pre_targets, pre_videos, pre_jobs): (i64, i64, i64) = {
-        let conn = rusqlite::Connection::open(&copy_path).expect("open pre-check");
+        let conn = rusqlite::Connection::open(copy_path).expect("open pre-check");
         let count_of = |table: &str| -> i64 {
             conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
                 .unwrap_or(0)
@@ -835,7 +771,7 @@ async fn python_sqlite_database_opens_losslessly_and_queries_cleanly() {
         (count_of("targets"), count_of("videos"), count_of("jobs"))
     };
 
-    let db = Database::new(&copy_path);
+    let db = Database::new(copy_path);
     db.connect().await.expect("connect Rust Database on copy");
     let repo = Repository::new(db.clone());
 
@@ -871,10 +807,44 @@ async fn python_sqlite_database_opens_losslessly_and_queries_cleanly() {
     let jobs = repo.list_jobs(200).await.expect("list jobs");
     assert_eq!(jobs.len() as i64, pre_jobs.min(200));
 
+    db.close().await.expect("close db");
+}
+
+#[tokio::test]
+async fn python_sqlite_database_opens_losslessly_and_queries_cleanly() {
+    let guard = TempDirGuard(unique_dir("sqlite-compat"));
+
+    // 1. Always verify full v1 -> v20 migration and lossless read on a synthetic legacy DB
+    // (runs deterministically both locally and on clean CI runners without `data/phdl.db`).
+    let synthetic_path = guard.0.join("phdl-synthetic.db");
+    {
+        let conn = rusqlite::Connection::open(&synthetic_path).expect("create synthetic db");
+        conn.execute_batch(SCHEMA_SQL).expect("seed base v1 schema");
+        conn.execute_batch(
+            "INSERT INTO targets (username, target_type, created_at)
+             VALUES ('legacy_user', 'model', '2026-01-01T00:00:00+00:00');
+             INSERT INTO videos (viewkey, title, uploader, target_type, status, created_at)
+             VALUES ('vk_legacy_1', 'Legacy Video', 'legacy_user', 'model', 'uploaded', '2026-01-01T00:00:00+00:00');
+             INSERT INTO jobs (kind, trigger, status, label, params_json, created_at)
+             VALUES ('manual_target', 'manual', 'completed', 'Legacy Job', '{}', '2026-01-01T00:00:00+00:00');",
+        )
+        .expect("seed synthetic legacy rows");
+    }
+    assert_sqlite_db_opens_losslessly(&synthetic_path).await;
+
+    // 2. When a real Python SQLite DB exists in `../data/phdl.db`, also verify a temp copy.
+    let repo_db = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .map(|root| root.join("data").join("phdl.db"));
+    if let Some(ref src) = repo_db
+        && src.is_file()
+    {
+        let copy_path = guard.0.join("phdl-real-copy.db");
+        std::fs::copy(src, &copy_path).expect("copy real phdl.db to temp dir");
+        assert_sqlite_db_opens_losslessly(&copy_path).await;
+    }
+
     // Also verify session cookie name constant matches frontend expectation.
     assert_eq!(SESSION_COOKIE_NAME, "phdl_session");
-    let _ = using_real_db;
-
-    db.close().await.expect("close db");
     let _ = HeaderValue::from_static("ok");
 }
