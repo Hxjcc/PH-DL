@@ -127,6 +127,25 @@ function cachedProfileMap(values: Record<string, string> | undefined, sanitize?:
     .map(([name, value]) => [name, sanitize ? sanitize(value) : value]))
 }
 
+function cachedJobErrorMessage(value: string | undefined): string | undefined {
+  const text = String(value || '').trim()
+  if (!text) return undefined
+  // Backend already redacts diagnostics before sending to clients; strip inline URL
+  // credentials or signed query params defensively while preserving human-readable banners.
+  const sanitized = text
+    .replace(/\bhttps?:\/\/[^\s"'<>]+/gi, (raw) => {
+      try {
+        const parsed = new URL(raw)
+        return `${parsed.origin}${parsed.pathname}`
+      } catch {
+        return ''
+      }
+    })
+    .trim()
+    .slice(0, 512)
+  return sanitized || undefined
+}
+
 function cachedJobSummary(job: JobRecord): JobRecord {
   const params = job.params || {}
   const urls = Array.isArray(params.urls) ? params.urls : undefined
@@ -141,6 +160,7 @@ function cachedJobSummary(job: JobRecord): JobRecord {
       'total_items', 'done_items', 'uploaded_items', 'failed_items', 'skipped_items',
     ]),
     label: String(job.label || '').slice(0, 512),
+    error_message: cachedJobErrorMessage(job.error_message),
     has_export_text: hasExport,
     params: {
       ...pick(params, [

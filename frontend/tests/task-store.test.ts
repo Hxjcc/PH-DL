@@ -181,7 +181,7 @@ test('session summaries only persist redacted credentials and allowlisted displa
   const store = seedRouteStore()
   try {
     const liveJob = { ...job(1, 'completed', 1), export_text: 'signed-media-url', params_json: 'raw-params',
-      error_message: 'job-error-secret', params: { urls: ['raw-url'], resume_count: 1, keywords: 'private-query',
+      error_message: '扫描未完成 https://user:error-secret@cdn.example/clip.mp4?token=signed-err', params: { urls: ['raw-url'], resume_count: 1, keywords: 'private-query',
         profile_avatars: { member: 'https://cdn.example/avatar.jpg?token=signed-avatar' } } }
     store.jobs = [liveJob]
     store.overview = { ...overview, current_job: liveJob }
@@ -229,8 +229,9 @@ test('session summaries only persist redacted credentials and allowlisted displa
     assert.equal(data.targetsCache[0].last_error, '')
     assert.deepEqual(data.historyCache.items[0], { ...history.items[0], local_path: '', remote_path: '', video_page_url: '' })
     assert.deepEqual(data.historyViewCache.items[0], { ...history.items[0], local_path: '', remote_path: '', video_page_url: '' })
+    assert.equal(data.jobs[0].error_message, '扫描未完成 https://cdn.example/clip.mp4')
     assert.doesNotMatch(storage.raw, /-secret|private-|signed-|raw-params|raw-url|proxy-password|avatar-password/)
-    assert.doesNotMatch(storage.raw, /"(?:export_text|error_message|params_json|urls|download_url)"/)
+    assert.doesNotMatch(storage.raw, /"(?:export_text|params_json|urls|download_url)"/)
     store.persistCache()
     vi.advanceTimersByTime(400)
     assert.equal(storage.writes, 1)
@@ -251,8 +252,8 @@ test('the first frame after reload has data for all six routes and identical job
     } }
     store.jobs = [
       creator,
-      { ...job(2, 'completed', 2), kind: 'baseline_sync', params: { target_id: target.id } },
-      { ...job(3, 'completed', 3), kind: 'auto_update', params: {} },
+      { ...job(2, 'partial_failed', 2), kind: 'baseline_sync', error_message: '所有配置的网盘均已达到限额', params: { target_id: target.id } },
+      { ...job(3, 'cancelled', 3), kind: 'auto_update', error_message: '扫描未完成，已取消', params: {} },
       { ...job(4, 'completed', 4), kind: 'check_updates', params: { target_ids: [target.id] } },
       { ...job(5, 'completed', 5), params: { urls: ['https://xhamster.com/videos/smoke-xh12345'], group_by_uploader: true } },
       { ...job(6, 'completed', 6), params: { urls: ['https://www.pornhub.com/view_video.php?viewkey=ph123'],
@@ -272,6 +273,8 @@ test('the first frame after reload has data for all six routes and identical job
     assert.deepEqual(hydrated.jobs[0].params, creator.params)
     assert.deepEqual(hydrated.jobs.slice(4, 6).map((row) => [row.params.url_count, row.params.site]), [[1, 'xhamster'], [1, 'pornhub']])
     assert.deepEqual(hydrated.jobs.map((row) => resolveJobVisual(row, hydrated.targetsCache || [])), liveVisuals)
+    assert.equal(hydrated.jobs[1].error_message, '所有配置的网盘均已达到限额')
+    assert.equal(hydrated.jobs[2].error_message, '扫描未完成，已取消')
     assert.deepEqual(hydrated.targetsCache?.[0], { ...target, last_error: '' })
     assert.deepEqual(hydrated.rcloneRemotesCache, remotes)
     assert.equal(hydrated.settingsCache?.serverchan_send_key, '********')

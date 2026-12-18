@@ -21,6 +21,7 @@ import { useAuthTransition } from '../composables/useAuthTransition'
 import { useCloseOnExternalScroll } from '../composables/useCloseOnExternalScroll'
 import { formatBytes } from '../utils/format'
 import { getErrorMessage } from '../utils/errors'
+import { APP_VERSION_LABEL } from '../utils/version'
 import BrandMark from '../components/BrandMark.vue'
 import ThemeToggleButton from '../components/ThemeToggleButton.vue'
 import Button from '../components/ui/Button.vue'
@@ -216,7 +217,12 @@ onMounted(() => {
           ]"
         >
           <div class="leading-none">
-            <div class="text-[15px] font-bold tracking-tight text-foreground">PH-DL</div>
+            <div class="flex items-center gap-1.5">
+              <span class="text-[15px] font-bold tracking-tight text-foreground">PH-DL</span>
+              <span class="rounded-md bg-secondary px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-muted-foreground ring-1 ring-inset ring-border/70">
+                {{ APP_VERSION_LABEL }}
+              </span>
+            </div>
             <div class="text-[11px] text-muted-foreground mt-0.5">Video Sync</div>
           </div>
         </div>
@@ -477,8 +483,13 @@ onMounted(() => {
                     <UserRound v-else class="w-4 h-4" />
                   </span>
                   <div class="min-w-0 flex-1">
-                    <div class="text-sm font-semibold text-foreground truncate">
-                      {{ store.accountUsername || 'PH-DL 控制台' }}
+                    <div class="flex items-center gap-1.5 min-w-0">
+                      <span class="text-sm font-semibold text-foreground truncate">
+                        {{ store.accountUsername || 'PH-DL 控制台' }}
+                      </span>
+                      <span class="shrink-0 rounded-md bg-secondary px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-muted-foreground ring-1 ring-inset ring-border/70">
+                        {{ APP_VERSION_LABEL }}
+                      </span>
                     </div>
                     <div class="mt-0.5 flex items-center gap-1.5 text-[11px] text-muted-foreground">
                       <span
