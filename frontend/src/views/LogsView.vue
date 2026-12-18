@@ -17,6 +17,7 @@ const levelFilter = ref('ALL')
 const search = ref('')
 const autoScroll = ref(true)
 const boxRef = ref<HTMLElement | null>(null)
+const listRef = ref<HTMLElement | null>(null)
 const logs = shallowRef(store.logs)
 const logsLoaded = ref(store.logsLoaded)
 const eventLoop = shallowRef(store.overview?.event_loop)
@@ -56,15 +57,256 @@ const loopHealth = computed(() => {
 })
 
 const INITIAL_TAIL_LOGS = 60
+const GLIDE_TAU_MS = 120
+const GLIDE_SETTLE_PX = 0.5
+const GLIDE_MIN_STEP_PX = 0.5
+const USER_SCROLL_UP_THRESHOLD_PX = 24
+const BOTTOM_REATTACH_PX = 16
+
 const renderAllLogs = ref(typeof requestAnimationFrame !== 'function')
 let cancelLogsHydrate: (() => void) | null = null
-let cancelScrollAfterPaint: (() => void) | null = null
+let pendingLogsSync: typeof store.logs | null = null
+let syncRafId = 0
+let glideRafId = 0
+let glideLastTime = 0
+let virtualScrollTop: number | null = null
+let lastProgrammaticScrollTop = 0
+let pausedByUserScroll = false
+let applyingDomPatch = false
+let touchStartY: number | null = null
+let syncGeneration = 0
 
 const renderedLogs = computed(() =>
   renderAllLogs.value || filtered.value.length <= INITIAL_TAIL_LOGS
     ? filtered.value
     : filtered.value.slice(-INITIAL_TAIL_LOGS)
 )
+
+function hasRaf(): boolean {
+  return typeof requestAnimationFrame === 'function'
+}
+
+function prefersReducedMotion(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches
+}
+
+function getMaxScrollTop(box: HTMLElement): number {
+  const clientHeight = typeof box.clientHeight === 'number' ? box.clientHeight : 0
+  return Math.max(0, box.scrollHeight - clientHeight)
+}
+
+function setGlidingClass(active: boolean) {
+  boxRef.value?.classList?.toggle('log-console-gliding', active)
+}
+
+function applyScrollTop(box: HTMLElement, top: number) {
+  const clamped = Math.max(0, Math.min(getMaxScrollTop(box), top))
+  box.scrollTop = clamped
+  lastProgrammaticScrollTop = box.scrollTop
+}
+
+function stopGlide() {
+  if (glideRafId) {
+    if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(glideRafId)
+    glideRafId = 0
+  }
+  glideLastTime = 0
+  virtualScrollTop = null
+  setGlidingClass(false)
+}
+
+function cancelPendingLogsSync() {
+  if (syncRafId) {
+    if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(syncRafId)
+    syncRafId = 0
+  }
+  pendingLogsSync = null
+}
+
+function stepGlide(now: number) {
+  glideRafId = 0
+  if (!routeActive || !autoScroll.value || !boxRef.value) {
+    stopGlide()
+    return
+  }
+  if (applyingDomPatch) {
+    glideRafId = requestAnimationFrame(stepGlide)
+    return
+  }
+  const box = boxRef.value
+  const maxTop = getMaxScrollTop(box)
+  let current = virtualScrollTop ?? box.scrollTop
+  const remaining = maxTop - current
+  if (remaining <= GLIDE_SETTLE_PX) {
+    applyScrollTop(box, maxTop)
+    stopGlide()
+    return
+  }
+  const dt = glideLastTime > 0 ? Math.min(48, Math.max(1, now - glideLastTime)) : 16.67
+  glideLastTime = now
+  const maxLag = Math.max((typeof box.clientHeight === 'number' ? box.clientHeight : 0) * 0.85, 280)
+  if (remaining > maxLag) {
+    current = maxTop - maxLag
+  }
+  const alpha = 1 - Math.exp(-dt / GLIDE_TAU_MS)
+  const delta = Math.max((maxTop - current) * alpha, GLIDE_MIN_STEP_PX)
+  const next = Math.min(maxTop, current + delta)
+  virtualScrollTop = next
+  applyScrollTop(box, next)
+  if (maxTop - next <= GLIDE_SETTLE_PX) {
+    applyScrollTop(box, maxTop)
+    stopGlide()
+    return
+  }
+  glideRafId = requestAnimationFrame(stepGlide)
+}
+
+function ensureGlideToBottom() {
+  if (!routeActive || !autoScroll.value || !boxRef.value) return
+  const box = boxRef.value
+  const maxTop = getMaxScrollTop(box)
+  if (!hasRaf() || prefersReducedMotion()) {
+    stopGlide()
+    applyScrollTop(box, maxTop)
+    return
+  }
+  const current = virtualScrollTop ?? box.scrollTop
+  if (maxTop - current <= GLIDE_SETTLE_PX) {
+    applyScrollTop(box, maxTop)
+    stopGlide()
+    return
+  }
+  if (virtualScrollTop === null) {
+    virtualScrollTop = box.scrollTop
+  }
+  setGlidingClass(true)
+  if (!glideRafId) {
+    // Advance one frame step before paint so motion starts immediately without a 1-frame stall.
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now()
+    glideLastTime = now - 16.67
+    stepGlide(now)
+  }
+}
+
+async function snapToBottom(force = false) {
+  if (!routeActive || (!force && !autoScroll.value)) return
+  stopGlide()
+  const gen = ++syncGeneration
+  await nextTick()
+  if (!routeActive || gen !== syncGeneration || !boxRef.value) return
+  if (!force && !autoScroll.value) return
+  applyScrollTop(boxRef.value, getMaxScrollTop(boxRef.value))
+}
+
+function pauseAutoScrollByUser() {
+  if (!autoScroll.value) return
+  pausedByUserScroll = true
+  autoScroll.value = false
+  stopGlide()
+}
+
+function onAutoScrollToggle(enabled: boolean) {
+  pausedByUserScroll = false
+  autoScroll.value = enabled
+  if (enabled) {
+    ensureGlideToBottom()
+  } else {
+    stopGlide()
+  }
+}
+
+function onBoxWheel(event: Event) {
+  const deltaY = Number((event as { deltaY?: number }).deltaY ?? 0)
+  if (deltaY < 0 && autoScroll.value && boxRef.value && getMaxScrollTop(boxRef.value) > 0) {
+    pauseAutoScrollByUser()
+  }
+}
+
+function onBoxTouchStart(event: Event) {
+  const touches = (event as { touches?: ArrayLike<{ clientY: number }> }).touches
+  touchStartY = touches && touches.length > 0 ? touches[0].clientY : null
+}
+
+function onBoxTouchMove(event: Event) {
+  if (touchStartY === null || !autoScroll.value || !boxRef.value || getMaxScrollTop(boxRef.value) <= 0) return
+  const touches = (event as { touches?: ArrayLike<{ clientY: number }> }).touches
+  if (!touches || touches.length === 0) return
+  const deltaY = touches[0].clientY - touchStartY
+  if (deltaY > 6) {
+    pauseAutoScrollByUser()
+  }
+}
+
+function onBoxScroll() {
+  const box = boxRef.value
+  if (!box) return
+  const maxTop = getMaxScrollTop(box)
+  const distFromBottom = maxTop - box.scrollTop
+  if (autoScroll.value) {
+    if (box.scrollTop < lastProgrammaticScrollTop - USER_SCROLL_UP_THRESHOLD_PX && distFromBottom > BOTTOM_REATTACH_PX * 2) {
+      pauseAutoScrollByUser()
+    }
+  } else if (pausedByUserScroll && distFromBottom <= BOTTOM_REATTACH_PX) {
+    pausedByUserScroll = false
+    autoScroll.value = true
+    applyScrollTop(box, maxTop)
+  }
+}
+
+async function applyLogsUpdate(nextEntries: typeof store.logs, snap = false) {
+  const box = boxRef.value
+  const anchorEl = !snap && listRef.value
+    ? (listRef.value.lastElementChild as HTMLElement | null)
+    : null
+  const prevOffsetTop = anchorEl && typeof anchorEl.offsetTop === 'number' ? anchorEl.offsetTop : null
+  const prevScrollTop = box ? (virtualScrollTop ?? box.scrollTop) : 0
+  const gen = ++syncGeneration
+  applyingDomPatch = true
+  logs.value = nextEntries
+  try {
+    await nextTick()
+  } finally {
+    if (gen === syncGeneration) applyingDomPatch = false
+  }
+  if (!routeActive || gen !== syncGeneration || !boxRef.value) return
+  const activeBox = boxRef.value
+  if (snap) {
+    stopGlide()
+    if (autoScroll.value) applyScrollTop(activeBox, getMaxScrollTop(activeBox))
+    return
+  }
+  if (anchorEl && anchorEl.isConnected && prevOffsetTop !== null) {
+    const evictedTopHeight = prevOffsetTop - anchorEl.offsetTop
+    if (evictedTopHeight !== 0) {
+      const compensated = Math.max(0, prevScrollTop - evictedTopHeight)
+      if (virtualScrollTop !== null) virtualScrollTop = compensated
+      applyScrollTop(activeBox, compensated)
+    }
+    if (autoScroll.value) {
+      ensureGlideToBottom()
+    }
+  } else if (autoScroll.value) {
+    stopGlide()
+    applyScrollTop(activeBox, getMaxScrollTop(activeBox))
+  }
+}
+
+function scheduleLogsSync(nextEntries: typeof store.logs) {
+  if (!hasRaf()) {
+    void applyLogsUpdate(nextEntries, false)
+    return
+  }
+  pendingLogsSync = nextEntries
+  if (syncRafId) return
+  syncRafId = requestAnimationFrame(() => {
+    syncRafId = 0
+    const next = pendingLogsSync
+    pendingLogsSync = null
+    if (!routeActive || !next) return
+    void applyLogsUpdate(next, false)
+  })
+}
 
 function scheduleFullLogsRender() {
   if (renderAllLogs.value) return
@@ -73,52 +315,60 @@ function scheduleFullLogsRender() {
     cancelLogsHydrate = null
     if (!routeActive) return
     const prevHeight = boxRef.value?.scrollHeight ?? 0
+    const prevTop = boxRef.value ? (virtualScrollTop ?? boxRef.value.scrollTop) : 0
+    const gen = ++syncGeneration
+    applyingDomPatch = true
     renderAllLogs.value = true
     void nextTick(() => {
-      if (!routeActive || !boxRef.value) return
-      if (autoScroll.value) {
-        boxRef.value.scrollTop = boxRef.value.scrollHeight
-      } else if (prevHeight > 0) {
-        const delta = boxRef.value.scrollHeight - prevHeight
-        if (delta > 0) boxRef.value.scrollTop += delta
+      if (gen === syncGeneration) applyingDomPatch = false
+      if (!routeActive || gen !== syncGeneration || !boxRef.value) return
+      const delta = boxRef.value.scrollHeight - prevHeight
+      if (delta > 0) {
+        const nextTop = prevTop + delta
+        if (virtualScrollTop !== null) virtualScrollTop = nextTop
+        applyScrollTop(boxRef.value, autoScroll.value && virtualScrollTop === null ? getMaxScrollTop(boxRef.value) : nextTop)
+      } else if (autoScroll.value && !glideRafId) {
+        applyScrollTop(boxRef.value, getMaxScrollTop(boxRef.value))
       }
     })
   })
 }
 
-async function scrollToBottom(force = false) {
-  if (!routeActive || (!force && !autoScroll.value)) return
-  await nextTick()
-  if (!routeActive || !boxRef.value) return
-  cancelScrollAfterPaint?.()
-  cancelScrollAfterPaint = scheduleAfterPaint(() => {
-    cancelScrollAfterPaint = null
-    if (routeActive && boxRef.value) {
-      boxRef.value.scrollTop = boxRef.value.scrollHeight
-    }
-  })
-}
+watch([levelFilter, search], () => {
+  if (autoScroll.value) {
+    void snapToBottom(false)
+  } else {
+    stopGlide()
+  }
+})
 
-watch(() => filtered.value.at(-1), () => { void scrollToBottom() })
 onViewActivated(() => {
   routeActive = true
+  let isFirstSync = true
   stopLiveUpdates = watch(
     [() => store.logs, () => store.logsLoaded, () => store.overview?.event_loop],
     ([entries, loaded, loop]) => {
-      logs.value = entries
       logsLoaded.value = loaded
       eventLoop.value = loop
+      if (isFirstSync) {
+        isFirstSync = false
+        logs.value = entries
+      } else if (entries !== logs.value && entries !== pendingLogsSync) {
+        scheduleLogsSync(entries)
+      }
     },
     { immediate: true },
   )
-  void scrollToBottom(true)
+  void snapToBottom(true)
   scheduleFullLogsRender()
 })
 
 function freezeLogs() {
   routeActive = false
-  cancelScrollAfterPaint?.()
-  cancelScrollAfterPaint = null
+  applyingDomPatch = false
+  syncGeneration += 1
+  cancelPendingLogsSync()
+  stopGlide()
   cancelLogsHydrate?.()
   cancelLogsHydrate = null
   stopLiveUpdates?.()
@@ -231,14 +481,14 @@ async function handleClear() {
 
           <Badge variant="secondary" class="hidden sm:inline-flex tabular-nums h-8 px-3 shrink-0">{{ filtered.length }} 条</Badge>
           <label class="inline-flex sm:hidden items-center gap-1.5 text-xs text-muted-foreground cursor-pointer shrink-0 select-none">
-            <Switch v-model="autoScroll" />
+            <Switch :model-value="autoScroll" @update:model-value="onAutoScrollToggle" />
             <span>自动滚底</span>
           </label>
         </div>
       </div>
 
       <label class="hidden sm:inline-flex items-center gap-2 text-xs text-muted-foreground cursor-pointer">
-        <Switch v-model="autoScroll" />
+        <Switch :model-value="autoScroll" @update:model-value="onAutoScrollToggle" />
         <span>自动滚动到底部</span>
       </label>
     </div>
@@ -247,7 +497,11 @@ async function handleClear() {
     <Card class="overflow-hidden">
       <div
         ref="boxRef"
-        class="p-2.5 sm:p-4 font-mono text-[11px] sm:text-xs leading-relaxed h-[calc(100dvh-22rem-env(safe-area-inset-bottom,0px))] sm:h-[calc(100dvh-17.5rem)] min-h-[260px] sm:min-h-[380px] overflow-y-auto overscroll-contain space-y-1 bg-surface-subtle/70 dark:bg-[#0c0c0f]"
+        class="log-console-scroll relative p-2.5 sm:p-4 font-mono text-[11px] sm:text-xs leading-relaxed h-[calc(100dvh-22rem-env(safe-area-inset-bottom,0px))] sm:h-[calc(100dvh-17.5rem)] min-h-[260px] sm:min-h-[380px] overflow-y-auto overscroll-contain bg-surface-subtle/70 dark:bg-[#0c0c0f]"
+        @wheel.passive="onBoxWheel"
+        @touchstart.passive="onBoxTouchStart"
+        @touchmove.passive="onBoxTouchMove"
+        @scroll.passive="onBoxScroll"
       >
         <div
           v-if="filtered.length === 0"
@@ -256,27 +510,26 @@ async function handleClear() {
           {{ logsLoaded ? '暂无日志，等待实时推送...' : '日志加载中...' }}
         </div>
 
-        <div
-          v-for="(entry, idx) in renderedLogs"
-          :key="entry.boot_id ? `${entry.boot_id}:${entry.id}` : entry.id"
-          :class="[
-            'flex flex-col sm:flex-row sm:items-start gap-0.5 sm:gap-2.5 px-2 sm:px-2.5 py-1.5 sm:py-1 rounded-lg hover:bg-card transition-colors',
-            renderedLogs.length > 60 && idx >= 25 && idx < renderedLogs.length - 30 && 'cv-deferred-log-row',
-          ]"
-        >
-          <div class="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
-            <span class="text-muted-foreground/75 shrink-0 tabular-nums">{{ formatLogTime(entry.ts) }}</span>
-            <span :class="['shrink-0 sm:w-16 font-semibold', levelStyle(entry.level)]">
-              [{{ entry.level }}]
-            </span>
-            <span
-              v-if="entry.job_id"
-              class="shrink-0 rounded-md bg-brand/12 px-1.5 text-[10px] sm:text-[11px] font-medium text-brand"
-            >
-              #{{ entry.job_id }}
-            </span>
+        <div v-else ref="listRef" class="space-y-1">
+          <div
+            v-for="entry in renderedLogs"
+            :key="entry.boot_id ? `${entry.boot_id}:${entry.id}` : entry.id"
+            class="log-console-row flex flex-col sm:flex-row sm:items-start gap-0.5 sm:gap-2.5 px-2 sm:px-2.5 py-1.5 sm:py-1 rounded-lg hover:bg-card"
+          >
+            <div class="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+              <span class="text-muted-foreground/75 shrink-0 tabular-nums">{{ formatLogTime(entry.ts) }}</span>
+              <span :class="['shrink-0 sm:w-16 font-semibold', levelStyle(entry.level)]">
+                [{{ entry.level }}]
+              </span>
+              <span
+                v-if="entry.job_id"
+                class="shrink-0 rounded-md bg-brand/12 px-1.5 text-[10px] sm:text-[11px] font-medium text-brand"
+              >
+                #{{ entry.job_id }}
+              </span>
+            </div>
+            <span class="text-foreground/90 break-words [overflow-wrap:anywhere] min-w-0">{{ entry.message }}</span>
           </div>
-          <span class="text-foreground/90 break-words [overflow-wrap:anywhere] min-w-0">{{ entry.message }}</span>
         </div>
       </div>
     </Card>

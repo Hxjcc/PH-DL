@@ -1530,6 +1530,34 @@ test.each([true, false])('delayed filter prefetch checks membership changes, str
   } finally { store.handleUnauthorized() }
 })
 
+test('overflow recovers the latest lost log clear and merges live logs with one refresh', async () => {
+  vi.useFakeTimers()
+  mockSessionStorage('/logs')
+  const store = seedRouteStore()
+  const send = startTestEventStream(store)
+  const entry = { ...log, boot_id: 'current', id: 7 }
+  let resolve!: (value: { items: typeof entry[] }) => void
+  const snapshot = vi.spyOn(api, 'getLogs').mockImplementationOnce(() => new Promise(r => { resolve = r }))
+  vi.spyOn(store, '_refreshWorkspaceAfterResync').mockImplementation(() => {})
+  vi.spyOn(store, 'refreshJobs').mockResolvedValue([])
+  vi.spyOn(store, 'refreshOverview').mockResolvedValue(null)
+  try {
+    send({ type: 'log', ts: '', data: entry })
+    for (const through_id of [6, 7, 5]) {
+      const data = JSON.stringify({ type: 'resync_required', data: { boot_id: 'current', through_id } })
+      const socket = (store._wsClient as EventStreamClient).ws!
+      socket.onmessage?.(new MessageEvent('message', { data }))
+    }
+    assert.equal(store.logs.length, 0)
+    await vi.advanceTimersByTimeAsync(1200)
+    assert.equal(snapshot.mock.calls.length, 1)
+    send({ type: 'log', ts: '', data: { ...entry, id: 9 } })
+    resolve({ items: [entry, { ...entry, id: 8 }] })
+    await vi.advanceTimersByTimeAsync(1)
+    assert.deepEqual(store.logs.map(item => item.id), [8, 9])
+  } finally { store.handleUnauthorized() }
+})
+
 test('clear watermark prevents late log replay and keeps new events across tabs', async () => {
   vi.useFakeTimers()
   mockSessionStorage('/logs')

@@ -612,6 +612,112 @@ test('a hidden KeepAlive logs view keeps its rendered snapshot and catches up an
   }
 })
 
+test('logs view compensates top eviction before gliding smoothly to bottom and pauses cleanly on upward wheel', async () => {
+  const prevRaf = globalThis.requestAnimationFrame
+  const prevCancelRaf = globalThis.cancelAnimationFrame
+  let nextRafId = 1
+  const rafQueue = new Map<number, (ts: number) => void>()
+  globalThis.requestAnimationFrame = ((cb: (ts: number) => void) => {
+    const id = nextRafId++
+    rafQueue.set(id, cb)
+    return id
+  }) as typeof requestAnimationFrame
+  globalThis.cancelAnimationFrame = ((id: number) => {
+    rafQueue.delete(id)
+  }) as typeof cancelAnimationFrame
+
+  const flushRaf = async (ts: number, onDomPatch?: () => void) => {
+    const entries = Array.from(rafQueue.entries())
+    rafQueue.clear()
+    for (const [, cb] of entries) cb(ts)
+    onDomPatch?.()
+    await nextTick()
+  }
+
+  const pinia = createPinia()
+  const store = useAppStore(pinia)
+  const entry = (id: number): LogEntry => ({ id, level: 'INFO', job_id: null, ts: '', message: `log ${id}` })
+  store.logs = [entry(1), entry(2), entry(3)]
+  const active = ref(true)
+  const classes = new Set<string>()
+  const anchorEl = { offsetTop: 1000, isConnected: true }
+  const box = {
+    scrollTop: 0,
+    scrollHeight: 1500,
+    clientHeight: 500,
+    classList: {
+      toggle(name: string, force?: boolean) {
+        if (force) classes.add(name)
+        else classes.delete(name)
+        return classes.has(name)
+      },
+    },
+  }
+  const list = { lastElementChild: anchorEl }
+  let autoScrollRef!: Ref<boolean>
+  let onBoxWheel!: (ev: Event) => void
+  let onBoxScroll!: () => void
+  const view = setupOnly(LogsView, (bindings) => {
+    ;(bindings.boxRef as Ref<typeof box>).value = box
+    ;(bindings.listRef as Ref<typeof list>).value = list
+    autoScrollRef = bindings.autoScroll as typeof autoScrollRef
+    onBoxWheel = bindings.onBoxWheel as typeof onBoxWheel
+    onBoxScroll = bindings.onBoxScroll as typeof onBoxScroll
+  })
+  const app = createTestApp(keptAlive(view, active)).use(pinia)
+  app.mount(node())
+  try {
+    await nextTick()
+    // Initial activation snaps cleanly to maxScrollTop (1500 - 500 = 1000).
+    assert.equal(box.scrollTop, 1000)
+
+    // Simulate rolling 500-item eviction: 5 rows (140px) evicted from top, 5 rows (140px) appended at bottom.
+    // Total scrollHeight stays 1500, while surviving anchor shifts up by 140px (1000 -> 860) during DOM patch.
+    store.logs = [entry(2), entry(3), entry(4)]
+    await nextTick()
+    await flushRaf(16, () => {
+      anchorEl.offsetTop = 860
+    })
+    await nextTick()
+
+    // Compensated scrollTop starts from 860 and advances smoothly toward 1000 rather than teleporting to 1000.
+    assert.ok(box.scrollTop > 860 && box.scrollTop < 1000, `expected smooth mid-glide scrollTop, got ${box.scrollTop}`)
+    assert.equal(classes.has('log-console-gliding'), true)
+
+    let prevTop = box.scrollTop
+    for (let t = 32; t <= 1200 && rafQueue.size > 0; t += 16) {
+      await flushRaf(t)
+      assert.ok(box.scrollTop >= prevTop, `expected monotonic glide: ${box.scrollTop} >= ${prevTop}`)
+      prevTop = box.scrollTop
+    }
+    assert.equal(box.scrollTop, 1000)
+    assert.equal(classes.has('log-console-gliding'), false)
+    assert.equal(rafQueue.size, 0)
+
+    // Upward mouse wheel pauses auto-scroll; rolling eviction then keeps the viewport locked in place.
+    onBoxWheel({ deltaY: -40 } as unknown as Event)
+    assert.equal(autoScrollRef.value, false)
+    box.scrollTop = 600
+    anchorEl.offsetTop = 860
+    store.logs = [entry(3), entry(4), entry(5)]
+    await nextTick()
+    await flushRaf(1300, () => {
+      anchorEl.offsetTop = 800
+    })
+    await nextTick()
+    assert.equal(box.scrollTop, 540)
+
+    // Scrolling manually back to the bottom re-engages auto-scroll.
+    box.scrollTop = 995
+    onBoxScroll()
+    assert.equal(autoScrollRef.value, true)
+  } finally {
+    app.unmount()
+    globalThis.requestAnimationFrame = prevRaf
+    globalThis.cancelAnimationFrame = prevCancelRaf
+  }
+})
+
 test('select virtualizes large option lists, centers the active item on open, and avoids closed-state SelectContent pre-mounting', async () => {
   const options = [
     { label: '全部上传者', value: '' },

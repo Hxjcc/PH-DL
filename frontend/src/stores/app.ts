@@ -2358,6 +2358,10 @@ export const useAppStore = defineStore('app', {
           } else if (msg.type === 'jobs_deleted') {
             this.removeJobs(msg.data.job_ids)
           } else if (msg.type === 'resync_required') {
+            const mark: Partial<LogClearWatermark> = msg.data
+            if (typeof mark?.boot_id === 'string' && typeof mark.through_id === 'number') {
+              this._applyLogClear({ boot_id: mark.boot_id, through_id: mark.through_id })
+            }
             // Invalidate speculative responses immediately, but refresh once at the end of the window.
             for (const jid of jobItemSliceGenerations.keys()) markJobItemPageSlicesStale(jid)
             if (this._resyncTimer !== null) return
@@ -2366,6 +2370,7 @@ export const useAppStore = defineStore('app', {
               this._resyncTimer = null
               if (!this.authenticated || epoch !== sessionEpoch) return
               this._refreshWorkspaceAfterResync()
+              void this.refreshLogs()
               await Promise.allSettled([getInflight('jobs'), getInflight('overview')])
               if (!this.authenticated || epoch !== sessionEpoch) return
               void this.refreshJobs()

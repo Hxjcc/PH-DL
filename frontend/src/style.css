@@ -279,17 +279,25 @@
   overflow-clip-margin: 18px;
 }
 
-.cv-deferred-log-row {
-  content-visibility: auto;
-  contain-intrinsic-size: auto none auto 28px;
+.log-console-scroll {
+  overflow-anchor: none;
+  contain: layout style;
+  will-change: scroll-position;
+}
+
+.log-console-row {
+  contain: layout style;
+}
+
+.log-console-gliding .log-console-row:hover {
+  background-color: transparent;
 }
 
 @supports not (content-visibility: auto) {
   .cv-deferred-job-card,
   .cv-deferred-job-item,
   .cv-deferred-history-card,
-  .cv-deferred-target-card,
-  .cv-deferred-log-row {
+  .cv-deferred-target-card {
     contain: layout style paint;
   }
 }
