@@ -1,0 +1,2394 @@
+//! Phase 3A tests: bounded subprocesses, MP4/HLS downloaders, rclone uploader,
+//! adaptive disk scheduler and daily auto-update scheduler.
+
+#![allow(
+    clippy::await_holding_lock,
+    clippy::field_reassign_with_default,
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    clippy::needless_range_loop
+)]
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{Request as AxumRequest, State};
+use axum::http::{HeaderName, HeaderValue, Request, StatusCode, header};
+use axum::response::Response;
+use phdl_backend::auth::AuthManager;
+use phdl_backend::build_router;
+use phdl_backend::config::{EnvSettings, RuntimeSettings, SelectorSettings};
+use phdl_backend::db::Database;
+use phdl_backend::db::repo::Repository;
+use phdl_backend::engine::disk_scheduler::{
+    AdaptiveDiskScheduler, AdaptiveDiskSchedulerOptions, SmartUploadPool, UploadQueuedItem,
+    monotonic_seconds,
+};
+use phdl_backend::engine::scheduler::UpdateScheduler;
+use phdl_backend::events::EventBus;
+use phdl_backend::loop_monitor::EventLoopMonitor;
+use phdl_backend::parsers::client::{
+    CancelFlag, RawHttpRequest, RawHttpResponse, TaskHttpClientConfig, TaskHttpContext,
+    TaskTransportFn,
+};
+use phdl_backend::services::avatar_cache::AvatarCacheService;
+use phdl_backend::services::downloader::{
+    DownloadCheckpoint, DownloadDiskBudget, DownloadOutcome, Mp4DownloadOptions,
+    ProbeDownloadOptions, RANGE_BYTES, add_completed_range, download_mp4_with_resume,
+    missing_ranges, playlist_resource, probe_download_size, read_download_checkpoint,
+};
+use phdl_backend::services::hls::{
+    HLS_JOB_BUFFER_BYTES, HlsDownloadOptions, HlsMemoryBudget, download_hls_to_mp4, is_hls_url,
+    media_dir_size, parse_hls_media_playlist, read_hls_manifest,
+};
+use phdl_backend::services::subprocesses::{
+    ProcessOptions, has_active_real_upload_processes, run_bounded_process,
+};
+use phdl_backend::services::uploader::{
+    RcloneRemote, RemoteVerification, UploadBatchOptions, UploadBudget, UploadBudgetError,
+    UploadSessionCache, build_rclone_copy_opts, build_remote_dir, classify_rclone_limit_kind,
+    copy_budget_request, detect_remote_type, list_rclone_remotes, resolve_upload_buffer_budget,
+    summarize_rclone_error, test_rclone_remotes, upload_file_batch,
+};
+use phdl_backend::state::AppState;
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+use tower::ServiceExt;
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+const PASSWORD: &str = "correct-horse-battery-staple";
+
+fn temp_dir(label: &str) -> PathBuf {
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "phdl-phase3a-{label}-{}-{nanos}-{n}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn mp4_payload(sample: u8) -> Vec<u8> {
+    fn boxed(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&((data.len() + 8) as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        out
+    }
+    let mut out = boxed(b"ftyp", b"isom\x00\x00\x02\x00isom");
+    out.extend(boxed(b"moov", &[0u8; 12]));
+    out.extend(boxed(b"mdat", &vec![sample; 256]));
+    out
+}
+
+fn large_mp4(size: usize) -> Vec<u8> {
+    let base = mp4_payload(0xab);
+    let head = &base[..base.len() - (256 + 8)];
+    let media_bytes = size - head.len() - 8;
+    let range = 4 * 1024 * 1024;
+    let mut out = Vec::with_capacity(size);
+    out.extend_from_slice(head);
+    out.extend_from_slice(&((media_bytes + 8) as u32).to_be_bytes());
+    out.extend_from_slice(b"mdat");
+    let mut index = 0usize;
+    while index < media_bytes {
+        let end = (index + range).min(media_bytes);
+        let value = (index / range) as u8;
+        out.extend(std::iter::repeat_n(value, end - index));
+        index = end;
+    }
+    assert_eq!(out.len(), size);
+    out
+}
+
+fn fingerprint(url: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(url.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+type BoxFutureResponse = Pin<Box<dyn Future<Output = Response> + Send>>;
+type AsyncHandler = Arc<dyn Fn(AxumRequest) -> BoxFutureResponse + Send + Sync>;
+
+#[derive(Clone)]
+struct HandlerState(AsyncHandler);
+
+async fn dispatch(State(state): State<HandlerState>, request: AxumRequest) -> Response {
+    (state.0)(request).await
+}
+
+struct TestServer {
+    base_url: String,
+    handle: JoinHandle<()>,
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+async fn spawn_handler<F>(handler: F) -> TestServer
+where
+    F: Fn(AxumRequest) -> BoxFutureResponse + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let app = Router::new()
+        .fallback(dispatch)
+        .with_state(HandlerState(Arc::new(handler)));
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    TestServer {
+        base_url: format!("http://127.0.0.1:{port}"),
+        handle,
+    }
+}
+
+fn header_value(request: &AxumRequest, name: &str) -> Option<String> {
+    request
+        .headers()
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+}
+
+fn response(status: u16, headers: &[(&str, String)], body: Vec<u8>) -> Response {
+    let mut response = Response::new(Body::from(body));
+    *response.status_mut() = StatusCode::from_u16(status).expect("status");
+    for (name, value) in headers {
+        if let (Ok(header_name), Ok(header_value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value),
+        ) {
+            response.headers_mut().insert(header_name, header_value);
+        }
+    }
+    response
+}
+
+fn parse_range_bounds(header: &str, total: usize) -> (usize, usize) {
+    let raw = header.trim_start_matches("bytes=");
+    let (start, end) = raw.split_once('-').expect("range separator");
+    let start: usize = start.parse().expect("range start");
+    let end = if end.is_empty() {
+        total
+    } else {
+        (end.parse::<usize>().expect("range end") + 1).min(total)
+    };
+    (start, end)
+}
+
+fn internal_error(message: impl Into<String>) -> std::io::Error {
+    std::io::Error::other(message.into())
+}
+
+// ---------------------------------------------------------------------------
+// 1. Subprocesses
+// ---------------------------------------------------------------------------
+
+fn cmd(parts: &[&str]) -> Vec<String> {
+    parts.iter().map(|part| (*part).to_owned()).collect()
+}
+
+#[tokio::test]
+async fn subprocesses_capture_stdout_stderr_and_limits() {
+    let normal = run_bounded_process(
+        &cmd(&["/bin/sh", "-c", "printf 'hello'; printf 'warn\\n' >&2"]),
+        ProcessOptions::default(),
+    )
+    .await
+    .expect("spawn");
+    assert_eq!(normal.exit_code, 0);
+    assert_eq!(normal.stdout, "hello");
+    assert_eq!(normal.stderr, "warn");
+
+    let env = HashMap::from([("FOO".to_owned(), "bar".to_owned())]);
+    let with_env = run_bounded_process(
+        &cmd(&["/bin/sh", "-c", "printf '%s' \"$FOO\""]),
+        ProcessOptions {
+            env: Some(env),
+            ..ProcessOptions::default()
+        },
+    )
+    .await
+    .expect("spawn");
+    assert_eq!(with_env.stdout, "bar");
+
+    let overflow = run_bounded_process(
+        &cmd(&[
+            "/bin/sh",
+            "-c",
+            "dd if=/dev/zero bs=1048576 count=9 2>/dev/null",
+        ]),
+        ProcessOptions::default(),
+    )
+    .await
+    .expect("spawn");
+    assert_eq!(overflow.stdout, "");
+    assert_ne!(overflow.exit_code, 0);
+    assert!(
+        overflow.stderr.contains("子进程标准输出超过 8 MiB"),
+        "stderr={}",
+        overflow.stderr
+    );
+
+    let rolling = run_bounded_process(
+        &cmd(&[
+            "/bin/sh",
+            "-c",
+            "i=0; while [ $i -lt 12000 ]; do printf 'line-%05d\\n' \"$i\" >&2; i=$((i+1)); done",
+        ]),
+        ProcessOptions::default(),
+    )
+    .await
+    .expect("spawn");
+    assert_eq!(rolling.exit_code, 0);
+    assert!(rolling.stderr.len() <= 64 * 1024);
+    assert!(rolling.stderr.contains("line-11999"));
+    assert!(!rolling.stderr.contains("line-00000"));
+
+    let filtered = run_bounded_process(
+        &cmd(&[
+            "/bin/sh",
+            "-c",
+            "printf 'keep one\\ndrop me\\nkeep two\\n' >&2",
+        ]),
+        ProcessOptions {
+            filter_stderr: Some(Box::new(|line| {
+                if line.starts_with("drop") {
+                    None
+                } else {
+                    Some(format!("F:{line}"))
+                }
+            })),
+            ..ProcessOptions::default()
+        },
+    )
+    .await
+    .expect("spawn");
+    assert_eq!(filtered.stderr, "F:keep one\nF:keep two");
+
+    let missing = run_bounded_process(
+        &cmd(&["/definitely/missing/binary"]),
+        ProcessOptions::default(),
+    )
+    .await;
+    assert!(matches!(missing, Err(error) if error.kind() == std::io::ErrorKind::NotFound));
+}
+
+#[tokio::test]
+async fn subprocesses_timeout_cancel_and_upload_tracking() {
+    let started = Instant::now();
+    let timed_out = run_bounded_process(
+        &cmd(&["/bin/sh", "-c", "exec sleep 30"]),
+        ProcessOptions {
+            timeout: Some(Duration::from_millis(200)),
+            ..ProcessOptions::default()
+        },
+    )
+    .await
+    .expect("spawn");
+    assert_eq!(timed_out.exit_code, 124);
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    let cancel = CancelFlag::new();
+    let cancel_clone = cancel.clone();
+    let task = tokio::spawn(async move {
+        run_bounded_process(
+            &cmd(&["/bin/sh", "-c", "exec sleep 30"]),
+            ProcessOptions {
+                timeout: Some(Duration::from_secs(30)),
+                cancel: Some(cancel_clone),
+                ..ProcessOptions::default()
+            },
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    cancel.cancel();
+    let cancelled = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("cancel timeout")
+        .expect("join")
+        .expect("spawn");
+    assert_eq!(cancelled.exit_code, 130);
+
+    let already_cancelled = CancelFlag::new();
+    already_cancelled.cancel();
+    let immediate = run_bounded_process(
+        &cmd(&["/bin/sh", "-c", "exec sleep 5"]),
+        ProcessOptions {
+            cancel: Some(already_cancelled),
+            ..ProcessOptions::default()
+        },
+    )
+    .await
+    .expect("spawn");
+    assert_eq!(immediate.exit_code, 130);
+
+    let track_cancel = CancelFlag::new();
+    let track_cancel_clone = track_cancel.clone();
+    let tracked = tokio::spawn(async move {
+        run_bounded_process(
+            &cmd(&["/bin/sh", "-c", "exec sleep 30"]),
+            ProcessOptions {
+                cancel: Some(track_cancel_clone),
+                track_upload_net: true,
+                ..ProcessOptions::default()
+            },
+        )
+        .await
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !has_active_real_upload_processes() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(has_active_real_upload_processes());
+    track_cancel.cancel();
+    let tracked_out = tokio::time::timeout(Duration::from_secs(5), tracked)
+        .await
+        .expect("tracked timeout")
+        .expect("join")
+        .expect("spawn");
+    assert_eq!(tracked_out.exit_code, 130);
+    assert!(!has_active_real_upload_processes());
+}
+
+// ---------------------------------------------------------------------------
+// 2. Downloader
+// ---------------------------------------------------------------------------
+
+fn mp4_options(
+    dir: &Path,
+    viewkey: &str,
+    title: &str,
+    url: &str,
+    quality: &str,
+) -> Mp4DownloadOptions {
+    Mp4DownloadOptions {
+        viewkey: viewkey.to_owned(),
+        title: title.to_owned(),
+        download_url: url.to_owned(),
+        page_url: format!("https://www.pornhub.com/view_video.php?viewkey={viewkey}"),
+        referer_url: "https://www.pornhub.com/".to_owned(),
+        quality: quality.to_owned(),
+        download_dir: dir.join("downloads"),
+        temp_dir: dir.join("temp"),
+        max_attempts: 1,
+        min_file_size_bytes: 64,
+        retry_delay_base: 0.0,
+        retry_delay_max: 0.0,
+        ..Mp4DownloadOptions::default()
+    }
+}
+
+#[tokio::test]
+async fn probe_download_size_parses_range_and_skips_hls() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let requests_clone = requests.clone();
+    let server = spawn_handler(move |request| {
+        let requests_clone = requests_clone.clone();
+        Box::pin(async move {
+            let path = request.uri().path().to_owned();
+            let headers: HashMap<String, String> = request
+                .headers()
+                .iter()
+                .filter_map(|(name, value)| {
+                    value
+                        .to_str()
+                        .ok()
+                        .map(|value| (name.as_str().to_lowercase(), value.to_owned()))
+                })
+                .collect();
+            requests_clone.lock().unwrap().push((path, headers));
+            response(
+                206,
+                &[
+                    ("Content-Range", "bytes 0-0/123456789".to_owned()),
+                    ("Content-Length", "1".to_owned()),
+                ],
+                vec![b'a'],
+            )
+        })
+    })
+    .await;
+    let url = format!("{}/video.mp4", server.base_url);
+    let options = ProbeDownloadOptions {
+        referer_url: "https://www.pornhub.com/view_video.php?viewkey=vk_size",
+        cookie_str: "sess=abc",
+        proxy_url: None,
+        timeout: Some(Duration::from_secs(5)),
+        site: None,
+    };
+    let mut status = None;
+    let size = probe_download_size(&url, &options, Some(&mut status)).await;
+    assert_eq!(size, Some(123_456_789));
+    assert_eq!(status, Some(206));
+    {
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let headers = &requests[0].1;
+        assert_eq!(headers.get("range").map(String::as_str), Some("bytes=0-0"));
+        assert_eq!(headers.get("cookie").map(String::as_str), Some("sess=abc"));
+        assert!(
+            headers
+                .get("referer")
+                .is_some_and(|value| value.ends_with("viewkey=vk_size"))
+        );
+    }
+    let skipped =
+        probe_download_size(&format!("{}/index.m3u8", server.base_url), &options, None).await;
+    assert_eq!(skipped, None);
+    assert_eq!(requests.lock().unwrap().len(), 1);
+
+    let ok_server =
+        spawn_handler(|_request| Box::pin(async move { response(200, &[], vec![b'x'; 777]) }))
+            .await;
+    let options2 = ProbeDownloadOptions {
+        referer_url: "",
+        cookie_str: "",
+        proxy_url: None,
+        timeout: Some(Duration::from_secs(5)),
+        site: None,
+    };
+    let size2 = probe_download_size(
+        &format!("{}/video.mp4", ok_server.base_url),
+        &options2,
+        None,
+    )
+    .await;
+    assert_eq!(size2, Some(777));
+}
+
+#[tokio::test]
+async fn downloader_single_stream_and_range_resume() {
+    let media = Arc::new(mp4_payload(0xab));
+    let media_clone = media.clone();
+    let server = spawn_handler(move |_request| {
+        let media = media_clone.clone();
+        Box::pin(async move {
+            response(
+                200,
+                &[
+                    ("Content-Length", media.len().to_string()),
+                    ("ETag", "\"fixture-v1\"".to_owned()),
+                ],
+                media.as_ref().clone(),
+            )
+        })
+    })
+    .await;
+    let dir = temp_dir("dl-single");
+    let url = format!("{}/video.mp4", server.base_url);
+    let outcome =
+        download_mp4_with_resume(mp4_options(&dir, "vkfull", "Full Video", &url, "1080p")).await;
+    assert!(outcome.success, "error={}", outcome.error);
+    let local = outcome.local_path.expect("local path");
+    assert_eq!(std::fs::read(&local).unwrap(), media.as_slice());
+    assert_eq!(outcome.file_size, media.len() as u64);
+    assert_eq!(outcome.quality, "1080p");
+    assert!(
+        std::fs::read_dir(dir.join("temp"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+
+    // Range resume from an existing part + sidecar checkpoint.
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let requests_clone = requests.clone();
+    let media_clone = media.clone();
+    let resume_server = spawn_handler(move |request| {
+        let media = media_clone.clone();
+        let requests_clone = requests_clone.clone();
+        Box::pin(async move {
+            let range = header_value(&request, "range");
+            let if_range = header_value(&request, "if-range");
+            let cookie = header_value(&request, "cookie");
+            let offset = 64usize;
+            let expected_range = format!("bytes={offset}-");
+            assert_eq!(range.as_deref(), Some(expected_range.as_str()));
+            assert_eq!(if_range.as_deref(), Some("\"fixture-v1\""));
+            requests_clone
+                .lock()
+                .unwrap()
+                .push((range.clone(), if_range, cookie));
+            response(
+                206,
+                &[
+                    ("ETag", "\"fixture-v1\"".to_owned()),
+                    (
+                        "Content-Range",
+                        format!("bytes {offset}-{}/{}", media.len() - 1, media.len()),
+                    ),
+                    ("Content-Length", (media.len() - offset).to_string()),
+                ],
+                media[offset..].to_vec(),
+            )
+        })
+    })
+    .await;
+    let dir2 = temp_dir("dl-resume");
+    let temp_dir = dir2.join("temp");
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let base_name = phdl_backend::services::filename::video_filename_base("Resume", "vkresume");
+    let part = temp_dir.join(format!("{base_name}.mp4.tmp"));
+    std::fs::write(&part, &media[..64]).unwrap();
+    let url2 = format!("{}/video.mp4", resume_server.base_url);
+    let checkpoint = json!({
+        "version": 1,
+        "viewkey": "vkresume",
+        "quality": "1080p",
+        "request_fingerprint": fingerprint(&url2),
+        "response_fingerprint": fingerprint(&url2),
+        "etag": "\"fixture-v1\"",
+        "total": media.len(),
+    });
+    std::fs::write(part.with_extension("tmp.json"), checkpoint.to_string()).unwrap();
+    let options = Mp4DownloadOptions {
+        partial_path: Some(part.clone()),
+        cookie_str: "sess=ok".to_owned(),
+        max_attempts: 1,
+        ..mp4_options(&dir2, "vkresume", "Resume", &url2, "1080p")
+    };
+    let outcome2 = download_mp4_with_resume(options).await;
+    assert!(outcome2.success, "error={}", outcome2.error);
+    assert_eq!(
+        std::fs::read(outcome2.local_path.unwrap()).unwrap(),
+        media.as_slice()
+    );
+    assert!(!part.exists());
+    assert!(!part.with_extension("tmp.json").exists());
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].2.as_deref(), Some("sess=ok"));
+}
+
+#[tokio::test]
+async fn downloader_multi_range_parallel_and_single_stream_fallback() {
+    let media = Arc::new(large_mp4(10 * 1024 * 1024 + 23));
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let state_media = media.clone();
+    let state_active = active.clone();
+    let state_peak = peak.clone();
+    let state_requests = requests.clone();
+    let server = spawn_handler(move |request| {
+        let media = state_media.clone();
+        let active = state_active.clone();
+        let peak = state_peak.clone();
+        let requests = state_requests.clone();
+        Box::pin(async move {
+            let range = header_value(&request, "range");
+            let if_range = header_value(&request, "if-range");
+            let Some(range) = range else {
+                return response(
+                    200,
+                    &[("ETag", "\"multi\"".to_owned())],
+                    media.as_ref().clone(),
+                );
+            };
+            let (start, end) = parse_range_bounds(&range, media.len());
+            requests.lock().unwrap().push((range, if_range));
+            if start > 0 {
+                active.fetch_add(1, Ordering::SeqCst);
+                let current = active.load(Ordering::SeqCst);
+                peak.fetch_max(current, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+            }
+            response(
+                206,
+                &[
+                    ("ETag", "\"multi\"".to_owned()),
+                    (
+                        "Content-Range",
+                        format!("bytes {start}-{}/{}", end - 1, media.len()),
+                    ),
+                    ("Content-Length", (end - start).to_string()),
+                    ("Content-Encoding", "identity".to_owned()),
+                ],
+                media[start..end].to_vec(),
+            )
+        })
+    })
+    .await;
+    let dir = temp_dir("dl-multi");
+    let url = format!("{}/video.mp4", server.base_url);
+    let mut options = mp4_options(&dir, "vkmulti", "Multi", &url, "1080p");
+    options.range_connections = 3;
+    options.min_multi_range_bytes = RANGE_BYTES;
+    options.max_attempts = 1;
+    let outcome = download_mp4_with_resume(options).await;
+    assert!(outcome.success, "error={}", outcome.error);
+    assert_eq!(
+        std::fs::read(outcome.local_path.unwrap()).unwrap(),
+        media.as_slice()
+    );
+    assert!(peak.load(Ordering::SeqCst) >= 2, "expected parallel ranges");
+    {
+        let requests = requests.lock().unwrap();
+        let mut bounds: Vec<(u64, u64)> = requests
+            .iter()
+            .map(|(range, _)| {
+                let (start, end) = parse_range_bounds(range, media.len());
+                (start as u64, end as u64)
+            })
+            .collect();
+        bounds.sort_unstable();
+        let mut expected = missing_ranges(media.len() as u64, &[]);
+        expected.sort_unstable();
+        assert_eq!(bounds, expected);
+        assert!(
+            requests
+                .iter()
+                .skip(1)
+                .all(|(_, if_range)| if_range.as_deref() == Some("\"multi\""))
+        );
+    }
+
+    // ETag mismatch on a secondary range degrades to a single full stream.
+    let media2 = Arc::new(large_mp4(6 * 1024 * 1024 + 11));
+    let requests2 = Arc::new(Mutex::new(Vec::new()));
+    let media2_clone = media2.clone();
+    let requests2_clone = requests2.clone();
+    let server2 = spawn_handler(move |request| {
+        let media = media2_clone.clone();
+        let requests = requests2_clone.clone();
+        Box::pin(async move {
+            let range = header_value(&request, "range");
+            requests.lock().unwrap().push(range.clone());
+            let Some(range) = range else {
+                return response(
+                    200,
+                    &[
+                        ("ETag", "\"v1\"".to_owned()),
+                        ("Content-Length", media.len().to_string()),
+                    ],
+                    media.as_ref().clone(),
+                );
+            };
+            let (start, end) = parse_range_bounds(&range, media.len());
+            let etag = if start > 0 { "\"changed\"" } else { "\"v1\"" };
+            response(
+                206,
+                &[
+                    ("ETag", etag.to_owned()),
+                    (
+                        "Content-Range",
+                        format!("bytes {start}-{}/{}", end - 1, media.len()),
+                    ),
+                    ("Content-Length", (end - start).to_string()),
+                ],
+                media[start..end].to_vec(),
+            )
+        })
+    })
+    .await;
+    let dir2 = temp_dir("dl-fallback");
+    let url2 = format!("{}/video.mp4", server2.base_url);
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let logs_clone = logs.clone();
+    let mut options2 = mp4_options(&dir2, "vkfallback", "Fallback", &url2, "1080p");
+    options2.range_connections = 3;
+    options2.min_multi_range_bytes = RANGE_BYTES;
+    options2.max_attempts = 1;
+    options2.on_log = Some(Arc::new(move |_, message| {
+        logs_clone.lock().unwrap().push(message.to_owned());
+    }));
+    let outcome2 = download_mp4_with_resume(options2).await;
+    assert!(outcome2.success, "error={}", outcome2.error);
+    assert_eq!(
+        std::fs::read(outcome2.local_path.unwrap()).unwrap(),
+        media2.as_slice()
+    );
+    assert!(
+        logs.lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("切换为单连接下载"))
+    );
+    let requests2 = requests2.lock().unwrap();
+    assert!(requests2.iter().any(|range| range.is_none()));
+    assert!(
+        requests2[0]
+            .as_deref()
+            .is_some_and(|value| value.starts_with("bytes=0-"))
+    );
+}
+
+fn mock_task_context(
+    handler: impl Fn(&RawHttpRequest) -> RawHttpResponse + Send + Sync + 'static,
+) -> TaskHttpContext {
+    let transport: TaskTransportFn = Arc::new(move |req| {
+        let response = handler(&req);
+        Box::pin(async move { Ok(response) })
+    });
+    let config = TaskHttpClientConfig::default()
+        .retry_delay_base(0.0)
+        .retry_delay_max(0.0)
+        .min_request_interval(0.0)
+        .transport(transport);
+    TaskHttpContext::new(config).expect("task context")
+}
+
+fn raw_ok(req: &RawHttpRequest, text: impl Into<String>) -> RawHttpResponse {
+    RawHttpResponse {
+        status_code: 200,
+        text: text.into(),
+        final_url: req.url.clone(),
+        location: None,
+        set_cookies: Vec::new(),
+    }
+}
+
+fn refresh_task_context(media_url: String, hls_format: bool) -> TaskHttpContext {
+    let page_url = "https://www.pornhub.com/view_video.php?viewkey=vk403".to_owned();
+    let media_json = if hls_format {
+        json!([{
+            "format": "hls",
+            "quality": "1080",
+            "videoUrl": "https://cdn.example/master.m3u8"
+        }])
+    } else {
+        json!([{
+            "format": "mp4",
+            "quality": "1080",
+            "videoUrl": media_url
+        }])
+    };
+    let page_html = format!(
+        "<script>var flashvars_1 = {};</script>",
+        json!({
+            "video_title": "Expired Video",
+            "mediaDefinitions": [
+                {"remote": true, "format": "mp4", "videoUrl": "https://www.pornhub.com/video/get_media?v=vk403"}
+            ]
+        })
+    );
+    mock_task_context(move |req| {
+        if req.url == page_url {
+            raw_ok(req, page_html.clone())
+        } else if req.url == "https://www.pornhub.com/video/get_media?v=vk403" {
+            raw_ok(req, media_json.to_string())
+        } else {
+            RawHttpResponse {
+                status_code: 404,
+                text: "not found".to_owned(),
+                final_url: req.url.clone(),
+                location: None,
+                set_cookies: Vec::new(),
+            }
+        }
+    })
+}
+
+#[tokio::test]
+async fn downloader_refreshes_expired_link_and_rejects_hls_switch() {
+    let media = Arc::new(mp4_payload(0xcd));
+    let media_clone = media.clone();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let requests_clone = requests.clone();
+    let server = spawn_handler(move |request| {
+        let media = media_clone.clone();
+        let requests_clone = requests_clone.clone();
+        Box::pin(async move {
+            let path = request.uri().path().to_owned();
+            requests_clone
+                .lock()
+                .unwrap()
+                .push((path.clone(), header_value(&request, "referer")));
+            if path == "/fresh.mp4" {
+                response(
+                    200,
+                    &[("Content-Length", media.len().to_string())],
+                    media.as_ref().clone(),
+                )
+            } else {
+                response(403, &[], Vec::new())
+            }
+        })
+    })
+    .await;
+    let dir = temp_dir("dl-refresh");
+    let expired_url = format!("{}/expired.mp4", server.base_url);
+    let fresh_url = format!("{}/fresh.mp4", server.base_url);
+    let ctx = refresh_task_context(fresh_url.clone(), false);
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let logs_clone = logs.clone();
+    let options = Mp4DownloadOptions {
+        parse_ctx: Some(Arc::new(ctx)),
+        page_url: "https://www.pornhub.com/view_video.php?viewkey=vk403".to_owned(),
+        referer_url: "https://www.pornhub.com/old-referer".to_owned(),
+        max_attempts: 2,
+        on_log: Some(Arc::new(move |_, message| {
+            logs_clone.lock().unwrap().push(message.to_owned());
+        })),
+        ..mp4_options(&dir, "vk403", "Expired", &expired_url, "1080p")
+    };
+    let outcome = download_mp4_with_resume(options).await;
+    assert!(outcome.success, "error={}", outcome.error);
+    assert_eq!(outcome.download_url, fresh_url);
+    assert_eq!(
+        std::fs::read(outcome.local_path.unwrap()).unwrap(),
+        media.as_slice()
+    );
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests[0].0, "/expired.mp4");
+    assert!(requests.iter().any(|(path, _)| path == "/fresh.mp4"));
+    assert!(
+        logs.lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("直链疑似过期"))
+    );
+
+    // HLS format switch must be rejected.
+    let server2 =
+        spawn_handler(|_request| Box::pin(async move { response(403, &[], Vec::new()) })).await;
+    let dir2 = temp_dir("dl-refresh-hls");
+    let expired2 = format!("{}/expired.mp4", server2.base_url);
+    let ctx2 = refresh_task_context(String::new(), true);
+    let options2 = Mp4DownloadOptions {
+        parse_ctx: Some(Arc::new(ctx2)),
+        page_url: "https://www.pornhub.com/view_video.php?viewkey=vk403".to_owned(),
+        max_attempts: 2,
+        ..mp4_options(&dir2, "vk403", "Expired", &expired2, "1080p")
+    };
+    let outcome2 = download_mp4_with_resume(options2).await;
+    assert!(!outcome2.success);
+    assert_eq!(outcome2.download_url, expired2);
+    assert!(
+        outcome2.error.contains("HTTP 403"),
+        "error={}",
+        outcome2.error
+    );
+}
+
+#[tokio::test]
+async fn downloader_disk_budget_floor_and_conflict_suffixing() {
+    let dir = temp_dir("dl-budget");
+    let budget = DownloadDiskBudget::with_disk_usage_fn(&dir, 900, Arc::new(|_path| (1000, 0)));
+    let error = budget.reserve(200).err().expect("reserve error");
+    assert_eq!(error.required_bytes, 200);
+    assert!(!error.during_write);
+    assert!(error.message.contains("磁盘余量不足"));
+    let floor_budget =
+        DownloadDiskBudget::with_disk_usage_fn(&dir, 1100, Arc::new(|_path| (1000, 0)));
+    let zero_error = floor_budget
+        .reserve(0)
+        .err()
+        .expect("reserve(0) floor error");
+    assert_eq!(zero_error.required_bytes, 0);
+    let guard = budget.reserve(100).expect("reserve succeeds");
+    assert_eq!(budget.reserved_bytes(), 100);
+    {
+        let ticket = guard.write_guard(50).expect("write guard");
+        drop(ticket);
+    }
+    assert_eq!(budget.reserved_bytes(), 50);
+    drop(guard);
+    assert_eq!(budget.reserved_bytes(), 0);
+
+    let write_budget =
+        DownloadDiskBudget::with_disk_usage_fn(&dir, 1000, Arc::new(|_path| (1050, 0)));
+    let write_guard = write_budget.reserve(40).expect("reserve");
+    let write_error = write_guard.write_guard(60).err().expect("write floor");
+    assert!(write_error.during_write);
+    assert!(write_error.required_bytes >= 60);
+    assert!(write_error.message.contains("写入会低于磁盘保留空间"));
+
+    let media = Arc::new(mp4_payload(0xef));
+    let media_clone = media.clone();
+    let server = spawn_handler(move |_request| {
+        let media = media_clone.clone();
+        Box::pin(async move {
+            response(
+                200,
+                &[("Content-Length", media.len().to_string())],
+                media.as_ref().clone(),
+            )
+        })
+    })
+    .await;
+    let dir_disk = temp_dir("dl-disk-wait");
+    let url = format!("{}/video.mp4", server.base_url);
+    let tight_budget =
+        DownloadDiskBudget::with_disk_usage_fn(&dir_disk, 1500, Arc::new(|_path| (1000, 0)));
+    let mut options = mp4_options(&dir_disk, "vkdisk", "Disk", &url, "1080p");
+    options.disk_budget = Some(tight_budget);
+    let outcome = download_mp4_with_resume(options).await;
+    assert!(!outcome.success);
+    assert!(outcome.disk_wait);
+    assert_eq!(outcome.disk_wait_bytes, media.len() as u64);
+    assert!(outcome.error.contains("磁盘"));
+
+    let dir_conflict = temp_dir("dl-conflict");
+    let final_dir = dir_conflict.join("downloads");
+    std::fs::create_dir_all(&final_dir).unwrap();
+    let base_name = phdl_backend::services::filename::video_filename_base("Conflict", "vkconflict");
+    let existing = final_dir.join(format!("{base_name}.mp4"));
+    let existing_quality = final_dir.join(format!("{base_name}.1080p.mp4"));
+    std::fs::write(&existing, b"existing-base").unwrap();
+    std::fs::write(&existing_quality, b"existing-quality").unwrap();
+    let mut options = mp4_options(&dir_conflict, "vkconflict", "Conflict", &url, "1080p");
+    options.replace_existing = false;
+    let outcome = download_mp4_with_resume(options).await;
+    assert!(outcome.success, "error={}", outcome.error);
+    let local = outcome.local_path.unwrap();
+    assert_ne!(local, existing);
+    assert_ne!(local, existing_quality);
+    assert_eq!(
+        local.file_name().and_then(|name| name.to_str()),
+        Some(format!("{base_name}.1080p.2.mp4").as_str())
+    );
+    assert_eq!(std::fs::read(&local).unwrap(), media.as_slice());
+    assert_eq!(std::fs::read(&existing).unwrap(), b"existing-base");
+    assert_eq!(
+        std::fs::read(&existing_quality).unwrap(),
+        b"existing-quality"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 3. HLS
+// ---------------------------------------------------------------------------
+
+fn write_mock_ffmpeg(dir: &Path, good_mp4: &Path, bad_payload: &Path, log: &Path) -> PathBuf {
+    let script_path = dir.join("mock-ffmpeg.sh");
+    let script = format!(
+        r#"#!/bin/sh
+prev=""
+out=""
+input=""
+for arg in "$@"; do
+  printf '%s\n' "$arg" >> "{log}"
+  if [ "$prev" = "-i" ]; then
+    input="$arg"
+  fi
+  out="$arg"
+  prev="$arg"
+done
+if [ -f "{bad}" ] && [ -n "$input" ] && cmp -s "$input" "{bad}"; then
+  echo "moov atom not found" >&2
+  exit 1
+fi
+cp "{good}" "$out"
+exit 0
+"#,
+        log = log.display(),
+        bad = bad_payload.display(),
+        good = good_mp4.display()
+    );
+    std::fs::write(&script_path, script).unwrap();
+    let mut permissions = std::fs::metadata(&script_path).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&script_path, permissions).unwrap();
+    script_path
+}
+
+fn hls_options(
+    dir: &Path,
+    viewkey: &str,
+    title: &str,
+    playlist_url: &str,
+    quality: &str,
+    ffmpeg_bin: &Path,
+) -> HlsDownloadOptions {
+    HlsDownloadOptions {
+        viewkey: viewkey.to_owned(),
+        title: title.to_owned(),
+        playlist_url: playlist_url.to_owned(),
+        referer_url: "https://xhamster.com/".to_owned(),
+        quality: quality.to_owned(),
+        download_dir: dir.join("downloads"),
+        temp_dir: dir.join("temp"),
+        max_attempts: 1,
+        retry_delay_base: 0.0,
+        retry_delay_max: 0.0,
+        min_file_size_bytes: 64,
+        ffmpeg_bin: Some(ffmpeg_bin.to_string_lossy().into_owned()),
+        ..HlsDownloadOptions::default()
+    }
+}
+
+#[tokio::test]
+async fn hls_master_fmp4_and_ts_segment_download_remux() {
+    assert!(is_hls_url("https://cdn.example/master.m3u8?token=x"));
+    assert!(!is_hls_url("https://cdn.example/video.mp4"));
+    assert_eq!(HlsMemoryBudget::default().max_bytes(), HLS_JOB_BUFFER_BYTES);
+    assert_eq!(
+        parse_hls_media_playlist(
+            "#EXTM3U\n#EXTINF:2,\na.ts\n#EXT-X-ENDLIST\n",
+            "https://cdn.example/index.m3u8"
+        )
+        .segment_durations,
+        vec![2.0]
+    );
+
+    let media_dir = temp_dir("hls-media");
+    let good_mp4 = media_dir.join("good.mp4");
+    let good_bytes = mp4_payload(0xcc);
+    std::fs::write(&good_mp4, &good_bytes).unwrap();
+    let bad_payload = media_dir.join("bad.bin");
+    let ffmpeg_log = media_dir.join("ffmpeg.log");
+    let ffmpeg = write_mock_ffmpeg(&media_dir, &good_mp4, &bad_payload, &ffmpeg_log);
+    let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1280x720\n720p.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1920x1080\n1080p.m3u8\n";
+    let media_playlist = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2,\nseg0.m4s\n#EXTINF:2,\nseg1.m4s\n#EXT-X-ENDLIST\n";
+    let hits = Arc::new(Mutex::new(Vec::new()));
+    let hits_clone = hits.clone();
+    let server = spawn_handler(move |request| {
+        let hits_clone = hits_clone.clone();
+        Box::pin(async move {
+            let path = request.uri().path().to_owned();
+            hits_clone.lock().unwrap().push(path.clone());
+            match path.as_str() {
+                "/master.m3u8" => response(200, &[], master.as_bytes().to_vec()),
+                "/720p.m3u8" => response(200, &[], media_playlist.as_bytes().to_vec()),
+                "/init.mp4" => response(200, &[], vec![0x10; 32]),
+                "/seg0.m4s" => response(200, &[], vec![0x20; 64]),
+                "/seg1.m4s" => response(200, &[], vec![0x30; 64]),
+                _ => response(404, &[], vec![]),
+            }
+        })
+    })
+    .await;
+    let dir = temp_dir("hls-master");
+    let playlist_url = format!("{}/master.m3u8", server.base_url);
+    let options = hls_options(&dir, "xhMaster1", "Master", &playlist_url, "720p", &ffmpeg);
+    let outcome = download_hls_to_mp4(options).await;
+    assert!(outcome.success, "error={}", outcome.error);
+    assert_eq!(outcome.quality, "720p");
+    assert_eq!(
+        std::fs::read(outcome.local_path.unwrap()).unwrap(),
+        good_bytes
+    );
+    let hits = hits.lock().unwrap();
+    assert_eq!(
+        hits.as_slice(),
+        [
+            "/master.m3u8",
+            "/720p.m3u8",
+            "/init.mp4",
+            "/seg0.m4s",
+            "/seg1.m4s"
+        ]
+    );
+    let log = std::fs::read_to_string(&ffmpeg_log).unwrap();
+    assert!(log.contains("-protocol_whitelist"));
+    assert!(log.contains("file,pipe"));
+    assert!(log.contains("-c\ncopy"));
+    assert!(log.contains("-movflags\n+faststart"));
+    assert!(!log.contains("-bsf:a"));
+
+    // TS detection passes aac_adtstoasc to the first ffmpeg attempt.
+    let ts_playlist = "#EXTM3U\n#EXTINF:4,\nseg0.ts\n#EXTINF:4,\nseg1.ts\n#EXT-X-ENDLIST\n";
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let active_clone = active.clone();
+    let peak_clone = peak.clone();
+    let ts_server = spawn_handler(move |request| {
+        let active = active_clone.clone();
+        let peak = peak_clone.clone();
+        Box::pin(async move {
+            let path = request.uri().path().to_owned();
+            if path.ends_with(".m3u8") {
+                return response(200, &[], ts_playlist.as_bytes().to_vec());
+            }
+            active.fetch_add(1, Ordering::SeqCst);
+            peak.fetch_max(active.load(Ordering::SeqCst), Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            active.fetch_sub(1, Ordering::SeqCst);
+            response(200, &[], vec![0x47u8; 188 * 4])
+        })
+    })
+    .await;
+    let dir_ts = temp_dir("hls-ts");
+    let ffmpeg_log_ts = media_dir.join("ffmpeg-ts.log");
+    let ffmpeg_ts = write_mock_ffmpeg(&media_dir, &good_mp4, &bad_payload, &ffmpeg_log_ts);
+    let ts_url = format!("{}/video/index.m3u8", ts_server.base_url);
+    let mut options_ts = hls_options(&dir_ts, "xhTs1", "TS", &ts_url, "720p", &ffmpeg_ts);
+    options_ts.segment_concurrency = 2;
+    let outcome_ts = download_hls_to_mp4(options_ts).await;
+    assert!(outcome_ts.success, "error={}", outcome_ts.error);
+    assert!(peak.load(Ordering::SeqCst) >= 2);
+    let log_ts = std::fs::read_to_string(&ffmpeg_log_ts).unwrap();
+    assert!(log_ts.contains("-bsf:a"));
+    assert!(log_ts.contains("aac_adtstoasc"));
+}
+
+#[tokio::test]
+async fn hls_resume_spill_and_playlist_rejections() {
+    let media_dir = temp_dir("hls2-media");
+    let good_mp4 = media_dir.join("good.mp4");
+    std::fs::write(&good_mp4, mp4_payload(0xdd)).unwrap();
+    let bad_payload = media_dir.join("bad.bin");
+    let ffmpeg_log = media_dir.join("ffmpeg.log");
+    let ffmpeg = write_mock_ffmpeg(&media_dir, &good_mp4, &bad_payload, &ffmpeg_log);
+
+    // Resume from a partial manifest + stream.part.
+    let base_url = Arc::new(Mutex::new(String::new()));
+    let hits = Arc::new(Mutex::new(Vec::new()));
+    let hits_clone = hits.clone();
+    let ts_playlist =
+        "#EXTM3U\n#EXTINF:4,\nseg0.ts\n#EXTINF:4,\nseg1.ts\n#EXTINF:4,\nseg2.ts\n#EXT-X-ENDLIST\n";
+    let server = spawn_handler(move |request| {
+        let hits = hits_clone.clone();
+        Box::pin(async move {
+            let path = request.uri().path().to_owned();
+            hits.lock().unwrap().push(path.clone());
+            if path.ends_with(".m3u8") {
+                response(200, &[], ts_playlist.as_bytes().to_vec())
+            } else {
+                response(200, &[], vec![0x47u8; 188 * 3])
+            }
+        })
+    })
+    .await;
+    let dir = temp_dir("hls-resume");
+    std::fs::create_dir_all(dir.join("temp")).unwrap();
+    let playlist_url = format!("{}/video/index.m3u8", server.base_url);
+    *base_url.lock().unwrap() = server.base_url.clone();
+    let base_name = phdl_backend::services::filename::video_filename_base("Resume", "xhResume");
+    let hls_dir = dir.join("temp").join(format!("{base_name}.hls"));
+    std::fs::create_dir_all(&hls_dir).unwrap();
+    let seg0 = vec![0x47u8; 188 * 3];
+    std::fs::write(hls_dir.join("stream.part"), &seg0).unwrap();
+    let mut hasher = Sha256::new();
+    hasher.update(playlist_resource("").as_bytes());
+    for index in 0..3 {
+        let segment_url = format!("{}/video/seg{index}.ts", server.base_url);
+        hasher.update(format!("\n{}\t4.0", playlist_resource(&segment_url)).as_bytes());
+    }
+    let playlist_id = hex::encode(hasher.finalize());
+    let manifest = json!({
+        "engine": "aiohttp",
+        "version": 5,
+        "viewkey": "xhResume",
+        "quality": "720",
+        "segment_count": 3,
+        "playlist_id": playlist_id,
+        "playlist_resource": playlist_resource(&playlist_url),
+        "is_fmp4": false,
+        "init_written": false,
+        "completed_segments": 1,
+        "stream_bytes": seg0.len(),
+    });
+    std::fs::write(
+        hls_dir.join("manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    let options = hls_options(&dir, "xhResume", "Resume", &playlist_url, "720p", &ffmpeg);
+    let outcome = download_hls_to_mp4(options).await;
+    assert!(outcome.success, "error={}", outcome.error);
+    let hits = hits.lock().unwrap();
+    assert!(hits.contains(&"/video/index.m3u8".to_owned()));
+    assert!(!hits.contains(&"/video/seg0.ts".to_owned()));
+    assert!(hits.contains(&"/video/seg1.ts".to_owned()));
+    assert!(hits.contains(&"/video/seg2.ts".to_owned()));
+
+    // Tight memory budget spills every segment to disk.
+    let spill_playlist = "#EXTM3U\n#EXTINF:2,\nseg0.ts\n#EXTINF:2,\nseg1.ts\n#EXT-X-ENDLIST\n";
+    let spill_server = spawn_handler(move |request| {
+        Box::pin(async move {
+            let path = request.uri().path().to_owned();
+            if path.ends_with(".m3u8") {
+                response(200, &[], spill_playlist.as_bytes().to_vec())
+            } else {
+                response(200, &[], vec![0x47u8; 256 * 1024 + 17])
+            }
+        })
+    })
+    .await;
+    let dir_spill = temp_dir("hls-spill");
+    let budget = HlsMemoryBudget::new(1024 * 1024, 4, 1);
+    assert_eq!(budget.payload_limit(), 0);
+    let mut options_spill = hls_options(
+        &dir_spill,
+        "xhSpill",
+        "Spill",
+        &format!("{}/video/index.m3u8", spill_server.base_url),
+        "720p",
+        &ffmpeg,
+    );
+    options_spill.memory_budget = Some(budget.clone());
+    options_spill.spill_to_disk = true;
+    options_spill.segment_concurrency = 2;
+    let outcome_spill = download_hls_to_mp4(options_spill).await;
+    assert!(outcome_spill.success, "error={}", outcome_spill.error);
+    assert_eq!(budget.used_bytes(), 0);
+    assert_eq!(budget.peak_bytes(), 0);
+    let leftover: Vec<PathBuf> = std::fs::read_dir(dir_spill.join("temp"))
+        .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+        .unwrap_or_default();
+    assert!(leftover.is_empty(), "leftover={leftover:?}");
+
+    // Reject unsupported playlists without retrying.
+    for (body, expected) in [
+        (
+            "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key\"\n#EXTINF:4,\nseg.ts\n#EXT-X-ENDLIST\n",
+            "加密",
+        ),
+        (
+            "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Default\",DEFAULT=YES,URI=\"audio.m3u8\"\n#EXTINF:4,\nseg.ts\n#EXT-X-ENDLIST\n",
+            "音视频分离",
+        ),
+        ("#EXTM3U\n#EXTINF:4,\nseg.ts\n", "结束标记"),
+    ] {
+        let hits_reject = Arc::new(Mutex::new(Vec::new()));
+        let hits_reject_clone = hits_reject.clone();
+        let body = body.to_owned();
+        let reject_server = spawn_handler(move |request| {
+            let hits = hits_reject_clone.clone();
+            let body = body.clone();
+            Box::pin(async move {
+                hits.lock().unwrap().push(request.uri().path().to_owned());
+                response(200, &[], body.into_bytes())
+            })
+        })
+        .await;
+        let dir_reject = temp_dir("hls-reject");
+        let mut options_reject = hls_options(
+            &dir_reject,
+            "xhReject",
+            "Reject",
+            &format!("{}/video/index.m3u8", reject_server.base_url),
+            "720p",
+            &ffmpeg,
+        );
+        options_reject.max_attempts = 3;
+        options_reject.retry_delay_base = 0.0;
+        let outcome_reject = download_hls_to_mp4(options_reject).await;
+        assert!(!outcome_reject.success);
+        assert!(!outcome_reject.retryable);
+        assert!(
+            outcome_reject.error.contains(expected),
+            "error={} expected={expected}",
+            outcome_reject.error
+        );
+        assert_eq!(hits_reject.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn hls_corrupt_stream_quarantine_and_retry() {
+    let media_dir = temp_dir("hls-corrupt-media");
+    let good_mp4 = media_dir.join("good.mp4");
+    let good_bytes = mp4_payload(0xee);
+    std::fs::write(&good_mp4, &good_bytes).unwrap();
+    let bad_bytes = vec![b'x'; 4096];
+    let bad_payload = media_dir.join("bad.bin");
+    std::fs::write(&bad_payload, &bad_bytes).unwrap();
+    let ffmpeg_log = media_dir.join("ffmpeg.log");
+    let ffmpeg = write_mock_ffmpeg(&media_dir, &good_mp4, &bad_payload, &ffmpeg_log);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = hits.clone();
+    let bad_clone = bad_bytes.clone();
+    let server = spawn_handler(move |request| {
+        let hits = hits_clone.clone();
+        let bad = bad_clone.clone();
+        Box::pin(async move {
+            let path = request.uri().path().to_owned();
+            if path.ends_with(".m3u8") {
+                return response(
+                    200,
+                    &[],
+                    b"#EXTM3U\n#EXTINF:4,\nseg.ts\n#EXT-X-ENDLIST\n".to_vec(),
+                );
+            }
+            let index = hits.fetch_add(1, Ordering::SeqCst);
+            if index == 0 {
+                response(200, &[], bad)
+            } else {
+                response(200, &[], vec![0x47u8; 188 * 3])
+            }
+        })
+    })
+    .await;
+    let dir = temp_dir("hls-corrupt");
+    let mut options = hls_options(
+        &dir,
+        "xhBad1",
+        "Bad",
+        &format!("{}/video/index.m3u8", server.base_url),
+        "720p",
+        &ffmpeg,
+    );
+    options.max_attempts = 3;
+    options.retry_delay_base = 0.0;
+    let outcome = download_hls_to_mp4(options).await;
+    assert!(outcome.success, "error={}", outcome.error);
+    assert_eq!(
+        std::fs::read(outcome.local_path.unwrap()).unwrap(),
+        good_bytes
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    let hls_dir = dir.join("temp").join(format!(
+        "{}.hls",
+        phdl_backend::services::filename::video_filename_base("Bad", "xhBad1")
+    ));
+    assert!(!hls_dir.exists());
+
+    // Second corrupt failure becomes non-retryable and cleans the quarantined dir.
+    let bad_server = spawn_handler(move |request| {
+        let bad = bad_bytes.clone();
+        Box::pin(async move {
+            let path = request.uri().path().to_owned();
+            if path.ends_with(".m3u8") {
+                response(
+                    200,
+                    &[],
+                    b"#EXTM3U\n#EXTINF:4,\nseg.ts\n#EXT-X-ENDLIST\n".to_vec(),
+                )
+            } else {
+                response(200, &[], bad.clone())
+            }
+        })
+    })
+    .await;
+    let dir2 = temp_dir("hls-corrupt2");
+    let mut options2 = hls_options(
+        &dir2,
+        "xhBad2",
+        "BadTwo",
+        &format!("{}/video/index.m3u8", bad_server.base_url),
+        "720p",
+        &ffmpeg,
+    );
+    options2.max_attempts = 3;
+    options2.retry_delay_base = 0.0;
+    let outcome2 = download_hls_to_mp4(options2).await;
+    assert!(!outcome2.success);
+    assert!(!outcome2.retryable);
+    assert!(outcome2.temp_path.is_none());
+    assert_eq!(outcome2.file_size, 0);
+    let hls_dir2 = dir2.join("temp").join(format!(
+        "{}.hls",
+        phdl_backend::services::filename::video_filename_base("BadTwo", "xhBad2")
+    ));
+    assert!(!hls_dir2.exists());
+    assert_eq!(media_dir_size(&hls_dir2), 0);
+    assert!(read_hls_manifest(&hls_dir2).is_none());
+    let quarantine_dir = temp_dir("hls-quarantine-size");
+    std::fs::write(quarantine_dir.join("invalid-stream.mp4"), b"corrupt-data").unwrap();
+    assert_eq!(media_dir_size(&quarantine_dir), 0);
+}
+
+// ---------------------------------------------------------------------------
+// 4. Uploader
+// ---------------------------------------------------------------------------
+
+fn write_mock_rclone(root: &Path) -> PathBuf {
+    let script_path = root.join("mock-rclone.sh");
+    let state = root.join("rclone-state");
+    let store = state.join("remote");
+    std::fs::create_dir_all(&store).unwrap();
+    let script = format!(
+        r#"#!/bin/sh
+STATE="{state}"
+STORE="{store}"
+LOG="{log}"
+printf '%s\n' "$*" >> "$LOG"
+action="$1"
+skip_copy=""
+for arg in "$@"; do
+  if [ "$arg" = "--skip-copy-marker-placeholder" ]; then skip_copy=1; fi
+done
+if [ "$action" = "version" ]; then
+  echo "rclone v1.69.0-mock"
+  exit 0
+fi
+if [ "$action" = "listremotes" ]; then
+  printf 'pikpak: pikpak\ngdrive: drive\ngd1: drive\ngd2: drive\ngd3: drive\n'
+  exit 0
+fi
+if [ "$action" = "config" ]; then
+  echo "chunk_size = 8Mi"
+  exit 0
+fi
+if [ "$action" = "mkdir" ]; then
+  exit 0
+fi
+if [ "$action" = "lsd" ]; then
+  target="$2"
+  if [ "$target" = "gd2:Pornhub" ]; then
+    echo "directory not found" >&2
+    exit 3
+  fi
+  if [ "$target" = "gd3:Pornhub" ]; then
+    echo "invalid_grant: token expired" >&2
+    exit 1
+  fi
+  exit 0
+fi
+if [ "$action" = "copy" ]; then
+  if [ -f "$STATE/drive_limit" ]; then
+    printf '{{"level":"error","msg":"Failed to copy","error":"googleapi: Error 403: User rate limit exceeded., userRateLimitExceeded"}}\n' >&2
+    echo "Fatal error received - not attempting retries" >&2
+    exit 7
+  fi
+  if [ -f "$STATE/skip_copy" ]; then
+    exit 0
+  fi
+  root="$2"
+  remote_dir="$3"
+  list=""
+  prev=""
+  for arg in "$@"; do
+    if [ "$prev" = "--files-from-raw" ]; then list="$arg"; fi
+    prev="$arg"
+  done
+  store_rel="${{remote_dir#*:}}"
+  while IFS= read -r rel; do
+    [ -z "$rel" ] && continue
+    src="$root/$rel"
+    if [ -f "$src" ]; then
+      dest="$STORE/$store_rel/$rel"
+      mkdir -p "$(dirname "$dest")"
+      cp "$src" "$dest"
+      size=$(stat -c%s "$src")
+      half=$((size / 2))
+      printf '{{"level":"notice","stats":{{"speed":200000,"transferring":[{{"name":"%s","bytes":%d,"size":%d,"speed":200000}}]}}}}\n' "$rel" "$half" "$size" >&2
+      printf '{{"level":"info","msg":"Copied (new)","object":"%s","size":%d}}\n' "$rel" "$size" >&2
+    fi
+  done < "$list"
+  exit 0
+fi
+if [ "$action" = "copyto" ]; then
+  if [ -f "$STATE/drive_limit" ]; then
+    printf '{{"level":"error","msg":"Failed to copyto","error":"googleapi: Error 403: User rate limit exceeded., userRateLimitExceeded"}}\n' >&2
+    exit 7
+  fi
+  src="$2"
+  dest_arg="$3"
+  store_rel="${{dest_arg#*:}}"
+  dest="$STORE/$store_rel"
+  mkdir -p "$(dirname "$dest")"
+  cp "$src" "$dest"
+  size=$(stat -c%s "$src")
+  base=$(basename "$dest_arg")
+  half=$((size / 2))
+  printf '{{"level":"notice","stats":{{"speed":200000,"transferring":[{{"name":"%s","bytes":%d,"size":%d,"speed":200000}}]}}}}\n' "$base" "$half" "$size" >&2
+  printf '{{"level":"info","msg":"Copied (new)","object":"%s","size":%d}}\n' "$base" "$size" >&2
+  exit 0
+fi
+if [ "$action" = "lsjson" ]; then
+  target=""
+  for arg in "$@"; do
+    case "$arg" in
+      *:*) target="$arg" ;;
+    esac
+  done
+  store_rel="${{target#*:}}"
+  file="$STORE/$store_rel"
+  if [ -f "$file" ]; then
+    size=$(stat -c%s "$file")
+    md5=$(md5sum "$file" | awk '{{print $1}}')
+    printf '{{"Size":%d,"IsDir":false,"Hashes":{{"md5":"%s"}}}}\n' "$size" "$md5"
+    exit 0
+  fi
+  echo "object not found" >&2
+  exit 3
+fi
+if [ "$action" = "cat" ]; then
+  target="$2"
+  store_rel="${{target#*:}}"
+  file="$STORE/$store_rel"
+  if [ -f "$file" ]; then cat "$file"; exit 0; fi
+  exit 1
+fi
+exit 0
+"#,
+        state = state.display(),
+        store = store.display(),
+        log = state.join("commands.log").display()
+    );
+    std::fs::write(&script_path, script).unwrap();
+    let mut permissions = std::fs::metadata(&script_path).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&script_path, permissions).unwrap();
+    script_path
+}
+
+fn rclone_state(root: &Path) -> PathBuf {
+    root.join("rclone-state")
+}
+
+fn upload_settings(remote: &str, script: &Path) -> RuntimeSettings {
+    RuntimeSettings {
+        rclone_remote: remote.to_owned(),
+        rclone_remote_base_dir: "Pornhub".to_owned(),
+        rclone_bin: script.to_string_lossy().into_owned(),
+        min_file_size_bytes: 64,
+        rclone_checksum_mode: "auto".to_owned(),
+        ..RuntimeSettings::default()
+    }
+}
+
+#[tokio::test]
+async fn uploader_remotes_test_and_remote_type() {
+    let root = temp_dir("ul-remotes");
+    let script = write_mock_rclone(&root);
+    let settings = upload_settings("gd1", &script);
+    let remotes = list_rclone_remotes(&settings, None).await;
+    assert!(remotes.contains(&RcloneRemote {
+        name: "gd1".to_owned(),
+        remote_type: "drive".to_owned()
+    }));
+    assert_eq!(
+        detect_remote_type(&settings, None).await.as_deref(),
+        Some("drive")
+    );
+
+    let mut with_backup = settings.clone();
+    with_backup.rclone_backup_remotes = "gd2".to_owned();
+    let (ok, message, results) = test_rclone_remotes(&with_backup).await;
+    assert!(ok, "message={message}");
+    assert!(message.contains("全部 2 个远端可用"), "message={message}");
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().all(|item| item.ok));
+    assert!(results[1].message.contains("首次上传时自动创建"));
+
+    let mut with_failing = settings.clone();
+    with_failing.rclone_backup_remotes = "gd2, gd3".to_owned();
+    let (ok, message, results) = test_rclone_remotes(&with_failing).await;
+    assert!(!ok);
+    assert!(message.contains("可用 2/3"), "message={message}");
+    let statuses: Vec<bool> = results.iter().map(|item| item.ok).collect();
+    assert_eq!(statuses, vec![true, true, false]);
+    assert!(results[2].message.contains("invalid_grant"));
+}
+
+#[tokio::test]
+async fn uploader_batch_same_name_renamed_stats_and_inline_verify() {
+    let root = temp_dir("ul-batch");
+    let script = write_mock_rclone(&root);
+    let state = rclone_state(&root);
+
+    // pikpak: same-name copy + renamed copyto, JSON stats, MD5 lsjson verification.
+    let downloads = root.join("downloads");
+    std::fs::create_dir_all(&downloads).unwrap();
+    let file1 = downloads.join("Same [vk1].mp4");
+    let file2 = downloads.join("Rename [vk2].mp4");
+    let payload = mp4_payload(0xaa);
+    std::fs::write(&file1, &payload).unwrap();
+    std::fs::write(&file2, &payload).unwrap();
+    let settings = upload_settings("pikpak", &script);
+    let progress = Arc::new(Mutex::new(Vec::new()));
+    let progress_clone = progress.clone();
+    let options = UploadBatchOptions {
+        on_progress: Some(Arc::new(move |vk, sent, total, speed, phase| {
+            progress_clone.lock().unwrap().push((
+                vk.to_owned(),
+                sent,
+                total,
+                speed,
+                phase.to_owned(),
+            ));
+        })),
+        remote_names_by_viewkey: Some(HashMap::from([(
+            "vk2".to_owned(),
+            "Custom [vk2].mp4".to_owned(),
+        )])),
+        ..UploadBatchOptions::default()
+    };
+    let result = upload_file_batch(
+        &downloads,
+        "alice",
+        &[
+            ("vk1".to_owned(), file1.clone()),
+            ("vk2".to_owned(), file2.clone()),
+        ],
+        &settings,
+        None,
+        &options,
+    )
+    .await;
+    assert!(result.error.is_empty(), "error={}", result.error);
+    assert_eq!(result.uploaded_viewkeys, vec!["vk1", "vk2"]);
+    assert!(result.failed_viewkeys.is_empty());
+    assert_eq!(result.remote_dir, "pikpak:Pornhub/alice");
+    assert_eq!(
+        result.remote_paths.get("vk2").map(String::as_str),
+        Some("pikpak:Pornhub/alice/Custom [vk2].mp4")
+    );
+    let commands = std::fs::read_to_string(state.join("commands.log")).unwrap();
+    assert!(commands.lines().any(|line| line.contains("copy ")));
+    assert!(commands.lines().any(|line| line.contains("copyto ")));
+    assert!(commands.lines().any(|line| line.contains("lsjson")));
+    assert!(
+        commands
+            .lines()
+            .any(|line| line.contains("--files-from-raw"))
+    );
+    let events = progress.lock().unwrap();
+    assert!(events.iter().any(|(vk, sent, total, speed, phase)| {
+        vk == "vk1" && *phase == "uploading" && *sent > 0 && *sent <= *total && *speed > 0.0
+    }));
+    assert!(events.iter().any(|(vk, sent, total, _, phase)| {
+        vk == "vk1" && phase == "uploading" && sent == total
+    }));
+    assert!(
+        events
+            .iter()
+            .any(|(vk, _, _, _, phase)| vk == "vk1" && phase == "verifying")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|(vk, _, _, _, phase)| vk == "vk2" && phase == "uploading")
+    );
+
+    // Drive inline checksum fast path skips lsjson for a confirmed copy.
+    let drive_dir = root.join("drive-downloads");
+    std::fs::create_dir_all(&drive_dir).unwrap();
+    let inline_file = drive_dir.join("Inline [vk3].mp4");
+    std::fs::write(&inline_file, &payload).unwrap();
+    let drive_settings = upload_settings("gdrive", &script);
+    let _ = std::fs::remove_file(state.join("commands.log"));
+    let result_inline = upload_file_batch(
+        &drive_dir,
+        "alice",
+        &[("vk3".to_owned(), inline_file.clone())],
+        &drive_settings,
+        None,
+        &UploadBatchOptions::default(),
+    )
+    .await;
+    assert!(
+        result_inline.error.is_empty(),
+        "error={}",
+        result_inline.error
+    );
+    assert_eq!(result_inline.uploaded_viewkeys, vec!["vk3"]);
+    let commands = std::fs::read_to_string(state.join("commands.log")).unwrap();
+    assert!(
+        !commands.lines().any(|line| line.contains("lsjson")),
+        "commands={commands}"
+    );
+
+    // Drive hash mismatch forces copyto --ignore-times after lsjson.
+    let mismatch_dir = root.join("drive-mismatch");
+    std::fs::create_dir_all(&mismatch_dir).unwrap();
+    let mismatch_file = mismatch_dir.join("Mismatch [vk4].mp4");
+    std::fs::write(&mismatch_file, mp4_payload(0xaa)).unwrap();
+    let remote_existing = state
+        .join("remote")
+        .join("Pornhub")
+        .join("alice")
+        .join("Mismatch [vk4].mp4");
+    std::fs::create_dir_all(remote_existing.parent().unwrap()).unwrap();
+    std::fs::write(&remote_existing, mp4_payload(0xbb)).unwrap();
+    std::fs::write(state.join("skip_copy"), "1").unwrap();
+    let _ = std::fs::remove_file(state.join("commands.log"));
+    let result_mismatch = upload_file_batch(
+        &mismatch_dir,
+        "alice",
+        &[("vk4".to_owned(), mismatch_file.clone())],
+        &drive_settings,
+        None,
+        &UploadBatchOptions::default(),
+    )
+    .await;
+    let _ = std::fs::remove_file(state.join("skip_copy"));
+    assert!(
+        result_mismatch.error.is_empty(),
+        "error={}",
+        result_mismatch.error
+    );
+    assert_eq!(result_mismatch.uploaded_viewkeys, vec!["vk4"]);
+    let commands = std::fs::read_to_string(state.join("commands.log")).unwrap();
+    assert!(
+        commands
+            .lines()
+            .any(|line| line.contains("copyto") && line.contains("--ignore-times")),
+        "commands={commands}"
+    );
+    assert!(commands.lines().any(|line| line.contains("lsjson")));
+}
+
+#[tokio::test]
+async fn uploader_skips_renamed_entries_on_fatal_drive_limit() {
+    let root = temp_dir("ul-limit");
+    let script = write_mock_rclone(&root);
+    let state = rclone_state(&root);
+    let downloads = root.join("downloads");
+    std::fs::create_dir_all(&downloads).unwrap();
+    let f1 = downloads.join("Same [vkA].mp4");
+    let f2 = downloads.join("Rename [vkB].mp4");
+    let payload = mp4_payload(0xab);
+    std::fs::write(&f1, &payload).unwrap();
+    std::fs::write(&f2, &payload).unwrap();
+    std::fs::write(state.join("drive_limit"), "1").unwrap();
+    let settings = upload_settings("gdrive", &script);
+    let options = UploadBatchOptions {
+        remote_names_by_viewkey: Some(HashMap::from([(
+            "vkB".to_owned(),
+            "Renamed [vkB].mp4".to_owned(),
+        )])),
+        ..UploadBatchOptions::default()
+    };
+    let result = upload_file_batch(
+        &downloads,
+        "alice",
+        &[
+            ("vkA".to_owned(), f1.clone()),
+            ("vkB".to_owned(), f2.clone()),
+        ],
+        &settings,
+        None,
+        &options,
+    )
+    .await;
+    assert!(result.uploaded_viewkeys.is_empty());
+    assert_eq!(result.failed_viewkeys.len(), 2);
+    assert!(result.error.contains("750GB"), "error={}", result.error);
+    assert_eq!(result.fatal_limit_error, result.error);
+    assert_eq!(
+        classify_rclone_limit_kind(&result.fatal_limit_error),
+        "upload_limit"
+    );
+    let commands = std::fs::read_to_string(state.join("commands.log")).unwrap();
+    assert!(!commands.lines().any(|line| line.contains("copyto")));
+    assert!(f1.exists() && f2.exists());
+    let (transient, fatal) = summarize_rclone_error(
+        &[
+            "googleapi: Error 403: User rate limit exceeded., userRateLimitExceeded".to_owned(),
+            "Fatal error received - not attempting retries".to_owned(),
+        ],
+        7,
+        Some("drive"),
+        "copyto",
+    );
+    assert!(transient.contains("750GB"));
+    assert_eq!(fatal, transient);
+    let (summary, fatal_none) = summarize_rclone_error(
+        &[
+            "Failed to copyto: connection reset by peer".to_owned(),
+            "Fatal error received - not attempting retries".to_owned(),
+        ],
+        1,
+        Some("drive"),
+        "copyto",
+    );
+    assert!(summary.contains("connection reset by peer"));
+    assert!(fatal_none.is_empty());
+}
+
+#[tokio::test]
+async fn uploader_budget_fifo_fairness_and_concurrency_cap() {
+    let budget = UploadBudget::new(2, 128);
+    let guard1 = budget.reserve(1, 32, None, None).await.expect("guard1");
+    assert_eq!(guard1.granted(), 1);
+    let guard2 = budget.reserve(1, 32, None, None).await.expect("guard2");
+    assert_eq!(guard2.granted(), 1);
+
+    let wait_a = Arc::new(AtomicBool::new(false));
+    let wait_a_clone = wait_a.clone();
+    let budget_a = budget.clone();
+    let task_a = tokio::spawn(async move {
+        budget_a
+            .reserve(
+                1,
+                32,
+                None,
+                Some(Box::new(move || {
+                    wait_a_clone.store(true, Ordering::SeqCst);
+                })),
+            )
+            .await
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !wait_a.load(Ordering::SeqCst) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(wait_a.load(Ordering::SeqCst));
+    let wait_b = Arc::new(AtomicBool::new(false));
+    let wait_b_clone = wait_b.clone();
+    let budget_b = budget.clone();
+    let task_b = tokio::spawn(async move {
+        budget_b
+            .reserve(
+                1,
+                32,
+                None,
+                Some(Box::new(move || {
+                    wait_b_clone.store(true, Ordering::SeqCst);
+                })),
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(wait_b.load(Ordering::SeqCst));
+    drop(guard2);
+    let guard_a = tokio::time::timeout(Duration::from_secs(2), task_a)
+        .await
+        .expect("task_a")
+        .expect("join")
+        .expect("guard_a");
+    assert_eq!(guard_a.granted(), 1);
+    assert!(!task_b.is_finished(), "FIFO should grant A before B");
+    drop(guard1);
+    let guard_b = tokio::time::timeout(Duration::from_secs(2), task_b)
+        .await
+        .expect("task_b")
+        .expect("join")
+        .expect("guard_b");
+    assert_eq!(guard_b.granted(), 1);
+    drop(guard_b);
+    drop(guard_a);
+
+    let budget_cap = UploadBudget::new(2, 1024);
+    let held = budget_cap.reserve(2, 32, None, None).await.expect("held");
+    let cancel = CancelFlag::new();
+    let cancel_clone = cancel.clone();
+    let waiting_budget = budget_cap.clone();
+    let waiting = tokio::spawn(async move {
+        waiting_budget
+            .reserve(2, 32, Some(cancel_clone), None)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(!waiting.is_finished());
+    cancel.cancel();
+    let cancelled = tokio::time::timeout(Duration::from_secs(2), waiting)
+        .await
+        .expect("cancel wait")
+        .expect("join");
+    assert_eq!(cancelled.err(), Some(UploadBudgetError::Cancelled));
+    drop(held);
+    let _ = (
+        build_remote_dir(
+            &upload_settings("gd1", Path::new("rclone")),
+            "alice",
+            "pornhub",
+        )
+        .unwrap(),
+        build_rclone_copy_opts(
+            &upload_settings("gd1", Path::new("rclone")),
+            Some("drive"),
+            false,
+            false,
+        ),
+    );
+    let mut settings_s3 = upload_settings("fixture", Path::new("rclone"));
+    settings_s3.rclone_extra_flags = "--s3-chunk-size 32Mi --transfers=6".to_owned();
+    let opts = build_rclone_copy_opts(&settings_s3, Some("s3"), false, false);
+    let mut cmd = vec![
+        "rclone".to_owned(),
+        "copy".to_owned(),
+        "source".to_owned(),
+        "fixture:dest".to_owned(),
+    ];
+    cmd.extend(opts);
+    let mib = 1024 * 1024u64;
+    let request = copy_budget_request(&cmd, Some("s3"), &HashMap::new(), 10, 100 * mib, 256 * mib);
+    assert_eq!(request.0, 6);
+    let _ = resolve_upload_buffer_budget(Some("16"), Some(4 * 1024 * mib));
+}
+
+#[tokio::test]
+async fn uploader_http_endpoints_and_cooldown_hook() {
+    let root = temp_dir("ul-api");
+    let script = write_mock_rclone(&root);
+    let data_dir = root.join("data");
+    let env = EnvSettings {
+        data_dir,
+        admin_password: PASSWORD.to_owned(),
+        secret_key: "s".repeat(48),
+        host: "127.0.0.1".to_owned(),
+        port: 0,
+        rclone_bin: script.to_string_lossy().into_owned(),
+        ..EnvSettings::default()
+    };
+    env.ensure_dirs().expect("dirs");
+    let db = Database::new(env.db_path());
+    db.connect().await.expect("connect");
+    let repo = Repository::with_rclone_bin(db.clone(), &env.rclone_bin);
+    let _ = repo.get_settings().await.expect("warm");
+    let generation = repo.get_auth_generation().await.expect("gen");
+    let auth = AuthManager::from_env(&env, &env.secret_key).with_generation(Some(generation));
+    let events = EventBus::new(500, {
+        let repo = repo.clone();
+        move |text| repo.redact_diagnostic(text)
+    });
+    let loop_monitor = Arc::new(EventLoopMonitor::new(events.clone()));
+    let state = AppState::new(
+        env,
+        db,
+        repo,
+        auth,
+        events,
+        loop_monitor,
+        AvatarCacheService::default(),
+    );
+    let cleared: Arc<Mutex<Vec<Option<Vec<String>>>>> = Arc::new(Mutex::new(Vec::new()));
+    let cleared_clone = cleared.clone();
+    state.set_clear_remote_cooldowns_hook(Arc::new(move |remotes| {
+        cleared_clone
+            .lock()
+            .unwrap()
+            .push(remotes.map(|items| items.to_vec()));
+    }));
+    let app = build_router(state);
+
+    let login_request = Request::builder()
+        .method("POST")
+        .uri("/api/auth/login")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"password": PASSWORD}).to_string()))
+        .unwrap();
+    let login_response = app.clone().oneshot(login_request).await.unwrap();
+    assert_eq!(login_response.status(), StatusCode::OK);
+    let cookie = login_response
+        .headers()
+        .get(header::SET_COOKIE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .map(str::to_owned)
+        .expect("session cookie");
+
+    let remotes_request = Request::builder()
+        .method("GET")
+        .uri("/api/settings/rclone/remotes")
+        .header(header::COOKIE, cookie.clone())
+        .body(Body::empty())
+        .unwrap();
+    let remotes_response = app.clone().oneshot(remotes_request).await.unwrap();
+    assert_eq!(remotes_response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(remotes_response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let payload: Value = serde_json::from_slice(&body).unwrap();
+    assert!(payload["remotes"].as_array().is_some_and(|items| {
+        items
+            .iter()
+            .any(|item| item["name"] == json!("pikpak") && item["type"] == json!("pikpak"))
+    }));
+
+    let test_request = Request::builder()
+        .method("POST")
+        .uri("/api/settings/rclone/test")
+        .header(header::COOKIE, cookie.clone())
+        .body(Body::empty())
+        .unwrap();
+    let test_response = app.clone().oneshot(test_request).await.unwrap();
+    assert_eq!(test_response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(test_response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let payload: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(payload["ok"], json!(true));
+    assert_eq!(payload["results"][0]["remote"], json!("pikpak"));
+    assert_eq!(payload["results"][0]["ok"], json!(true));
+    assert_eq!(
+        cleared.lock().unwrap().last().cloned(),
+        Some(Some(vec!["pikpak".to_owned()]))
+    );
+
+    let update_request = Request::builder()
+        .method("PUT")
+        .uri("/api/settings")
+        .header(header::COOKIE, cookie.clone())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"rclone_remote": "gdrive"}).to_string()))
+        .unwrap();
+    let update_response = app.clone().oneshot(update_request).await.unwrap();
+    assert_eq!(update_response.status(), StatusCode::OK);
+    assert_eq!(cleared.lock().unwrap().last().cloned(), Some(None));
+}
+
+// ---------------------------------------------------------------------------
+// 5. Disk scheduler & update scheduler
+// ---------------------------------------------------------------------------
+
+fn scheduler_with_free(
+    dir: &Path,
+    free: Arc<AtomicU64>,
+    keep_free_bytes: u64,
+    max_downloads: i64,
+    max_uploads: i64,
+    min_free_disk_gb: f64,
+) -> AdaptiveDiskScheduler {
+    let budget = DownloadDiskBudget::with_disk_usage_fn(
+        dir,
+        keep_free_bytes,
+        Arc::new(move |_path| (free.load(Ordering::SeqCst), 0)),
+    );
+    AdaptiveDiskScheduler::new(
+        dir,
+        budget,
+        AdaptiveDiskSchedulerOptions {
+            max_downloads,
+            max_uploads,
+            min_free_disk_gb,
+            max_pending_upload_files: 20,
+            telemetry_ttl: 0.0,
+        },
+    )
+}
+
+#[tokio::test]
+async fn disk_scheduler_waterlines_hysteresis_and_live_probe() {
+    let dir = temp_dir("sched-water");
+    let gib = 1024.0 * 1024.0 * 1024.0;
+    let free = Arc::new(AtomicU64::new((11.0 * gib) as u64));
+    let scheduler = scheduler_with_free(&dir, free.clone(), 2 * 1024 * 1024 * 1024, 8, 2, 2.0);
+    let (level, allowed, _, _) = scheduler.compute_waterline(None);
+    assert_eq!((level.as_str(), allowed), ("green", 8));
+    free.store((9.9 * gib) as u64, Ordering::SeqCst);
+    let (level, allowed, _, _) = scheduler.compute_waterline(None);
+    assert_eq!((level.as_str(), allowed), ("yellow", 4));
+    free.store((10.2 * gib) as u64, Ordering::SeqCst);
+    let (level, allowed, _, _) = scheduler.compute_waterline(None);
+    assert_eq!((level.as_str(), allowed), ("yellow", 4));
+    free.store(
+        (10.0 * gib + 600.0 * 1024.0 * 1024.0) as u64,
+        Ordering::SeqCst,
+    );
+    let (level, allowed, _, _) = scheduler.compute_waterline(None);
+    assert_eq!((level.as_str(), allowed), ("green", 8));
+    free.store((4.9 * gib) as u64, Ordering::SeqCst);
+    let (level, allowed, _, _) = scheduler.compute_waterline(None);
+    assert_eq!((level.as_str(), allowed), ("orange", 1));
+    free.store((1.9 * gib) as u64, Ordering::SeqCst);
+    let (level, allowed, _, _) = scheduler.compute_waterline(None);
+    assert_eq!((level.as_str(), allowed), ("red", 0));
+    free.store((2.2 * gib) as u64, Ordering::SeqCst);
+    let (level, allowed, _, _) = scheduler.compute_waterline(None);
+    assert_eq!((level.as_str(), allowed), ("red", 0));
+
+    // Live probe refreshes sampled_free; status broadcasts reuse cache within TTL.
+    let probes = Arc::new(AtomicUsize::new(0));
+    let free2 = Arc::new(AtomicU64::new((11.0 * gib) as u64));
+    let emitted = Arc::new(Mutex::new(Vec::new()));
+    let probes_clone = probes.clone();
+    let free_clone = free2.clone();
+    let emitted_clone = emitted.clone();
+    let budget = DownloadDiskBudget::with_disk_usage_fn(
+        &dir,
+        2 * 1024 * 1024 * 1024,
+        Arc::new(move |_path| {
+            probes_clone.fetch_add(1, Ordering::SeqCst);
+            (free_clone.load(Ordering::SeqCst), 0)
+        }),
+    );
+    let scheduler2 = AdaptiveDiskScheduler::new(
+        &dir,
+        budget,
+        AdaptiveDiskSchedulerOptions {
+            max_downloads: 3,
+            max_uploads: 1,
+            min_free_disk_gb: 1.0,
+            telemetry_ttl: 60.0,
+            ..AdaptiveDiskSchedulerOptions::default()
+        },
+    )
+    .with_status_callback(Arc::new(move |value| {
+        emitted_clone.lock().unwrap().push(value);
+    }));
+    let snap = scheduler2.snapshot();
+    assert_eq!(probes.load(Ordering::SeqCst), 1);
+    assert_eq!(snap["free_bytes"], json!((11.0 * gib) as u64));
+    free2.store((10.5 * gib) as u64, Ordering::SeqCst);
+    scheduler2.emit_status(true);
+    assert_eq!(
+        probes.load(Ordering::SeqCst),
+        1,
+        "status reuses cached sample"
+    );
+    assert_eq!(
+        emitted.lock().unwrap().last().unwrap()["free_bytes"],
+        json!((11.0 * gib) as u64)
+    );
+    let (_, _, probed_free, _) = scheduler2.compute_waterline(None);
+    assert_eq!(probed_free, (10.5 * gib) as u64);
+    assert_eq!(probes.load(Ordering::SeqCst), 2);
+    scheduler2.emit_status(true);
+    assert_eq!(
+        emitted.lock().unwrap().last().unwrap()["free_bytes"],
+        json!((10.5 * gib) as u64)
+    );
+}
+
+#[tokio::test]
+async fn disk_scheduler_large_fairness_physical_limit_and_pool_batching() {
+    let dir = temp_dir("sched-fair");
+    let gib = 1024u64 * 1024 * 1024;
+    let free = Arc::new(AtomicU64::new(3 * gib)); // headroom = 1 GiB with 2 GiB floor
+    let scheduler = scheduler_with_free(&dir, free.clone(), 2 * gib, 4, 1, 2.0);
+    let cancel = CancelFlag::new();
+    assert!(scheduler.acquire_pending_capacity(&cancel, None, 100).await);
+    let budget_work = scheduler.snapshot();
+    assert_eq!(budget_work["pending_uploads"], json!(1));
+
+    let large_cancel = CancelFlag::new();
+    let large_cancel_clone = large_cancel.clone();
+    let scheduler_large = scheduler.clone();
+    let large_waiter = tokio::spawn(async move {
+        scheduler_large
+            .acquire_download_slot(true, 2 * gib, false, &large_cancel_clone, None, None)
+            .await
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while scheduler.snapshot()["waiting_for_space"] != json!(1) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let snap = scheduler.snapshot();
+    assert_eq!(snap["waiting_for_space"], json!(1));
+    assert_eq!(snap["prefer_largest_upload"], json!(true));
+
+    let small_cancel = CancelFlag::new();
+    let small_cancel_clone = small_cancel.clone();
+    let scheduler_small = scheduler.clone();
+    let small_waiter = tokio::spawn(async move {
+        scheduler_small
+            .acquire_download_slot(true, 0, false, &small_cancel_clone, None, None)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(!small_waiter.is_finished());
+    assert_eq!(scheduler.snapshot()["active_downloads"], json!(0));
+
+    free.store(6 * gib, Ordering::SeqCst);
+    scheduler.notify_changed(true).await;
+    let large_result = tokio::time::timeout(Duration::from_secs(3), large_waiter)
+        .await
+        .expect("large acquire")
+        .expect("join");
+    assert_eq!(large_result, (true, String::new()));
+    let small_result = tokio::time::timeout(Duration::from_secs(3), small_waiter)
+        .await
+        .expect("small acquire")
+        .expect("join");
+    assert!(small_result.0);
+    assert_eq!(scheduler.snapshot()["waiting_for_space"], json!(0));
+    scheduler.release_download_slot().await;
+    scheduler.release_download_slot().await;
+
+    // Physical exhaustion error when nothing can release space.
+    let full_free = Arc::new(AtomicU64::new(gib)); // below 2 GiB floor
+    let full_scheduler = scheduler_with_free(&dir, full_free, 2 * gib, 4, 1, 2.0);
+    let cancel2 = CancelFlag::new();
+    let (ok, message) = full_scheduler
+        .acquire_download_slot(true, gib, false, &cancel2, None, None)
+        .await;
+    assert!(!ok);
+    assert!(message.contains("单文件体积"), "message={message}");
+    let (ok2, message2) = full_scheduler
+        .acquire_download_slot(true, 0, false, &cancel2, None, None)
+        .await;
+    assert!(!ok2);
+    assert!(message2.contains("磁盘可用空间不足"), "message2={message2}");
+
+    // SmartUploadPool FIFO, micro-batching, and largest-first.
+    let free_high = Arc::new(AtomicU64::new(20 * gib));
+    let pool_scheduler = scheduler_with_free(&dir, free_high, 2 * gib, 4, 1, 2.0);
+    let pool = SmartUploadPool::new(pool_scheduler.clone(), 1, 1, true);
+    let cancel_pool = CancelFlag::new();
+    for (id, size) in [(1, 10), (2, 20), (3, 30)] {
+        let item = UploadQueuedItem {
+            item_id: id,
+            viewkey: format!("v{id}"),
+            uploader_folder: "alice".to_owned(),
+            download_dir: dir.clone(),
+            local_path: dir.join(format!("f{id}.mp4")),
+            file_size: size,
+            enqueued_at: monotonic_seconds() - 1.0,
+            ..UploadQueuedItem::default()
+        };
+        assert!(pool.put(item, None).await);
+    }
+    let chunk = pool.take_next_chunk(&cancel_pool).await.expect("chunk");
+    let ids: Vec<i64> = chunk.iter().map(|item| item.item_id).collect();
+    assert_eq!(ids, vec![1, 2, 3]);
+
+    let free_low = Arc::new(AtomicU64::new(2 * gib + 4 * gib));
+    let large_pool = SmartUploadPool::new(
+        scheduler_with_free(&dir, free_low, 2 * gib, 4, 1, 2.0),
+        1,
+        1,
+        true,
+    );
+    for (id, size) in [(11, 50), (12, 500)] {
+        let item = UploadQueuedItem {
+            item_id: id,
+            viewkey: format!("l{id}"),
+            uploader_folder: "alice".to_owned(),
+            download_dir: dir.clone(),
+            local_path: dir.join(format!("l{id}.mp4")),
+            file_size: size,
+            enqueued_at: monotonic_seconds() - 1.0,
+            ..UploadQueuedItem::default()
+        };
+        assert!(large_pool.put(item, None).await);
+    }
+    let first = large_pool
+        .take_next_chunk(&cancel_pool)
+        .await
+        .expect("first largest");
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].item_id, 12);
+    let second = large_pool
+        .take_next_chunk(&cancel_pool)
+        .await
+        .expect("second");
+    assert_eq!(second[0].item_id, 11);
+    let _ = RemoteVerification::default();
+}
+
+async fn memory_repo() -> Repository {
+    let db = Database::new(":memory:");
+    db.connect().await.expect("connect memory db");
+    Repository::new(db)
+}
+
+#[tokio::test]
+async fn update_scheduler_next_run_and_daily_trigger() {
+    let repo = memory_repo().await;
+    let _settings = repo.get_settings().await.expect("settings");
+    let mut patch = Map::new();
+    patch.insert("schedule_enabled".to_owned(), json!(true));
+    patch.insert("schedule_time".to_owned(), json!("00:00"));
+    let (_, settings) = repo.patch_settings(&patch).await.expect("patch");
+    assert_eq!(settings.schedule_time, "00:00");
+    repo.set_scheduler_last_run_date("2000-01-01")
+        .await
+        .expect("persist last run");
+
+    let events = EventBus::new(500, |text| text.to_owned());
+    let triggered = Arc::new(Mutex::new(Vec::new()));
+    let triggered_clone = triggered.clone();
+    let trigger = Arc::new(move |date: String| {
+        let triggered = triggered_clone.clone();
+        Box::pin(async move {
+            triggered.lock().unwrap().push(date);
+            Some(42i64)
+        }) as Pin<Box<dyn Future<Output = Option<i64>> + Send>>
+    });
+    let scheduler = UpdateScheduler::new(repo.clone(), events.clone(), trigger)
+        .with_poll_interval(Duration::from_millis(20));
+    let next = scheduler.next_run_iso().await.expect("next run");
+    let parsed = chrono::DateTime::parse_from_rfc3339(&next).expect("iso");
+    let today = chrono::Local::now().date_naive();
+    assert_eq!(parsed.date_naive(), today);
+
+    scheduler.start();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while triggered.lock().unwrap().is_empty() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    scheduler.stop().await;
+    let dates = triggered.lock().unwrap().clone();
+    assert_eq!(dates.len(), 1, "trigger should fire once per calendar day");
+    assert_eq!(dates[0], today.format("%Y-%m-%d").to_string());
+    let logs = events.recent_logs(10);
+    assert!(
+        logs.iter().any(|entry| entry["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("定时追更触发（00:00），已创建任务 #42"))),
+        "logs={logs:?}"
+    );
+
+    // Persisted today's run moves the next run to tomorrow at 00:00.
+    repo.set_scheduler_last_run_date(&today.format("%Y-%m-%d").to_string())
+        .await
+        .expect("persist today");
+    let scheduler2 = UpdateScheduler::new(
+        repo.clone(),
+        events.clone(),
+        Arc::new(|_| Box::pin(async { None })),
+    );
+    let following = scheduler2.next_run_iso().await.expect("tomorrow");
+    let parsed = chrono::DateTime::parse_from_rfc3339(&following).expect("iso");
+    assert_eq!(parsed.date_naive(), today + chrono::Duration::days(1));
+    assert_eq!(
+        (parsed.time().format("%H:%M").to_string()),
+        "00:00".to_owned()
+    );
+}
+
+#[tokio::test]
+async fn uploader_unit_helpers_and_downloader_checkpoint_helpers() {
+    assert_eq!(classify_rclone_limit_kind(""), "");
+    assert_eq!(
+        classify_rclone_limit_kind("storageQuotaExceeded"),
+        "storage_full"
+    );
+    assert_eq!(classify_rclone_limit_kind("750GB"), "upload_limit");
+    let mut ranges: Vec<[u64; 2]> = vec![[0, 10]];
+    add_completed_range(&mut ranges, 5, 20);
+    assert_eq!(ranges, vec![[0, 20]]);
+    let missing = missing_ranges(RANGE_BYTES * 4, &[[RANGE_BYTES, RANGE_BYTES * 2]]);
+    assert_eq!(
+        missing,
+        vec![
+            (0, RANGE_BYTES),
+            (RANGE_BYTES * 2, RANGE_BYTES * 3),
+            (RANGE_BYTES * 3, RANGE_BYTES * 4),
+        ]
+    );
+    let dir = temp_dir("checkpoint-helper");
+    let part = dir.join("clip.mp4.tmp");
+    let checkpoint = DownloadCheckpoint {
+        viewkey: "vk".to_owned(),
+        quality: "720p".to_owned(),
+        request_fingerprint: fingerprint("https://cdn.example/a.mp4"),
+        response_fingerprint: fingerprint("https://cdn.example/a.mp4"),
+        etag: "\"v1\"".to_owned(),
+        total: 100,
+        completed_ranges: Some(vec![[0, 20], [60, 100]]),
+    };
+    phdl_backend::services::downloader::write_atomic_json(
+        &part.with_file_name("clip.mp4.tmp.json"),
+        &json!({
+            "version": 1,
+            "viewkey": checkpoint.viewkey,
+            "quality": checkpoint.quality,
+            "request_fingerprint": checkpoint.request_fingerprint,
+            "response_fingerprint": checkpoint.response_fingerprint,
+            "etag": checkpoint.etag,
+            "total": checkpoint.total,
+            "completed_ranges": checkpoint.completed_ranges,
+        }),
+    )
+    .unwrap();
+    assert_eq!(read_download_checkpoint(&part), Some(checkpoint));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = UploadSessionCache::new();
+    let _ = test_rclone_remotes(&upload_settings("gd1", Path::new("missing-rclone"))).await;
+    let _ = RawHttpRequest {
+        method: "GET".to_owned(),
+        url: String::new(),
+        cookies: Default::default(),
+        headers: Vec::new(),
+        body: None,
+        timeout: Duration::from_secs(1),
+    };
+    let _ = SelectorSettings::default();
+    let _ = DownloadOutcome::default();
+    let _ = Response::new(Body::empty());
+    let _ = internal_error("unused helper");
+    let _ = SocketAddr::from(([127, 0, 0, 1], 0));
+}

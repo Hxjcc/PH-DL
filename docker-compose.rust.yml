@@ -1,0 +1,20 @@
+# Rust 后端覆盖配置（与原有 docker-compose.yml 配合使用，不修改原配置）
+#
+# 拉取 GHCR 预构建镜像（推荐，不占 VPS 编译内存）：
+#   docker compose -f docker-compose.yml -f docker-compose.rust.yml pull backend
+#   docker compose -f docker-compose.yml -f docker-compose.rust.yml up -d --no-build --wait
+#
+# 或在内存充足的机器上直接本地构建：
+#   docker compose -f docker-compose.yml -f docker-compose.rust.yml up -d --build --wait
+
+services:
+  backend:
+    image: ${PHDL_RUST_IMAGE:-ghcr.io/hxjcc/phdl-backend-rs:feat-rust-backend}
+    build:
+      context: ./backend-rs
+      dockerfile: Dockerfile
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/phdl-server", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
