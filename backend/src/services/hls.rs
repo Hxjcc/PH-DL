@@ -61,6 +61,8 @@ const AIOHTTP_MANIFEST_FLUSH_SECONDS: f64 = 4.0;
 const META_FILENAMES: [&str; 2] = ["manifest.json", "manifest.json.tmp"];
 const BAD_STREAM: &str = "invalid-stream.mp4";
 const MAX_SEGMENT_RETRIES: usize = 4;
+const REMUX_PROGRESS_POLL_INTERVAL: Duration = Duration::from_millis(350);
+const REMUX_SPEED_WINDOW: Duration = Duration::from_secs(2);
 
 pub type HlsProgressCallback = Arc<dyn Fn(u64, u64, f64, &str) + Send + Sync>;
 
@@ -466,6 +468,7 @@ struct HlsAioOutcome {
     ok: bool,
     cancelled: bool,
     non_retryable: bool,
+    playlist_fallback_needed: bool,
     expired_code: Option<u16>,
     error: String,
     disk_error: Option<DiskSpaceError>,
@@ -487,6 +490,7 @@ fn parse_and_fingerprint_playlist(
         return Err(HlsAioOutcome {
             error: "非标准 HLS 媒体清单".to_owned(),
             non_retryable: true,
+            playlist_fallback_needed: true,
             ..HlsAioOutcome::default()
         });
     }
@@ -536,6 +540,7 @@ fn parse_and_fingerprint_playlist(
     if playlist.segment_urls.is_empty() {
         return Err(HlsAioOutcome {
             error: "HLS 播放清单中未找到分片地址".to_owned(),
+            playlist_fallback_needed: true,
             ..HlsAioOutcome::default()
         });
     }
@@ -600,13 +605,96 @@ async fn file_is_file(path: &Path) -> bool {
         .is_ok_and(|metadata| metadata.is_file())
 }
 
-async fn remux_stream_to_mp4(
+async fn run_ffmpeg_with_progress<F>(
+    cmd: &[String],
+    output_path: &Path,
+    total_bytes: u64,
+    cancel: &CancelFlag,
+    timeout: Duration,
+    on_progress: &F,
+) -> (i32, String)
+where
+    F: Fn(u64, u64, f64),
+{
+    let ffmpeg_fut = run_ffmpeg(cmd, cancel, timeout);
+    tokio::pin!(ffmpeg_fut);
+
+    let mut poll_interval = tokio::time::interval(REMUX_PROGRESS_POLL_INTERVAL);
+    poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Skip the immediate 0ms tick so ffmpeg has time to create the output file.
+    poll_interval.tick().await;
+
+    let mut samples: VecDeque<(Instant, u64)> = VecDeque::new();
+    samples.push_back((Instant::now(), 0));
+    let mut last_emitted_written: u64 = 0;
+    let mut last_emitted_speed: f64 = 0.0;
+
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut ffmpeg_fut => return result,
+            _ = poll_interval.tick() => {
+                if cancel.is_cancelled() {
+                    continue;
+                }
+                let written = tokio::fs::metadata(output_path)
+                    .await
+                    .ok()
+                    .filter(|meta| meta.is_file())
+                    .map(|meta| meta.len())
+                    .unwrap_or(0);
+                let clamped = if total_bytes > 0 {
+                    written.min(total_bytes)
+                } else {
+                    written
+                };
+                let now = Instant::now();
+                samples.push_back((now, written));
+                while samples.len() > 2
+                    && now.duration_since(samples[1].0) >= REMUX_SPEED_WINDOW
+                {
+                    samples.pop_front();
+                }
+                let speed = if let Some(&(t0, b0)) = samples.front() {
+                    let elapsed = now.duration_since(t0).as_secs_f64();
+                    if elapsed >= 0.2 {
+                        written.saturating_sub(b0) as f64 / elapsed
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
+                if clamped > 0
+                    || speed > 0.0
+                    || last_emitted_written > 0
+                    || last_emitted_speed > 0.0
+                {
+                    let speed_changed = (speed - last_emitted_speed).abs() >= 1024.0
+                        || (speed == 0.0 && last_emitted_speed > 0.0);
+                    if clamped != last_emitted_written || speed_changed {
+                        on_progress(clamped, total_bytes, speed);
+                        last_emitted_written = clamped;
+                        last_emitted_speed = speed;
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn remux_stream_to_mp4<F>(
     ffmpeg_bin: &str,
     input_path: &Path,
     output_path: &Path,
     is_ts: bool,
+    total_bytes: u64,
     cancel: &CancelFlag,
-) -> (bool, String) {
+    on_progress: F,
+) -> (bool, String)
+where
+    F: Fn(u64, u64, f64),
+{
     let mut base: Vec<String> = vec![
         ffmpeg_bin.to_owned(),
         "-hide_banner".to_owned(),
@@ -620,26 +708,40 @@ async fn remux_stream_to_mp4(
         "-c".to_owned(),
         "copy".to_owned(),
     ];
-    let mut output_args: Vec<String> = vec![
-        "-movflags".to_owned(),
-        "+faststart".to_owned(),
-        output_path.to_string_lossy().into_owned(),
-    ];
+    let mut output_args: Vec<String> = vec![output_path.to_string_lossy().into_owned()];
     if is_ts {
         let mut cmd = base.clone();
         cmd.extend(["-bsf:a".to_owned(), "aac_adtstoasc".to_owned()]);
         cmd.extend(output_args.clone());
-        let (rc, stderr) = run_ffmpeg(&cmd, cancel, Duration::from_secs(600)).await;
+        let (rc, stderr) = run_ffmpeg_with_progress(
+            &cmd,
+            output_path,
+            total_bytes,
+            cancel,
+            Duration::from_secs(600),
+            &on_progress,
+        )
+        .await;
         if rc == 0 && file_is_file(output_path).await {
             return (true, String::new());
         }
         if rc == 130 || cancel.is_cancelled() {
             return (false, "已取消".to_owned());
         }
+        let _ = tokio::fs::remove_file(output_path).await;
+        on_progress(0, total_bytes, 0.0);
         let _ = stderr;
     }
     base.append(&mut output_args);
-    let (rc, stderr) = run_ffmpeg(&base, cancel, Duration::from_secs(600)).await;
+    let (rc, stderr) = run_ffmpeg_with_progress(
+        &base,
+        output_path,
+        total_bytes,
+        cancel,
+        Duration::from_secs(600),
+        &on_progress,
+    )
+    .await;
     if rc == 0 && file_is_file(output_path).await {
         return (true, String::new());
     }
@@ -696,6 +798,7 @@ pub struct HlsDownloadOptions {
     pub segment_concurrency: usize,
     pub max_buffer_bytes: u64,
     pub segment_semaphore: Option<Arc<Semaphore>>,
+    pub remux_semaphore: Option<Arc<Semaphore>>,
     pub memory_budget: Option<HlsMemoryBudget>,
     pub spill_to_disk: bool,
     pub retry_delay_base: f64,
@@ -732,6 +835,7 @@ impl Default for HlsDownloadOptions {
             segment_concurrency: 10,
             max_buffer_bytes: 16 * 1024 * 1024,
             segment_semaphore: None,
+            remux_semaphore: None,
             memory_budget: None,
             spill_to_disk: false,
             retry_delay_base: 2.0,
@@ -1986,12 +2090,14 @@ async fn download_hls_aiohttp(
         if status != 200 {
             return HlsAioOutcome {
                 error: format!("HLS 清单拉取失败 (HTTP {status})"),
+                playlist_fallback_needed: true,
                 ..HlsAioOutcome::default()
             };
         }
         if effective_url.is_empty() {
             return HlsAioOutcome {
                 error: "HLS 清单体积超出限制".to_owned(),
+                playlist_fallback_needed: true,
                 ..HlsAioOutcome::default()
             };
         }
@@ -2004,6 +2110,7 @@ async fn download_hls_aiohttp(
                     Err(HlsAioOutcome {
                         error: "非标准 HLS 媒体清单".to_owned(),
                         non_retryable: true,
+                        playlist_fallback_needed: true,
                         ..HlsAioOutcome::default()
                     })
                 })
@@ -2643,6 +2750,12 @@ async fn hls_incomplete(
     }
 }
 
+fn url_host_lowercase(raw_url: &str) -> Option<String> {
+    url::Url::parse(raw_url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_ascii_lowercase))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn refresh_playlist_url(
     parse_ctx: &Option<Arc<TaskHttpContext>>,
@@ -2651,6 +2764,9 @@ async fn refresh_playlist_url(
     xh_preferred_codec: &str,
     request_timeout: Option<f64>,
     page_url: &str,
+    excluded_hls_urls: &BTreeSet<String>,
+    excluded_hls_hosts: &BTreeSet<String>,
+    require_different_url: bool,
     referer: &mut String,
     url: &mut String,
     current_quality: &mut String,
@@ -2671,7 +2787,10 @@ async fn refresh_playlist_url(
     } else {
         preferred_qualities.clone()
     };
-    let mut fetch_options = DetailFetchOptions::default().xh_preferred_codec(xh_preferred_codec);
+    let mut fetch_options = DetailFetchOptions::default()
+        .xh_preferred_codec(xh_preferred_codec)
+        .excluded_hls_urls(excluded_hls_urls.clone())
+        .excluded_hls_hosts(excluded_hls_hosts.clone());
     if let Some(filters) = filters.clone() {
         fetch_options = fetch_options.preferred_qualities(filters);
     }
@@ -2685,7 +2804,10 @@ async fn refresh_playlist_url(
         .as_deref()
         .is_some_and(|value| !value.trim().is_empty());
     if !has_url && filters != *preferred_qualities {
-        let mut fallback = DetailFetchOptions::default().xh_preferred_codec(xh_preferred_codec);
+        let mut fallback = DetailFetchOptions::default()
+            .xh_preferred_codec(xh_preferred_codec)
+            .excluded_hls_urls(excluded_hls_urls.clone())
+            .excluded_hls_hosts(excluded_hls_hosts.clone());
         if let Some(preferred) = preferred_qualities.clone() {
             fallback = fallback.preferred_qualities(preferred);
         }
@@ -2705,6 +2827,9 @@ async fn refresh_playlist_url(
     let accepted =
         (refreshed_fmt == "hls") || (refreshed_fmt.is_empty() && is_hls_url(&detail_url));
     if !accepted {
+        return false;
+    }
+    if require_different_url && detail_url == *url {
         return false;
     }
     *url = detail_url;
@@ -2874,7 +2999,12 @@ pub async fn download_hls_to_mp4(options: HlsDownloadOptions) -> DownloadOutcome
             .await;
         }
     }
-    for attempt in 0..attempts {
+    const MAX_PLAYLIST_FALLBACK_SWITCHES: usize = 3;
+    let mut excluded_hls_urls: BTreeSet<String> = BTreeSet::new();
+    let mut excluded_hls_hosts: BTreeSet<String> = BTreeSet::new();
+    let mut fallback_switches = 0usize;
+    let mut attempt = 0usize;
+    while attempt < attempts {
         if stop.is_cancelled() {
             return hls_incomplete(
                 &hls_dir,
@@ -2901,6 +3031,9 @@ pub async fn download_hls_to_mp4(options: HlsDownloadOptions) -> DownloadOutcome
                     &options.xh_preferred_codec,
                     options.request_timeout,
                     &options.page_url,
+                    &excluded_hls_urls,
+                    &excluded_hls_hosts,
+                    false,
                     &mut referer,
                     &mut url,
                     &mut current_quality,
@@ -3016,6 +3149,65 @@ pub async fn download_hls_to_mp4(options: HlsDownloadOptions) -> DownloadOutcome
                 } else {
                     outcome.error.clone()
                 };
+                if outcome.playlist_fallback_needed
+                    && fallback_switches < MAX_PLAYLIST_FALLBACK_SWITCHES
+                    && options.parse_ctx.is_some()
+                {
+                    if !url.is_empty() {
+                        excluded_hls_urls.insert(url.clone());
+                        if let Some(host) = url_host_lowercase(&url) {
+                            excluded_hls_hosts.insert(host);
+                        }
+                    }
+                    let stop_flag = stop.clone();
+                    let refreshed = cancellable_future(
+                        &stop_flag,
+                        refresh_playlist_url(
+                            &options.parse_ctx,
+                            &options.selectors,
+                            &options.preferred_qualities,
+                            &options.xh_preferred_codec,
+                            options.request_timeout,
+                            &options.page_url,
+                            &excluded_hls_urls,
+                            &excluded_hls_hosts,
+                            true,
+                            &mut referer,
+                            &mut url,
+                            &mut current_quality,
+                        ),
+                    )
+                    .await;
+                    match refreshed {
+                        None => {
+                            return hls_incomplete(
+                                &hls_dir,
+                                "已取消".to_owned(),
+                                true,
+                                0,
+                                false,
+                                true,
+                                &current_quality,
+                                &url,
+                            )
+                            .await;
+                        }
+                        Some(true) => {
+                            fallback_switches += 1;
+                            if let Some(callback) = options.on_log.as_ref() {
+                                callback(
+                                    "INFO",
+                                    &format!(
+                                        "{}: HLS 播放清单异常（{last_error}），已切换备用线路重试",
+                                        options.title
+                                    ),
+                                );
+                            }
+                            continue;
+                        }
+                        Some(false) => {}
+                    }
+                }
                 if outcome.non_retryable {
                     return hls_incomplete(
                         &hls_dir,
@@ -3050,6 +3242,9 @@ pub async fn download_hls_to_mp4(options: HlsDownloadOptions) -> DownloadOutcome
                             &options.xh_preferred_codec,
                             options.request_timeout,
                             &options.page_url,
+                            &excluded_hls_urls,
+                            &excluded_hls_hosts,
+                            false,
                             &mut referer,
                             &mut url,
                             &mut current_quality,
@@ -3098,7 +3293,41 @@ pub async fn download_hls_to_mp4(options: HlsDownloadOptions) -> DownloadOutcome
                 let mut guard = reporter
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard.emit(raw_size, raw_size, 0.0, "remuxing");
+                guard.emit(0, raw_size, 0.0, "remuxing");
+            }
+            let remux_permit = if let Some(sem) = options.remux_semaphore.as_ref() {
+                match cancellable_future(&stop, sem.clone().acquire_owned()).await {
+                    Some(Ok(permit)) => Some(permit),
+                    Some(Err(_)) | None => {
+                        return hls_incomplete(
+                            &hls_dir,
+                            "已取消".to_owned(),
+                            true,
+                            0,
+                            false,
+                            true,
+                            &current_quality,
+                            &url,
+                        )
+                        .await;
+                    }
+                }
+            } else {
+                None
+            };
+            if stop.is_cancelled() {
+                drop(remux_permit);
+                return hls_incomplete(
+                    &hls_dir,
+                    "已取消".to_owned(),
+                    true,
+                    0,
+                    false,
+                    true,
+                    &current_quality,
+                    &url,
+                )
+                .await;
             }
             let remuxed_mp4 = hls_dir.join("remuxed.mp4");
             {
@@ -3115,8 +3344,22 @@ pub async fn download_hls_to_mp4(options: HlsDownloadOptions) -> DownloadOutcome
                 let is_ts = spawn_io(move || Ok(looks_like_ts(&raw_for_ts)))
                     .await
                     .map_err(|error| RemuxError::Io(error.to_string()))?;
-                let (ok_remux, remux_err) =
-                    remux_stream_to_mp4(&ffmpeg_bin, &raw, &remuxed_mp4, is_ts, &stop).await;
+                let reporter_for_remux = reporter.clone();
+                let (ok_remux, remux_err) = remux_stream_to_mp4(
+                    &ffmpeg_bin,
+                    &raw,
+                    &remuxed_mp4,
+                    is_ts,
+                    raw_size,
+                    &stop,
+                    move |written, total, speed| {
+                        let mut guard = reporter_for_remux
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.emit(written, total, speed, "remuxing");
+                    },
+                )
+                .await;
                 if stop.is_cancelled() {
                     return Err(RemuxError::Cancelled);
                 }
@@ -3224,6 +3467,7 @@ pub async fn download_hls_to_mp4(options: HlsDownloadOptions) -> DownloadOutcome
                         Ok(())
                     })
                     .await;
+                    drop(remux_permit);
                     if let Some(callback) = options.on_log.as_ref() {
                         callback("INFO", "HLS 下载完成");
                     }
@@ -3237,6 +3481,7 @@ pub async fn download_hls_to_mp4(options: HlsDownloadOptions) -> DownloadOutcome
                     };
                 }
                 Err(RemuxError::Disk(error)) => {
+                    drop(remux_permit);
                     return hls_incomplete(
                         &hls_dir,
                         error.message,
@@ -3250,6 +3495,7 @@ pub async fn download_hls_to_mp4(options: HlsDownloadOptions) -> DownloadOutcome
                     .await;
                 }
                 Err(RemuxError::Cancelled) => {
+                    drop(remux_permit);
                     return hls_incomplete(
                         &hls_dir,
                         "已取消".to_owned(),
@@ -3263,6 +3509,7 @@ pub async fn download_hls_to_mp4(options: HlsDownloadOptions) -> DownloadOutcome
                     .await;
                 }
                 Err(RemuxError::NonRetryable(message)) => {
+                    drop(remux_permit);
                     return hls_incomplete(
                         &hls_dir,
                         message,
@@ -3276,6 +3523,7 @@ pub async fn download_hls_to_mp4(options: HlsDownloadOptions) -> DownloadOutcome
                     .await;
                 }
                 Err(RemuxError::Io(message)) => {
+                    drop(remux_permit);
                     return hls_incomplete(
                         &hls_dir,
                         format!("文件读写失败: {message}"),
@@ -3289,6 +3537,7 @@ pub async fn download_hls_to_mp4(options: HlsDownloadOptions) -> DownloadOutcome
                     .await;
                 }
                 Err(RemuxError::Retry) => {
+                    drop(remux_permit);
                     should_retry = true;
                 }
             }
@@ -3321,6 +3570,7 @@ pub async fn download_hls_to_mp4(options: HlsDownloadOptions) -> DownloadOutcome
                 .await;
             }
         }
+        attempt += 1;
     }
     {
         let mut guard = reporter

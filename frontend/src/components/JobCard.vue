@@ -328,19 +328,20 @@ const transferProgressMap = computed<Partial<Record<number, TransferProgress>>>(
     const liveIsUploadPhase = rawPhase === 'uploading' || rawPhase === 'verifying' || rawPhase === 'queued'
     const live = rawLive && (isUploading ? liveIsUploadPhase : !liveIsUploadPhase) ? rawLive : undefined
     const phase = String(live?.phase || (isUploading ? 'uploading' : item.status === 'remuxing' ? 'remuxing' : 'downloading')).toLowerCase()
+    const isRemuxing = phase === 'remuxing'
     const done = live
       ? Number(live.bytes_downloaded || 0)
-      : (isUploading ? 0 : Number(item.bytes_downloaded || 0))
+      : (isUploading || isRemuxing ? 0 : Number(item.bytes_downloaded || 0))
     const total = live && Number(live.bytes_total || 0) > 0
       ? Number(live.bytes_total)
       : Number(item.bytes_total || 0)
     const speed = live ? Number(live.speed_bps || 0) : 0
-    const pct = phase === 'verifying' || phase === 'remuxing'
+    const pct = phase === 'verifying'
       ? 100
       : total > 0
         ? Math.min(isUploading ? 100 : 99.9, Math.round((done / total) * 1000) / 10)
         : 0
-    const hasProgress = phase === 'verifying' || phase === 'remuxing' || done > 0 || speed > 0
+    const hasProgress = phase === 'verifying' || done > 0 || speed > 0
     const isEstimatedTotal =
       !isUploading &&
       phase === 'downloading' &&
@@ -1364,13 +1365,34 @@ async function downloadExportTxt() {
                   <template v-if="!isCancelling && (item.status === 'downloading' || item.status === 'remuxing')">
                     <template v-if="item.status === 'remuxing' || transferProgressMap[item.id]?.phase === 'remuxing'">
                       <span
-                        v-if="transferProgressMap[item.id]?.totalText || transferProgressMap[item.id]?.doneText"
+                        v-if="transferProgressMap[item.id]?.hasProgress && transferProgressMap[item.id]?.totalText"
+                        class="text-muted-foreground font-mono text-[10px] sm:text-[11px]"
+                      >
+                        {{ transferProgressMap[item.id]?.doneText }} / {{ transferProgressMap[item.id]?.totalText }}
+                      </span>
+                      <span
+                        v-else-if="transferProgressMap[item.id]?.totalText || transferProgressMap[item.id]?.doneText"
                         class="text-muted-foreground font-mono text-[10px] sm:text-[11px]"
                       >
                         {{ transferProgressMap[item.id]?.totalText || transferProgressMap[item.id]?.doneText }}
                       </span>
-                      <span class="rounded-full bg-violet-500/10 px-1.5 py-0.5 text-[10px] font-medium text-violet-600 dark:text-violet-400">
+                      <span
+                        v-if="transferProgressMap[item.id]?.speedText"
+                        class="rounded-full bg-violet-500/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-violet-600 dark:text-violet-400"
+                      >
+                        封装 {{ transferProgressMap[item.id]?.speedText }}
+                      </span>
+                      <span
+                        v-else
+                        class="rounded-full bg-violet-500/10 px-1.5 py-0.5 text-[10px] font-medium text-violet-600 dark:text-violet-400"
+                      >
                         封装 MP4
+                      </span>
+                      <span
+                        v-if="transferProgressMap[item.id]?.hasProgress && transferProgressMap[item.id]?.totalText"
+                        class="font-mono font-semibold text-foreground sm:w-11 text-right"
+                      >
+                        {{ transferProgressMap[item.id]?.pct || 0 }}%
                       </span>
                     </template>
                     <template v-else-if="!transferProgressMap[item.id]?.hasProgress && !transferProgressMap[item.id]?.totalText">
@@ -1488,7 +1510,12 @@ async function downloadExportTxt() {
                 class="relative h-1 w-full overflow-hidden rounded-full bg-secondary"
               >
                 <div
-                  v-if="item.status === 'remuxing' || (item.status === 'downloading' && transferProgressMap[item.id]?.phase === 'remuxing')"
+                  v-if="(item.status === 'remuxing' || (item.status === 'downloading' && transferProgressMap[item.id]?.phase === 'remuxing')) && transferProgressMap[item.id]?.hasProgress && transferProgressMap[item.id]?.totalText"
+                  class="h-full w-full bg-violet-500 transition-transform duration-200 ease-out"
+                  :style="{ transform: `translateX(-${100 - Math.max(0, Math.min(100, transferProgressMap[item.id]?.pct || 0))}%)` }"
+                />
+                <div
+                  v-else-if="item.status === 'remuxing' || (item.status === 'downloading' && transferProgressMap[item.id]?.phase === 'remuxing')"
                   :class="['h-full w-full bg-violet-500/75', routeActive && 'animate-pulse']"
                 />
                 <div

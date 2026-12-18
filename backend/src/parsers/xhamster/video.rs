@@ -1346,12 +1346,27 @@ pub fn extract_standard_mp4_options(sources: &Map<String, Value>) -> Vec<Map<Str
         let Some(entry_map) = entry.as_object() else {
             continue;
         };
-        let url = crate::parsers::pornhub::video::truthy_value_string(entry_map.get("url"))
+        let raw_url = crate::parsers::pornhub::video::truthy_value_string(entry_map.get("url"))
             .trim()
             .to_owned();
-        if !is_http_url(&url) || url.to_lowercase().contains(".m3u8") {
+        let raw_fallback =
+            crate::parsers::pornhub::video::truthy_value_string(entry_map.get("fallback"))
+                .trim()
+                .to_owned();
+        let is_direct_mp4 =
+            |candidate: &str| is_http_url(candidate) && !candidate.to_lowercase().contains(".m3u8");
+        let (url, fallback_url) = if is_direct_mp4(&raw_url) {
+            let fb = if is_direct_mp4(&raw_fallback) {
+                raw_fallback
+            } else {
+                String::new()
+            };
+            (raw_url, fb)
+        } else if is_direct_mp4(&raw_fallback) {
+            (raw_fallback, String::new())
+        } else {
             continue;
-        }
+        };
         let q_raw = crate::parsers::pornhub::video::truthy_value_string(entry_map.get("quality"))
             .trim()
             .to_owned();
@@ -1371,16 +1386,6 @@ pub fn extract_standard_mp4_options(sources: &Map<String, Value>) -> Vec<Map<Str
             Some(digits) => format!("{digits}p"),
             None => q_raw,
         };
-        let raw_fallback =
-            crate::parsers::pornhub::video::truthy_value_string(entry_map.get("fallback"))
-                .trim()
-                .to_owned();
-        let fallback_url =
-            if is_http_url(&raw_fallback) && !raw_fallback.to_lowercase().contains(".m3u8") {
-                raw_fallback
-            } else {
-                String::new()
-            };
         let mut option = Map::new();
         option.insert("videoUrl".to_owned(), Value::String(url));
         option.insert("fallbackUrl".to_owned(), Value::String(fallback_url));
@@ -1651,6 +1656,38 @@ fn opt_height_in_quality_map(option: &Map<String, Value>) -> i64 {
         return quality[start..end].parse::<i64>().unwrap_or(0);
     }
     0
+}
+
+fn url_host_lowercase(raw_url: &str) -> Option<String> {
+    url::Url::parse(raw_url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_ascii_lowercase))
+}
+
+async fn probe_hls_media_playlist(
+    ctx: &TaskHttpContext,
+    variant_url: &str,
+    referer: &str,
+    timeout: f64,
+    vkey: &str,
+    quality: &str,
+) -> Result<bool, ()> {
+    let options = FetchOptions::get()
+        .headers(xh_headers(referer))
+        .timeout_secs(timeout)
+        .max_retries(1)
+        .log_label(format!("xHamster HLS 线路校验 {vkey} ({quality})"));
+    match ctx.fetch_with_pow(variant_url, options).await {
+        Ok(response) => {
+            if response.status_code >= 400 {
+                return Ok(false);
+            }
+            let upper = response.text.to_uppercase();
+            Ok(upper.contains("#EXTM3U") || upper.contains("#EXTINF"))
+        }
+        Err(err) if err.is_cancelled() => Err(()),
+        Err(_) => Ok(false),
+    }
 }
 
 async fn fetch_xh_page_html(
@@ -1980,6 +2017,24 @@ pub async fn fetch_xhamster_video_detail(
 
     let decode_failed = had_raw_sources && hls_candidates.is_empty() && mp4_options.is_empty();
 
+    let validate_variant =
+        !options.excluded_hls_hosts.is_empty() || !options.excluded_hls_urls.is_empty();
+    if !options.excluded_hls_hosts.is_empty() {
+        let mut preferred = Vec::with_capacity(hls_candidates.len());
+        let mut deprioritized = Vec::new();
+        for candidate in hls_candidates {
+            let excluded = url_host_lowercase(&candidate.1)
+                .is_some_and(|host| options.excluded_hls_hosts.contains(&host));
+            if excluded {
+                deprioritized.push(candidate);
+            } else {
+                preferred.push(candidate);
+            }
+        }
+        preferred.extend(deprioritized);
+        hls_candidates = preferred;
+    }
+
     let mut selected_variant: Option<HlsVariant> = None;
     let mut selected_master_url = String::new();
     let mut fallback_muxed: Option<(HlsVariant, String)> = None;
@@ -1988,6 +2043,9 @@ pub async fn fetch_xhamster_video_detail(
     let mut hls_sources: Vec<MediaSource> = Vec::new();
 
     for (codec, master_url) in &hls_candidates {
+        if options.excluded_hls_urls.contains(master_url) {
+            continue;
+        }
         if ctx.is_cancelled() {
             return VideoDetail {
                 viewkey: vkey,
@@ -2054,7 +2112,7 @@ pub async fn fetch_xhamster_video_detail(
                 }
             }
         }
-        let usable: Vec<HlsVariant> = if let Some(effective) = effective_qualities.as_ref() {
+        let mut usable: Vec<HlsVariant> = if let Some(effective) = effective_qualities.as_ref() {
             if !effective.is_empty() {
                 let filtered: Vec<HlsVariant> = variants
                     .iter()
@@ -2071,8 +2129,87 @@ pub async fn fetch_xhamster_video_detail(
         } else {
             variants
         };
+        if !options.excluded_hls_urls.is_empty() {
+            usable.retain(|variant| !options.excluded_hls_urls.contains(&variant.url));
+            if usable.is_empty() {
+                continue;
+            }
+        }
         let candidate = usable[0].clone();
         if options.include_mp4_sources || !candidate.has_separate_audio() {
+            if validate_variant {
+                match probe_hls_media_playlist(
+                    ctx,
+                    &candidate.url,
+                    &final_url,
+                    req_timeout,
+                    &vkey,
+                    &candidate.quality,
+                )
+                .await
+                {
+                    Ok(true) => {
+                        selected_variant = Some(candidate);
+                        selected_master_url = effective_master_url;
+                        break;
+                    }
+                    Ok(false) => {
+                        for alt in usable.iter().skip(1) {
+                            if !options.include_mp4_sources && alt.has_separate_audio() {
+                                continue;
+                            }
+                            if fallback_muxed
+                                .as_ref()
+                                .is_some_and(|(current, _)| alt.height <= current.height)
+                            {
+                                break;
+                            }
+                            match probe_hls_media_playlist(
+                                ctx,
+                                &alt.url,
+                                &final_url,
+                                req_timeout,
+                                &vkey,
+                                &alt.quality,
+                            )
+                            .await
+                            {
+                                Ok(true) => {
+                                    fallback_muxed =
+                                        Some((alt.clone(), effective_master_url.clone()));
+                                    break;
+                                }
+                                Ok(false) => continue,
+                                Err(()) => {
+                                    return VideoDetail {
+                                        viewkey: vkey,
+                                        title,
+                                        page_url: page_url.to_owned(),
+                                        referer_url: final_url,
+                                        page_num: options.page_num,
+                                        item_num: options.item_num,
+                                        error: Some("操作已取消".to_owned()),
+                                        ..VideoDetail::default()
+                                    };
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    Err(()) => {
+                        return VideoDetail {
+                            viewkey: vkey,
+                            title,
+                            page_url: page_url.to_owned(),
+                            referer_url: final_url,
+                            page_num: options.page_num,
+                            item_num: options.item_num,
+                            error: Some("操作已取消".to_owned()),
+                            ..VideoDetail::default()
+                        };
+                    }
+                }
+            }
             selected_variant = Some(candidate);
             selected_master_url = effective_master_url;
             break;
@@ -2083,9 +2220,39 @@ pub async fn fetch_xhamster_video_detail(
             .find(|variant| variant.height == height && !variant.has_separate_audio())
             .cloned();
         if let Some(same_muxed) = same_muxed {
-            selected_variant = Some(same_muxed);
-            selected_master_url = effective_master_url;
-            break;
+            let valid = if validate_variant {
+                match probe_hls_media_playlist(
+                    ctx,
+                    &same_muxed.url,
+                    &final_url,
+                    req_timeout,
+                    &vkey,
+                    &same_muxed.quality,
+                )
+                .await
+                {
+                    Ok(ok) => ok,
+                    Err(()) => {
+                        return VideoDetail {
+                            viewkey: vkey,
+                            title,
+                            page_url: page_url.to_owned(),
+                            referer_url: final_url,
+                            page_num: options.page_num,
+                            item_num: options.item_num,
+                            error: Some("操作已取消".to_owned()),
+                            ..VideoDetail::default()
+                        };
+                    }
+                }
+            } else {
+                true
+            };
+            if valid {
+                selected_variant = Some(same_muxed);
+                selected_master_url = effective_master_url;
+                break;
+            }
         }
         if height > 0 {
             let height_set = BTreeSet::from([height.to_string()]);
@@ -2107,7 +2274,37 @@ pub async fn fetch_xhamster_video_detail(
                 .as_ref()
                 .is_none_or(|(current, _)| lower_muxed.height > current.height)
         {
-            fallback_muxed = Some((lower_muxed, effective_master_url.clone()));
+            let valid = if validate_variant {
+                match probe_hls_media_playlist(
+                    ctx,
+                    &lower_muxed.url,
+                    &final_url,
+                    req_timeout,
+                    &vkey,
+                    &lower_muxed.quality,
+                )
+                .await
+                {
+                    Ok(ok) => ok,
+                    Err(()) => {
+                        return VideoDetail {
+                            viewkey: vkey,
+                            title,
+                            page_url: page_url.to_owned(),
+                            referer_url: final_url,
+                            page_num: options.page_num,
+                            item_num: options.item_num,
+                            error: Some("操作已取消".to_owned()),
+                            ..VideoDetail::default()
+                        };
+                    }
+                }
+            } else {
+                true
+            };
+            if valid {
+                fallback_muxed = Some((lower_muxed, effective_master_url.clone()));
+            }
         }
         if fallback_separate.is_none() {
             fallback_separate = Some((candidate, effective_master_url.clone()));

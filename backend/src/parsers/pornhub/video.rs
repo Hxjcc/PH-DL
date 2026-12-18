@@ -147,6 +147,8 @@ pub struct DetailFetchOptions {
     pub page_num: i64,
     pub item_num: i64,
     pub timeout: Option<f64>,
+    pub excluded_hls_hosts: BTreeSet<String>,
+    pub excluded_hls_urls: BTreeSet<String>,
 }
 
 impl Default for DetailFetchOptions {
@@ -162,6 +164,8 @@ impl Default for DetailFetchOptions {
             page_num: 0,
             item_num: 0,
             timeout: None,
+            excluded_hls_hosts: BTreeSet::new(),
+            excluded_hls_urls: BTreeSet::new(),
         }
     }
 }
@@ -227,6 +231,16 @@ impl DetailFetchOptions {
 
     pub fn item_num(mut self, item_num: i64) -> Self {
         self.item_num = item_num;
+        self
+    }
+
+    pub fn excluded_hls_hosts(mut self, hosts: BTreeSet<String>) -> Self {
+        self.excluded_hls_hosts = hosts;
+        self
+    }
+
+    pub fn excluded_hls_urls(mut self, urls: BTreeSet<String>) -> Self {
+        self.excluded_hls_urls = urls;
         self
     }
 

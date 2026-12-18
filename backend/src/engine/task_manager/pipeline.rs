@@ -85,6 +85,7 @@ struct PipelineShared {
     upload_pool: SmartUploadPool,
     upload_session_cache: UploadSessionCache,
     hls_segment_sem: Arc<Semaphore>,
+    hls_remux_sem: Arc<Semaphore>,
     mp4_range_sem: Arc<Semaphore>,
     hls_memory_budget: HlsMemoryBudget,
     per_video_hls_workers: usize,
@@ -1398,6 +1399,7 @@ impl PipelineShared {
                     segment_concurrency: self.per_video_hls_workers,
                     max_buffer_bytes: HLS_JOB_BUFFER_BYTES as u64,
                     segment_semaphore: Some(self.hls_segment_sem.clone()),
+                    remux_semaphore: Some(self.hls_remux_sem.clone()),
                     memory_budget: Some(self.hls_memory_budget.clone()),
                     spill_to_disk: true,
                     retry_delay_base: self.settings.retry_delay_base,
@@ -2074,6 +2076,7 @@ impl PipelineShared {
             page_num: spec.page_num,
             item_num: spec.item_num,
             timeout: Some(self.settings.request_timeout),
+            ..DetailFetchOptions::default()
         };
         let detail = fetch_single_video_detail(
             &site_ctx,
@@ -2452,6 +2455,7 @@ impl TaskManager {
         let total_hls_slots = (dl_slots * 6).clamp(16, 32);
         let total_mp4_range_slots = (dl_slots * 4).clamp(4, 20);
         let hls_segment_sem = Arc::new(Semaphore::new(total_hls_slots));
+        let hls_remux_sem = Arc::new(Semaphore::new(1));
         let mp4_range_sem = Arc::new(Semaphore::new(total_mp4_range_slots));
         let hls_memory_budget =
             HlsMemoryBudget::new(HLS_JOB_BUFFER_BYTES, total_hls_slots, dl_slots);
@@ -2577,6 +2581,7 @@ impl TaskManager {
             upload_pool: upload_pool.clone(),
             upload_session_cache,
             hls_segment_sem,
+            hls_remux_sem,
             mp4_range_sem,
             hls_memory_budget,
             per_video_hls_workers,

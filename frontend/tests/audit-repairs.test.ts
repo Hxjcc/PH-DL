@@ -1525,3 +1525,61 @@ test('SoftAvatar preserves explicit positioning and JobCard renders staggered pa
     assert.equal(trioHtml.match(/\bjob-avatar-cluster-item--\d\b/g)?.length, 3)
   } finally { store.handleUnauthorized() }
 })
+
+test('JobCard renders live remux progress and speed when active and falls back when queued', async () => {
+  const { createSSRApp } = await import('vue')
+  const { renderToString } = await import('vue/server-renderer')
+
+  const pinia = createPinia()
+  const store = useAppStore(pinia)
+  store.authenticated = true
+  const job: JobRecord = { ...makeJob(210, 'running', {}), total_items: 2 }
+  store.jobItems[210] = [
+    makeJobItem(901, 210, {
+      viewkey: 'vk-remux-active',
+      title: 'Active Remux Item',
+      uploader: 'alice',
+      target_type: 'model',
+      page_url: 'https://www.pornhub.com/view_video.php?viewkey=vk-remux-active',
+      quality: '2160p',
+      status: 'remuxing',
+      bytes_total: 1_000_000_000,
+    }),
+    makeJobItem(902, 210, {
+      viewkey: 'vk-remux-queued',
+      title: 'Queued Remux Item',
+      uploader: 'alice',
+      target_type: 'model',
+      page_url: 'https://www.pornhub.com/view_video.php?viewkey=vk-remux-queued',
+      quality: '1080p',
+      status: 'remuxing',
+      bytes_total: 1_000_000_000,
+    }),
+  ]
+  store.liveProgress[901] = {
+    job_id: 210,
+    item_id: 901,
+    bytes_downloaded: 500_000_000,
+    bytes_total: 1_000_000_000,
+    speed_bps: 120 * 1024 * 1024,
+    phase: 'remuxing',
+  }
+  store.liveProgress[902] = {
+    job_id: 210,
+    item_id: 902,
+    bytes_downloaded: 0,
+    bytes_total: 1_000_000_000,
+    speed_bps: 0,
+    phase: 'remuxing',
+  }
+  try {
+    const html = await renderToString(createSSRApp(JobCard, { job, defaultExpanded: true }).use(pinia))
+    assert.match(html, /封装 120 MB\/s/)
+    assert.match(html, /50%/)
+    assert.match(html, /translateX\(-50%\)/)
+    assert.match(html, /封装 MP4/)
+    assert.match(html, /bg-violet-500\/75/)
+  } finally {
+    store.handleUnauthorized()
+  }
+})

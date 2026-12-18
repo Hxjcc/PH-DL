@@ -2697,6 +2697,131 @@ async fn xhamster_separate_audio_fallback_and_mp4_preference() {
 }
 
 #[tokio::test]
+async fn xhamster_fallback_master_and_mp4_fallback_promotion() {
+    let _guard = XH_GLOBAL_LOCK.lock().await;
+    set_active_xh_v2_config(default_xh_v2_config());
+    let page_url = "https://xhamster.com/videos/fallback-fixture-xhDJqTn";
+    let primary_master = "https://video-nss.xhcdn.com/tok/multi/master.m3u8";
+    let fallback_master = "https://video7.xhcdn.com/tok/multi/master.m3u8";
+    let broken_720 = "https://video-nss.xhcdn.com/tok/multi/720p.h264.mp4.m3u8";
+    let ok_480_primary = "https://video-nss.xhcdn.com/tok/multi/480p.h264.mp4.m3u8";
+    let ok_720_fallback = "https://ip396442588.ahcdn.com/tok/720p/index.m3u8";
+    let mp4_720_fallback = "https://video7.xhcdn.com/tok/720p.h264.mp4";
+    let html = format!(
+        "<script>window.initials={};</script>",
+        json!({
+            "videoModel": {"idHashSlug": "xhDJqTn", "title": "Fallback Fixture"},
+            "xplayerSettings": {"sources": {
+                "hls": {
+                    "h264": {"url": primary_master, "fallback": fallback_master}
+                },
+                "standard": {
+                    "h264": [
+                        {"quality": "auto", "url": primary_master, "fallback": fallback_master},
+                        {"quality": "720p", "url": broken_720, "fallback": mp4_720_fallback}
+                    ]
+                }
+            }}
+        })
+    );
+    let primary_m3u8 = "#EXTM3U\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\n\
+        720p.h264.mp4.m3u8\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=854x480\n\
+        480p.h264.mp4.m3u8\n";
+    let fallback_m3u8 = format!(
+        "#EXTM3U\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\n\
+        {ok_720_fallback}\n"
+    );
+    let broken_html = "720p.h264.mp4<html>\r\n720p.h264.mp4/head>\r\n<body></body>\r\n";
+    let valid_media = "#EXTM3U\n#EXTINF:4,\nseg0.ts\n#EXT-X-ENDLIST\n";
+
+    let html_clone = html.clone();
+    let fallback_m3u8_clone = fallback_m3u8.clone();
+    let ctx = test_ctx(None, move |req| {
+        if req.url == page_url {
+            return Ok(ok_for(req, html_clone.clone()));
+        }
+        if req.url == primary_master {
+            return Ok(ok_for(req, primary_m3u8));
+        }
+        if req.url == fallback_master {
+            return Ok(ok_for(req, fallback_m3u8_clone.clone()));
+        }
+        if req.url == broken_720 {
+            return Ok(ok_for(req, broken_html));
+        }
+        if req.url == ok_720_fallback || req.url == ok_480_primary {
+            return Ok(ok_for(req, valid_media));
+        }
+        Err(SiteHttpError::InvalidUrl(format!("unexpected {}", req.url)))
+    });
+
+    // Normal parse promotes direct MP4 from standard.h264.fallback even when primary url is .m3u8.
+    let initial = fetch_xhamster_video_detail(
+        &ctx,
+        page_url,
+        &DetailFetchOptions::default().include_mp4_sources(true),
+    )
+    .await;
+    assert_eq!(initial.download_url.as_deref(), Some(broken_720));
+    assert_eq!(initial.mp4_sources.len(), 1);
+    assert_eq!(initial.mp4_sources[0].url, mp4_720_fallback);
+    assert_eq!(initial.mp4_sources[0].quality, "720p");
+
+    // Recovery parse with excluded primary host/url picks working fallback CDN 720p.
+    let recovered = fetch_xhamster_video_detail(
+        &ctx,
+        page_url,
+        &DetailFetchOptions::default()
+            .excluded_hls_hosts(BTreeSet::from(["video-nss.xhcdn.com".to_owned()]))
+            .excluded_hls_urls(BTreeSet::from([broken_720.to_owned()])),
+    )
+    .await;
+    assert_eq!(recovered.video_format, "hls");
+    assert_eq!(recovered.quality, "720p");
+    assert_eq!(recovered.download_url.as_deref(), Some(ok_720_fallback));
+
+    // When only primary master exists and top variant is broken, recovery probes and falls back to 480p.
+    let html_single = format!(
+        "<script>window.initials={};</script>",
+        json!({
+            "videoModel": {"idHashSlug": "xhDJqTn", "title": "Single Master"},
+            "xplayerSettings": {"sources": {
+                "hls": {"h264": {"url": primary_master}}
+            }}
+        })
+    );
+    let ctx_single = test_ctx(None, move |req| {
+        if req.url == page_url {
+            return Ok(ok_for(req, html_single.clone()));
+        }
+        if req.url == primary_master {
+            return Ok(ok_for(req, primary_m3u8));
+        }
+        if req.url == broken_720 {
+            return Ok(ok_for(req, broken_html));
+        }
+        if req.url == ok_480_primary {
+            return Ok(ok_for(req, valid_media));
+        }
+        Err(SiteHttpError::InvalidUrl(format!("unexpected {}", req.url)))
+    });
+    let lowered = fetch_xhamster_video_detail(
+        &ctx_single,
+        page_url,
+        &DetailFetchOptions::default()
+            .excluded_hls_hosts(BTreeSet::from(["video-nss.xhcdn.com".to_owned()]))
+            .excluded_hls_urls(BTreeSet::from([broken_720.to_owned()])),
+    )
+    .await;
+    assert_eq!(lowered.video_format, "hls");
+    assert_eq!(lowered.quality, "480p");
+    assert_eq!(lowered.download_url.as_deref(), Some(ok_480_primary));
+}
+
+#[tokio::test]
 async fn xhamster_locked_listing_thumbs_and_http_423_are_skipped() {
     let page1_html = format!(
         "<script>window.initials={};</script>",

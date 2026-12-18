@@ -1127,7 +1127,8 @@ async fn hls_master_fmp4_and_ts_segment_download_remux() {
     assert!(log.contains("-protocol_whitelist"));
     assert!(log.contains("file,pipe"));
     assert!(log.contains("-c\ncopy"));
-    assert!(log.contains("-movflags\n+faststart"));
+    assert!(!log.contains("-movflags"));
+    assert!(!log.contains("+faststart"));
     assert!(!log.contains("-bsf:a"));
 
     // TS detection passes aac_adtstoasc to the first ffmpeg attempt.
@@ -1164,6 +1165,218 @@ async fn hls_master_fmp4_and_ts_segment_download_remux() {
     let log_ts = std::fs::read_to_string(&ffmpeg_log_ts).unwrap();
     assert!(log_ts.contains("-bsf:a"));
     assert!(log_ts.contains("aac_adtstoasc"));
+}
+
+#[tokio::test]
+async fn hls_remux_progress_and_semaphore_serialization() {
+    let media_dir = temp_dir("hls-remux-progress");
+    let good_mp4 = media_dir.join("good.mp4");
+    let good_bytes = mp4_payload(0xee);
+    std::fs::write(&good_mp4, &good_bytes).unwrap();
+    let lock_dir = media_dir.join("remux.lock");
+    let script_path = media_dir.join("mock-slow-ffmpeg.sh");
+    let script = format!(
+        r#"#!/bin/sh
+if ! mkdir "{lock}" 2>/dev/null; then
+  echo "concurrent remux overlap" >&2
+  exit 42
+fi
+cleanup() {{ rmdir "{lock}" 2>/dev/null || true; }}
+trap cleanup EXIT
+out=""
+for arg in "$@"; do
+  out="$arg"
+done
+dd if="{good}" of="$out" bs=32 count=1 2>/dev/null
+sleep 0.55
+cp "{good}" "$out"
+exit 0
+"#,
+        lock = lock_dir.display(),
+        good = good_mp4.display(),
+    );
+    std::fs::write(&script_path, script).unwrap();
+    let mut permissions = std::fs::metadata(&script_path).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&script_path, permissions).unwrap();
+
+    let ts_playlist = "#EXTM3U\n#EXTINF:4,\nseg0.ts\n#EXTINF:4,\nseg1.ts\n#EXT-X-ENDLIST\n";
+    let server = spawn_handler(move |request| {
+        Box::pin(async move {
+            let path = request.uri().path().to_owned();
+            if path.ends_with(".m3u8") {
+                response(200, &[], ts_playlist.as_bytes().to_vec())
+            } else {
+                response(200, &[], vec![0x47u8; 188 * 4])
+            }
+        })
+    })
+    .await;
+
+    let raw_expected = (188 * 4 * 2) as u64;
+    let remux_sem = Arc::new(tokio::sync::Semaphore::new(1));
+    let events_a = Arc::new(Mutex::new(Vec::<(u64, u64, f64, String)>::new()));
+    let events_b = Arc::new(Mutex::new(Vec::<(u64, u64, f64, String)>::new()));
+
+    let dir_a = temp_dir("hls-remux-a");
+    let dir_b = temp_dir("hls-remux-b");
+    let url = format!("{}/video/index.m3u8", server.base_url);
+
+    let mut opts_a = hls_options(&dir_a, "xhRemuxA", "RemuxA", &url, "720p", &script_path);
+    opts_a.remux_semaphore = Some(remux_sem.clone());
+    {
+        let events = events_a.clone();
+        opts_a.on_progress = Some(Arc::new(move |dl, tot, spd, phase| {
+            if phase == "remuxing" {
+                events
+                    .lock()
+                    .unwrap()
+                    .push((dl, tot, spd, phase.to_owned()));
+            }
+        }));
+    }
+
+    let mut opts_b = hls_options(&dir_b, "xhRemuxB", "RemuxB", &url, "720p", &script_path);
+    opts_b.remux_semaphore = Some(remux_sem.clone());
+    {
+        let events = events_b.clone();
+        opts_b.on_progress = Some(Arc::new(move |dl, tot, spd, phase| {
+            if phase == "remuxing" {
+                events
+                    .lock()
+                    .unwrap()
+                    .push((dl, tot, spd, phase.to_owned()));
+            }
+        }));
+    }
+
+    let (out_a, out_b) = tokio::join!(download_hls_to_mp4(opts_a), download_hls_to_mp4(opts_b));
+    assert!(out_a.success, "a error={}", out_a.error);
+    assert!(out_b.success, "b error={}", out_b.error);
+
+    for (label, events) in [("a", events_a), ("b", events_b)] {
+        let ticks = events.lock().unwrap();
+        assert!(
+            ticks
+                .iter()
+                .any(|(dl, tot, _, _)| *dl == 0 && *tot == raw_expected),
+            "{label}: expected initial remuxing tick, got {ticks:?}"
+        );
+        assert!(
+            ticks.iter().any(|(dl, tot, spd, _)| *dl > 0
+                && *dl <= raw_expected
+                && *tot == raw_expected
+                && *spd > 0.0),
+            "{label}: expected live remuxing progress tick, got {ticks:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn hls_invalid_playlist_switches_to_fallback_cdn_end_to_end() {
+    let media_dir = temp_dir("hls-fallback-cdn");
+    let good_mp4 = media_dir.join("good.mp4");
+    let good_bytes = mp4_payload(0xaa);
+    std::fs::write(&good_mp4, &good_bytes).unwrap();
+    let bad_payload = media_dir.join("bad.bin");
+    let ffmpeg_log = media_dir.join("ffmpeg.log");
+    let ffmpeg = write_mock_ffmpeg(&media_dir, &good_mp4, &bad_payload, &ffmpeg_log);
+
+    let broken_body = "720p.h264.mp4<html>\r\n720p.h264.mp4/head>\r\n<body></body>\r\n";
+    let working_playlist = "#EXTM3U\n#EXTINF:4,\nseg0.ts\n#EXTINF:4,\nseg1.ts\n#EXT-X-ENDLIST\n";
+    let server = spawn_handler(move |request| {
+        Box::pin(async move {
+            match request.uri().path() {
+                "/broken/720p.h264.mp4.m3u8" => response(200, &[], broken_body.as_bytes().to_vec()),
+                "/fallback/index.m3u8" => response(200, &[], working_playlist.as_bytes().to_vec()),
+                "/fallback/seg0.ts" | "/fallback/seg1.ts" => {
+                    response(200, &[], vec![0x47u8; 188 * 4])
+                }
+                _ => response(404, &[], vec![]),
+            }
+        })
+    })
+    .await;
+
+    let broken_url = format!("{}/broken/720p.h264.mp4.m3u8", server.base_url);
+    let working_url = format!("{}/fallback/index.m3u8", server.base_url);
+    let page_url = "https://xhamster.com/videos/broken-primary-xhDJqTn";
+    let primary_master = format!("{}/broken/master.m3u8", server.base_url);
+    let fallback_master = format!("{}/fallback/master.m3u8", server.base_url);
+    let page_html = format!(
+        "<script>window.initials={};</script>",
+        json!({
+            "videoModel": {"idHashSlug": "xhDJqTn", "title": "Fallback Test"},
+            "xplayerSettings": {"sources": {
+                "hls": {"h264": {"url": primary_master, "fallback": fallback_master}}
+            }}
+        })
+    );
+    let primary_master_m3u8 =
+        format!("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\n{broken_url}\n");
+    let fallback_master_m3u8 = format!(
+        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\n{working_url}\n"
+    );
+
+    let broken_url_c = broken_url.clone();
+    let working_url_c = working_url.clone();
+    let primary_master_c = primary_master.clone();
+    let fallback_master_c = fallback_master.clone();
+    let ctx = mock_task_context(move |req| {
+        if req.url == page_url {
+            raw_ok(req, page_html.clone())
+        } else if req.url == primary_master_c {
+            raw_ok(req, primary_master_m3u8.clone())
+        } else if req.url == fallback_master_c {
+            raw_ok(req, fallback_master_m3u8.clone())
+        } else if req.url == broken_url_c {
+            raw_ok(req, broken_body)
+        } else if req.url == working_url_c {
+            raw_ok(req, working_playlist)
+        } else {
+            RawHttpResponse {
+                status_code: 404,
+                text: String::new(),
+                final_url: req.url.clone(),
+                location: None,
+                set_cookies: Vec::new(),
+            }
+        }
+    });
+
+    let dir = temp_dir("hls-fallback-out");
+    let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let logs_c = logs.clone();
+    let mut opts = hls_options(
+        &dir,
+        "xhDJqTn",
+        "Fallback Test",
+        &broken_url,
+        "720p",
+        &ffmpeg,
+    );
+    opts.page_url = page_url.to_owned();
+    opts.parse_ctx = Some(Arc::new(ctx));
+    opts.max_attempts = 1;
+    opts.on_log = Some(Arc::new(move |_lvl, msg| {
+        logs_c.lock().unwrap().push(msg.to_owned());
+    }));
+
+    let outcome = download_hls_to_mp4(opts).await;
+    assert!(outcome.success, "error={}", outcome.error);
+    assert_eq!(outcome.quality, "720p");
+    assert_eq!(outcome.download_url, working_url);
+    assert_eq!(
+        std::fs::read(outcome.local_path.unwrap()).unwrap(),
+        good_bytes
+    );
+    assert!(
+        logs.lock()
+            .unwrap()
+            .iter()
+            .any(|msg| msg.contains("已切换备用线路重试")),
+        "expected fallback switch log"
+    );
 }
 
 #[tokio::test]

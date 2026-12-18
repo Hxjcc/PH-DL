@@ -2021,7 +2021,9 @@ export const useAppStore = defineStore('app', {
               this.liveProgress[it.id] = {
                 job_id: jid,
                 item_id: it.id,
-                bytes_downloaded: isUploading ? Number(it.upload_bytes || 0) : Number(it.bytes_downloaded || 0),
+                bytes_downloaded: isUploading
+                  ? Number(it.upload_bytes || 0)
+                  : (validPhase === 'remuxing' && itemPhase !== 'remuxing' ? 0 : Number(it.bytes_downloaded || 0)),
                 bytes_total: Number(it.bytes_total || 0),
                 speed_bps: Number(it.speed_bps || 0),
                 phase: validPhase,
