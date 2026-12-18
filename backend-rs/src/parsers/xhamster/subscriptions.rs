@@ -97,12 +97,10 @@ pub fn extract_xhamster_subscribe_action(
         if let Some(buttons) = container
             .get("subscribeButtonsProps")
             .and_then(Value::as_object)
-        {
-            if let Some(action) =
+            && let Some(action) =
                 build_subscribe_action_from_props(buttons.get("subscribeButtonProps"))
-            {
-                return Some(action);
-            }
+        {
+            return Some(action);
         }
         if let Some(action) =
             build_subscribe_action_from_props(container.get("subscribeButtonProps"))
@@ -110,26 +108,26 @@ pub fn extract_xhamster_subscribe_action(
             return Some(action);
         }
     }
-    if let Some(profile) = initials.get("profile").and_then(Value::as_object) {
-        if truthy_value_string(profile.get("modelName")).trim() == "userModel" {
-            let raw_id = profile.get("id");
-            let user_id = if raw_id.is_some_and(Value::is_boolean) {
-                0
-            } else {
-                value_to_i64(raw_id).unwrap_or(0)
-            };
-            if user_id > 0 {
-                return Some(SubscribeAction {
-                    subscribe_url: XH_SUBSCRIBE_API_URL.to_owned(),
-                    already_subscribed: value_is_truthy(profile.get("isSubscribed"))
-                        || value_is_truthy(profile.get("subscribed")),
-                    login_required: false,
-                    creator_id: format!("userModel:{user_id}"),
-                    site: "xhamster".to_owned(),
-                    entity_model: "userModel".to_owned(),
-                    entity_id: user_id,
-                });
-            }
+    if let Some(profile) = initials.get("profile").and_then(Value::as_object)
+        && truthy_value_string(profile.get("modelName")).trim() == "userModel"
+    {
+        let raw_id = profile.get("id");
+        let user_id = if raw_id.is_some_and(Value::is_boolean) {
+            0
+        } else {
+            value_to_i64(raw_id).unwrap_or(0)
+        };
+        if user_id > 0 {
+            return Some(SubscribeAction {
+                subscribe_url: XH_SUBSCRIBE_API_URL.to_owned(),
+                already_subscribed: value_is_truthy(profile.get("isSubscribed"))
+                    || value_is_truthy(profile.get("subscribed")),
+                login_required: false,
+                creator_id: format!("userModel:{user_id}"),
+                site: "xhamster".to_owned(),
+                entity_model: "userModel".to_owned(),
+                entity_id: user_id,
+            });
         }
     }
     None
@@ -718,12 +716,13 @@ async fn fetch_subscription_page(
         let sec_items = layout.and_then(|map| map.get(section));
         let mut valid = sec_items
             .is_some_and(|value| value.is_array() || value.as_object().is_some_and(Map::is_empty));
-        if !valid && section == "channels" {
-            if let Some(channel_section) = channel_section {
-                valid = channel_section.get("channels").is_some_and(|value| {
-                    value.is_array() || value.as_object().is_some_and(Map::is_empty)
-                });
-            }
+        if !valid
+            && section == "channels"
+            && let Some(channel_section) = channel_section
+        {
+            valid = channel_section.get("channels").is_some_and(|value| {
+                value.is_array() || value.as_object().is_some_and(Map::is_empty)
+            });
         }
         valid
     };
@@ -851,17 +850,16 @@ pub async fn fetch_xhamster_subscriptions_detailed(
             let mut bound_slug = String::new();
             let mut bound_name = String::new();
             if let Some(display_user) = item.get("displayUserModel").and_then(Value::as_object) {
-                if let Some(du_id) = display_user.get("id").and_then(Value::as_i64) {
-                    if du_id > 0 {
-                        bound_uid = Some(du_id);
-                    }
+                if let Some(du_id) = display_user.get("id").and_then(Value::as_i64)
+                    && du_id > 0
+                {
+                    bound_uid = Some(du_id);
                 }
                 if let Some((du_type, du_slug)) = parse_xhamster_target_from_url(
                     truthy_value_string(display_user.get("pageURL")).trim(),
-                ) {
-                    if du_type == "users" {
-                        bound_slug = du_slug;
-                    }
+                ) && du_type == "users"
+                {
+                    bound_slug = du_slug;
                 }
                 bound_name = truthy_value_string(display_user.get("name"))
                     .trim()
@@ -949,18 +947,17 @@ pub async fn fetch_xhamster_subscriptions_detailed(
                     .collect()
             })
             .unwrap_or_default();
-        if entries.is_empty() {
-            if let Some(channels) = initials
+        if entries.is_empty()
+            && let Some(channels) = initials
                 .get("channelsSectionComponent")
                 .and_then(Value::as_object)
                 .and_then(|section| section.get("channels"))
                 .and_then(Value::as_array)
-            {
-                entries = channels
-                    .iter()
-                    .filter_map(|item| item.as_object().cloned())
-                    .collect();
-            }
+        {
+            entries = channels
+                .iter()
+                .filter_map(|item| item.as_object().cloned())
+                .collect();
         }
         if entries.is_empty() {
             hit_page_limit = false;
@@ -1078,15 +1075,16 @@ pub async fn fetch_xhamster_subscriptions_detailed(
                 raw_name
             };
             let mut matched_idx: Option<usize> = None;
-            if let Some(uid) = uid {
-                if let Some(idx) = uid_to_creator_idx.get(&uid) {
-                    matched_idx = Some(*idx);
-                }
+            if let Some(uid) = uid
+                && let Some(idx) = uid_to_creator_idx.get(&uid)
+            {
+                matched_idx = Some(*idx);
             }
-            if matched_idx.is_none() && !slug.is_empty() {
-                if let Some(idx) = slug_to_creator_idx.get(&slug.to_lowercase()) {
-                    matched_idx = Some(*idx);
-                }
+            if matched_idx.is_none()
+                && !slug.is_empty()
+                && let Some(idx) = slug_to_creator_idx.get(&slug.to_lowercase())
+            {
+                matched_idx = Some(*idx);
             }
             if let Some(idx) = matched_idx {
                 let target_item = &mut results.items[idx];

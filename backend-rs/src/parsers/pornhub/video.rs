@@ -277,22 +277,22 @@ fn parse_duration_text(text: &str) -> i64 {
     if text.bytes().all(|byte| byte.is_ascii_digit()) {
         return text.parse::<i64>().unwrap_or(0).max(0);
     }
-    if let Some(captures) = ISO_DURATION_RE.captures(text) {
-        if captures.get(1).is_some() || captures.get(2).is_some() || captures.get(3).is_some() {
-            let hours = captures
-                .get(1)
-                .and_then(|m| m.as_str().parse::<i64>().ok())
-                .unwrap_or(0);
-            let minutes = captures
-                .get(2)
-                .and_then(|m| m.as_str().parse::<i64>().ok())
-                .unwrap_or(0);
-            let seconds = captures
-                .get(3)
-                .and_then(|m| m.as_str().parse::<i64>().ok())
-                .unwrap_or(0);
-            return (hours * 3600 + minutes * 60 + seconds).max(0);
-        }
+    if let Some(captures) = ISO_DURATION_RE.captures(text)
+        && (captures.get(1).is_some() || captures.get(2).is_some() || captures.get(3).is_some())
+    {
+        let hours = captures
+            .get(1)
+            .and_then(|m| m.as_str().parse::<i64>().ok())
+            .unwrap_or(0);
+        let minutes = captures
+            .get(2)
+            .and_then(|m| m.as_str().parse::<i64>().ok())
+            .unwrap_or(0);
+        let seconds = captures
+            .get(3)
+            .and_then(|m| m.as_str().parse::<i64>().ok())
+            .unwrap_or(0);
+        return (hours * 3600 + minutes * 60 + seconds).max(0);
     }
     if text.contains(':') {
         let parts: Vec<&str> = text.split(':').collect();
@@ -542,25 +542,25 @@ pub fn extract_detail_published_and_duration(
                     let date_text = truthy_value_string(date_value);
                     published_at = normalize_published_date(Some(date_text.trim()));
                 }
-                if duration_seconds <= 0 {
-                    if let Some(duration) = node_map.get("duration") {
-                        duration_seconds = parse_duration_seconds(duration);
-                    }
+                if duration_seconds <= 0
+                    && let Some(duration) = node_map.get("duration")
+                {
+                    duration_seconds = parse_duration_seconds(duration);
                 }
-                if thumb_candidate.is_empty() {
-                    if let Some(Value::String(thumb)) = node_map.get("thumbnailUrl") {
-                        thumb_candidate = thumb.clone();
-                    }
+                if thumb_candidate.is_empty()
+                    && let Some(Value::String(thumb)) = node_map.get("thumbnailUrl")
+                {
+                    thumb_candidate = thumb.clone();
                 }
             }
             if !published_at.is_empty() && duration_seconds > 0 {
                 break;
             }
         }
-        if published_at.is_empty() {
-            if let Some(captures) = SUBMITTED_DATE_RE.captures(html) {
-                published_at = normalize_published_date(captures.get(1).map(|m| m.as_str()));
-            }
+        if published_at.is_empty()
+            && let Some(captures) = SUBMITTED_DATE_RE.captures(html)
+        {
+            published_at = normalize_published_date(captures.get(1).map(|m| m.as_str()));
         }
     }
     if let Some(video_data) = video_data {
@@ -771,12 +771,11 @@ fn extract_shorties_data(
             .is_some_and(|defs| !defs.is_empty());
         if matched && has_media {
             let mut data = item_map.clone();
-            if !data.contains_key("video_title") {
-                if let Some(title) = item_map.get("videoTitle") {
-                    if value_is_truthy(Some(title)) {
-                        data.insert("video_title".to_owned(), title.clone());
-                    }
-                }
+            if !data.contains_key("video_title")
+                && let Some(title) = item_map.get("videoTitle")
+                && value_is_truthy(Some(title))
+            {
+                data.insert("video_title".to_owned(), title.clone());
             }
             return Some(data);
         }
@@ -789,19 +788,18 @@ pub fn extract_flashvars(
     current_url: &str,
     viewkey: Option<&str>,
 ) -> Option<Map<String, Value>> {
-    if current_url.contains("/shorties/") {
-        if let Some(shortie) = extract_shorties_data(html, current_url, viewkey) {
-            return Some(shortie);
-        }
+    if current_url.contains("/shorties/")
+        && let Some(shortie) = extract_shorties_data(html, current_url, viewkey)
+    {
+        return Some(shortie);
     }
     if let Some(start_match) = FLASHVARS_START_RE.find(html) {
         let brace_start = start_match.end() - 1;
-        if let Some(json_str) = extract_balanced_segment(html, brace_start, '{', '}') {
-            if let Ok(Value::Object(parsed)) = serde_json::from_str::<Value>(&json_str) {
-                if parsed.contains_key("mediaDefinitions") {
-                    return Some(parsed);
-                }
-            }
+        if let Some(json_str) = extract_balanced_segment(html, brace_start, '{', '}')
+            && let Ok(Value::Object(parsed)) = serde_json::from_str::<Value>(&json_str)
+            && parsed.contains_key("mediaDefinitions")
+        {
+            return Some(parsed);
         }
     }
     let document = parse_document(html);
@@ -821,10 +819,10 @@ pub fn extract_flashvars(
             }
             for captures in GENERIC_VAR_RE.captures_iter(&txt) {
                 let body = captures.get(1).map(|m| m.as_str()).unwrap_or("");
-                if let Ok(Value::Object(parsed)) = serde_json::from_str::<Value>(body) {
-                    if parsed.get("mediaDefinitions").is_some_and(Value::is_array) {
-                        return Some(parsed);
-                    }
+                if let Ok(Value::Object(parsed)) = serde_json::from_str::<Value>(body)
+                    && parsed.get("mediaDefinitions").is_some_and(Value::is_array)
+                {
+                    return Some(parsed);
                 }
             }
         }
@@ -845,34 +843,33 @@ fn extract_title(
         if let Some(h1) = select_one(tree, &h1_selectors) {
             title = element_text(h1).trim().to_owned();
         }
-        if title.is_empty() && !selectors.detail_page_og_title_meta.is_empty() {
-            if let Some(og) = select_one(
+        if title.is_empty()
+            && !selectors.detail_page_og_title_meta.is_empty()
+            && let Some(og) = select_one(
                 tree,
                 std::slice::from_ref(&selectors.detail_page_og_title_meta),
-            ) {
-                title = og.attr("content").unwrap_or("").trim().to_owned();
-            }
+            )
+        {
+            title = og.attr("content").unwrap_or("").trim().to_owned();
         }
         if (title.is_empty() || title.to_lowercase() == "pornhub.com")
             && !selectors.detail_page_title_tag.is_empty()
-        {
-            if let Some(tag) =
+            && let Some(tag) =
                 select_one(tree, std::slice::from_ref(&selectors.detail_page_title_tag))
-            {
-                let mut raw = element_text(tag).trim().to_owned();
-                let suffix = " - pornhub.com";
-                if raw.to_lowercase().ends_with(suffix) {
-                    raw.truncate(raw.len() - suffix.len());
-                    raw = raw.trim().to_owned();
-                }
-                title = raw;
+        {
+            let mut raw = element_text(tag).trim().to_owned();
+            let suffix = " - pornhub.com";
+            if raw.to_lowercase().ends_with(suffix) {
+                raw.truncate(raw.len() - suffix.len());
+                raw = raw.trim().to_owned();
             }
+            title = raw;
         }
     }
-    if title.is_empty() {
-        if let Some(js_title) = js_title {
-            title = js_title.trim().to_owned();
-        }
+    if title.is_empty()
+        && let Some(js_title) = js_title
+    {
+        title = js_title.trim().to_owned();
     }
     if title.is_empty() {
         let fallback = if viewkey.is_empty() {
@@ -990,14 +987,14 @@ fn extract_uploader_profile(
             }
         }
     }
-    if display_name.is_empty() {
-        if let Some(video_data) = video_data {
-            for key in ["author", "uploader"] {
-                let value = truthy_value_string(video_data.get(key)).trim().to_owned();
-                if !value.is_empty() {
-                    display_name = html_escape::decode_html_entities(&value).into_owned();
-                    break;
-                }
+    if display_name.is_empty()
+        && let Some(video_data) = video_data
+    {
+        for key in ["author", "uploader"] {
+            let value = truthy_value_string(video_data.get(key)).trim().to_owned();
+            if !value.is_empty() {
+                display_name = html_escape::decode_html_entities(&value).into_owned();
+                break;
             }
         }
     }
@@ -1125,29 +1122,29 @@ pub fn select_best_mp4_option(
     if usable.is_empty() {
         return (None, None, Some("无可用 MP4 选项".to_owned()));
     }
-    if let Some(preferred) = preferred_qualities {
-        if !preferred.is_empty() {
-            let filtered: Vec<&Map<String, Value>> = usable
+    if let Some(preferred) = preferred_qualities
+        && !preferred.is_empty()
+    {
+        let filtered: Vec<&Map<String, Value>> = usable
+            .iter()
+            .copied()
+            .filter(|option| preferred.contains(&media_height(option).to_string()))
+            .collect();
+        if filtered.is_empty() {
+            let mut sorted: Vec<&String> = preferred.iter().collect();
+            sorted.sort_by(|a, b| {
+                let ah = a.parse::<i64>().unwrap_or(0);
+                let bh = b.parse::<i64>().unwrap_or(0);
+                bh.cmp(&ah)
+            });
+            let q_str = sorted
                 .iter()
-                .copied()
-                .filter(|option| preferred.contains(&media_height(option).to_string()))
-                .collect();
-            if filtered.is_empty() {
-                let mut sorted: Vec<&String> = preferred.iter().collect();
-                sorted.sort_by(|a, b| {
-                    let ah = a.parse::<i64>().unwrap_or(0);
-                    let bh = b.parse::<i64>().unwrap_or(0);
-                    bh.cmp(&ah)
-                });
-                let q_str = sorted
-                    .iter()
-                    .map(|s| s.as_str())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                return (None, None, Some(format!("无偏好画质 ({q_str}p)")));
-            }
-            usable = filtered;
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            return (None, None, Some(format!("无偏好画质 ({q_str}p)")));
         }
+        usable = filtered;
     }
     let mut best = usable[0];
     let mut best_height = media_height(best);
@@ -1183,15 +1180,17 @@ pub fn matches_keywords(
     exclude_kw: Option<&BTreeSet<String>>,
 ) -> Option<String> {
     let lower = title.to_lowercase();
-    if let Some(include) = include_kw {
-        if !include.is_empty() && !include.iter().any(|keyword| lower.contains(keyword)) {
-            return Some("不含指定关键词".to_owned());
-        }
+    if let Some(include) = include_kw
+        && !include.is_empty()
+        && !include.iter().any(|keyword| lower.contains(keyword))
+    {
+        return Some("不含指定关键词".to_owned());
     }
-    if let Some(exclude) = exclude_kw {
-        if !exclude.is_empty() && exclude.iter().any(|keyword| lower.contains(keyword)) {
-            return Some("命中排除关键词".to_owned());
-        }
+    if let Some(exclude) = exclude_kw
+        && !exclude.is_empty()
+        && exclude.iter().any(|keyword| lower.contains(keyword))
+    {
+        return Some("命中排除关键词".to_owned());
     }
     None
 }

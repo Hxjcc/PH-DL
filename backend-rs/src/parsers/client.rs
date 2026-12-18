@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, NaiveDateTime, Utc};
+use futures_util::StreamExt;
 use rand::Rng;
 use thiserror::Error;
 use url::Url;
@@ -147,6 +148,8 @@ pub enum SiteHttpError {
     Request(String),
     #[error("failed to read response body: {0}")]
     Body(String),
+    #[error("页面响应体积超出限制")]
+    PageTooLarge,
     #[error("invalid redirect location: {0}")]
     InvalidRedirect(String),
     #[error("exceeded maximum of {0} redirects")]
@@ -351,7 +354,7 @@ impl SiteHttpClient {
     /// Fetch a URL and return the response body decoded as UTF-8 (lossy).
     pub async fn get_text(&self, url: &str) -> Result<HttpResponse<String>, SiteHttpError> {
         let raw = self.fetch_with_retries(url).await?;
-        let body = String::from_utf8_lossy(&raw.body).into_owned();
+        let body = decode_page(raw.body)?;
         Ok(HttpResponse {
             status: raw.status,
             headers: raw.headers,
@@ -416,10 +419,10 @@ impl SiteHttpClient {
         let mut redirects = 0usize;
         loop {
             let mut request = self.client.get(current.as_str());
-            if let Some(cookie) = &self.cookie {
-                if (self.allow_cookie_url)(current.as_str()) {
-                    request = request.header(wreq::header::COOKIE, cookie.clone());
-                }
+            if let Some(cookie) = &self.cookie
+                && (self.allow_cookie_url)(current.as_str())
+            {
+                request = request.header(wreq::header::COOKIE, cookie.clone());
             }
 
             let response = match tokio::time::timeout(self.timeout, request.send()).await {
@@ -430,30 +433,29 @@ impl SiteHttpClient {
 
             let status = response.status();
             let headers = response.headers().clone();
-            if is_redirect_status(status) {
-                if let Some(location) = headers
+            if is_redirect_status(status)
+                && let Some(location) = headers
                     .get(wreq::header::LOCATION)
                     .and_then(|value| value.to_str().ok())
-                {
-                    if redirects >= self.max_redirects {
-                        return Err(SiteHttpError::TooManyRedirects(self.max_redirects));
-                    }
-                    let next = current
-                        .join(location)
-                        .map_err(|err| SiteHttpError::InvalidRedirect(err.to_string()))?;
-                    match next.scheme() {
-                        "http" | "https" => {}
-                        scheme => {
-                            return Err(SiteHttpError::InvalidRedirect(format!(
-                                "unsupported redirect scheme: {scheme}"
-                            )));
-                        }
-                    }
-                    current = next;
-                    redirects += 1;
-                    drop(response);
-                    continue;
+            {
+                if redirects >= self.max_redirects {
+                    return Err(SiteHttpError::TooManyRedirects(self.max_redirects));
                 }
+                let next = current
+                    .join(location)
+                    .map_err(|err| SiteHttpError::InvalidRedirect(err.to_string()))?;
+                match next.scheme() {
+                    "http" | "https" => {}
+                    scheme => {
+                        return Err(SiteHttpError::InvalidRedirect(format!(
+                            "unsupported redirect scheme: {scheme}"
+                        )));
+                    }
+                }
+                current = next;
+                redirects += 1;
+                drop(response);
+                continue;
             }
 
             let body = self.read_body(response).await?;
@@ -467,11 +469,7 @@ impl SiteHttpClient {
     }
 
     async fn read_body(&self, response: wreq::Response) -> Result<Vec<u8>, SiteHttpError> {
-        match tokio::time::timeout(self.timeout, response.bytes()).await {
-            Err(_) => Err(SiteHttpError::Timeout(self.timeout)),
-            Ok(Err(err)) => Err(map_body_error(err, self.timeout)),
-            Ok(Ok(bytes)) => Ok(bytes.to_vec()),
-        }
+        read_page_bytes(response, self.timeout).await
     }
 
     async fn sleep_before_retry(&self, attempt: usize) {
@@ -485,6 +483,52 @@ impl SiteHttpClient {
             tokio::time::sleep(delay).await;
         }
     }
+}
+
+fn decode_page(bytes: Vec<u8>) -> Result<String, SiteHttpError> {
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok(text),
+        Err(err) => {
+            let mut text = String::new();
+            for chunk in err.as_bytes().utf8_chunks() {
+                let extra = if chunk.invalid().is_empty() { 0 } else { 3 };
+                if chunk.valid().len() + extra > MAX_PAGE_BYTES - text.len() {
+                    return Err(SiteHttpError::PageTooLarge);
+                }
+                text.push_str(chunk.valid());
+                if extra != 0 {
+                    text.push(char::REPLACEMENT_CHARACTER);
+                }
+            }
+            Ok(text)
+        }
+    }
+}
+
+async fn read_page_bytes(
+    response: wreq::Response,
+    timeout: Duration,
+) -> Result<Vec<u8>, SiteHttpError> {
+    let read = async {
+        let mut body = Vec::new();
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|err| map_body_error(err, timeout))?;
+            if chunk.len() > MAX_PAGE_BYTES - body.len() {
+                return Err(SiteHttpError::PageTooLarge);
+            }
+            let required = body.len() + chunk.len();
+            if required > body.capacity() {
+                let target = required.next_power_of_two().min(MAX_PAGE_BYTES);
+                body.reserve_exact(target - body.len());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
+    };
+    tokio::time::timeout(timeout, read)
+        .await
+        .map_err(|_| SiteHttpError::Timeout(timeout))?
 }
 
 fn map_request_error(err: wreq::Error, timeout: Duration) -> SiteHttpError {
@@ -528,23 +572,50 @@ pub type TaskAllowCallback = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// Cancellation flag shared across a task.
 #[derive(Clone, Debug, Default)]
-pub struct CancelFlag(Arc<AtomicBool>);
+pub struct CancelFlag {
+    flag: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+    external: bool,
+}
 
 impl CancelFlag {
     pub fn new() -> Self {
-        Self(Arc::new(AtomicBool::new(false)))
+        Self::default()
     }
 
     pub fn from_atomic(flag: Arc<AtomicBool>) -> Self {
-        Self(flag)
+        Self {
+            flag,
+            external: true,
+            ..Self::default()
+        }
     }
 
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.flag.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.flag.load(Ordering::SeqCst)
+    }
+
+    pub async fn cancelled(&self) {
+        loop {
+            let notified = self.notify.notified();
+            if self.is_cancelled() {
+                return;
+            }
+            if !self.external {
+                notified.await;
+                return;
+            }
+            // Legacy callers can set the shared atomic without calling cancel().
+            tokio::select! {
+                _ = notified => return,
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+        }
     }
 }
 
@@ -870,10 +941,10 @@ fn format_site_error(err: &SiteHttpError) -> String {
 }
 
 fn cookie_entry_expired(entry: &SetCookieEntry, now: DateTime<Utc>) -> bool {
-    if let Some(max_age) = entry.max_age.as_deref() {
-        if let Ok(seconds) = max_age.trim().parse::<i64>() {
-            return seconds <= 0;
-        }
+    if let Some(max_age) = entry.max_age.as_deref()
+        && let Ok(seconds) = max_age.trim().parse::<i64>()
+    {
+        return seconds <= 0;
     }
     let Some(expires) = entry.expires.as_deref() else {
         return false;
@@ -949,6 +1020,7 @@ enum TaskTransport {
 }
 
 enum RawCallError {
+    Cancelled,
     Transient(SiteHttpError),
     Fatal {
         type_name: &'static str,
@@ -1466,14 +1538,11 @@ impl TaskHttpContext {
                     .filter_map(|value| value.to_str().ok())
                     .map(str::to_owned)
                     .collect();
-                let bytes = match tokio::time::timeout(request.timeout, response.bytes()).await {
-                    Err(_) => return Err(SiteHttpError::Timeout(request.timeout)),
-                    Ok(Err(err)) => return Err(map_body_error(err, request.timeout)),
-                    Ok(Ok(bytes)) => bytes,
-                };
+                let bytes = read_page_bytes(response, request.timeout).await?;
+                let text = decode_page(bytes)?;
                 Ok(RawHttpResponse {
                     status_code: status.as_u16(),
-                    text: String::from_utf8_lossy(&bytes).into_owned(),
+                    text,
                     final_url: request.url.clone(),
                     location,
                     set_cookies,
@@ -1534,10 +1603,10 @@ impl TaskHttpContext {
         let mut body_owned: Option<Vec<u8>> = data.map(|bytes| bytes.to_vec());
 
         for _ in 0..6 {
-            if let Some(allow_url) = &self.allow_url {
-                if !allow_url(&current_url) {
-                    return Err(RawCallError::value("请求地址不在允许范围内"));
-                }
+            if let Some(allow_url) = &self.allow_url
+                && !allow_url(&current_url)
+            {
+                return Err(RawCallError::value("请求地址不在允许范围内"));
             }
             let can_use_cookies = match &self.allow_cookie_url {
                 Some(matcher) => matcher(&current_url),
@@ -1574,7 +1643,14 @@ impl TaskHttpContext {
                 body: body_owned.clone(),
                 timeout,
             };
-            let response = match self.send_raw(raw_request, use_http1_fallback).await {
+            let result = tokio::select! {
+                _ = self.cancel.cancelled() => return Err(RawCallError::Cancelled),
+                result = self.send_raw(raw_request, use_http1_fallback) => result,
+            };
+            let response = match result {
+                Err(SiteHttpError::PageTooLarge) => {
+                    return Err(RawCallError::value("页面响应体积超出限制"));
+                }
                 Ok(response) => response,
                 Err(err) => return Err(RawCallError::Transient(err)),
             };
@@ -1690,6 +1766,7 @@ impl TaskHttpContext {
 
             let raw = match raw_result {
                 Ok(raw) => raw,
+                Err(RawCallError::Cancelled) => return Err(TaskHttpError::Cancelled),
                 Err(RawCallError::Transient(err)) => {
                     if self.is_cancelled() {
                         return Err(TaskHttpError::Cancelled);
@@ -1800,11 +1877,11 @@ impl TaskHttpContext {
                         self.absorb_set_cookies(&non_pow_headers);
                         self.discard_deleted_cookie("KEY");
                         self.set_pow_cookie("KEY", &solved_key);
-                        if let Some(Some(ht_val)) = parsed_cookies.get("htjschalref") {
-                            if !ht_val.is_empty() {
-                                self.discard_deleted_cookie("htjschalref");
-                                self.set_pow_cookie("htjschalref", ht_val);
-                            }
+                        if let Some(Some(ht_val)) = parsed_cookies.get("htjschalref")
+                            && !ht_val.is_empty()
+                        {
+                            self.discard_deleted_cookie("htjschalref");
+                            self.set_pow_cookie("htjschalref", ht_val);
                         }
                         self.challenge_generation.fetch_add(1, Ordering::SeqCst);
                         self.challenge_solve_count.fetch_add(1, Ordering::SeqCst);

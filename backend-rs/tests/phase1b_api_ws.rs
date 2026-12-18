@@ -798,6 +798,20 @@ async fn settings_redaction_validation_avatar_logs_and_notify() {
     .await;
     assert_eq!(bad_avatar.status, 400);
 
+    for (length, expected) in [(1536 * 1024, 200), (2097152, 200), (2097153, 400)] {
+        let mut gif = vec![0; length];
+        gif[..6].copy_from_slice(b"GIF89a");
+        let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, gif);
+        let result = post_json(
+            &client,
+            &format!("{base}/api/settings/avatar"),
+            &headers,
+            &json!({"data_url": format!("data:image/gif;base64,{encoded}")}),
+        )
+        .await;
+        assert_eq!(result.status, expected, "decoded bytes: {length}");
+    }
+
     let png = tiny_png();
     let png_data_url = format!(
         "data:image/png;base64,{}",

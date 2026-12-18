@@ -305,13 +305,13 @@ pub fn normalize_xhamster_profile_url(url: Option<&str>) -> String {
     if raw.is_empty() || !is_xhamster_url(Some(raw)) {
         return String::new();
     }
-    if let Some((target_type, username)) = parse_xhamster_target_from_url(raw) {
-        if matches!(
+    if let Some((target_type, username)) = parse_xhamster_target_from_url(raw)
+        && matches!(
             target_type.as_str(),
             "creator" | "pornstar" | "users" | "channel"
-        ) {
-            return build_xhamster_profile_url(Some(&username), &target_type);
-        }
+        )
+    {
+        return build_xhamster_profile_url(Some(&username), &target_type);
     }
     if is_xhamster_url(Some(raw)) {
         urljoin(raw, "")

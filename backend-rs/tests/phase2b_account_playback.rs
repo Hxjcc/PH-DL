@@ -2330,10 +2330,10 @@ fn media_response(
         HeaderValue::from_str(&body.len().to_string()).expect("content length"),
     );
     for (name, value) in extra_headers {
-        if let Ok(header_name) = axum::http::HeaderName::from_bytes(name.as_bytes()) {
-            if let Ok(header_value) = HeaderValue::from_str(value) {
-                headers.insert(header_name, header_value);
-            }
+        if let Ok(header_name) = axum::http::HeaderName::from_bytes(name.as_bytes())
+            && let Ok(header_value) = HeaderValue::from_str(value)
+        {
+            headers.insert(header_name, header_value);
         }
     }
     let mut response = Response::new(Body::from(body));
@@ -2472,19 +2472,19 @@ async fn media_fixture_handler(
         "/hls/seg-1.ts" => {
             let payload = state.seg1_bytes.as_ref();
             let total = payload.len();
-            if let Some(range_header) = range.as_deref() {
-                if let Some((start, end)) = parse_mock_range(Some(range_header), total) {
-                    let body = payload[start..=end].to_vec();
-                    return media_response(
-                        206,
-                        "video/MP2T",
-                        body,
-                        &[
-                            ("Content-Range", format!("bytes {start}-{end}/{total}")),
-                            ("Accept-Ranges", "bytes".to_owned()),
-                        ],
-                    );
-                }
+            if let Some(range_header) = range.as_deref()
+                && let Some((start, end)) = parse_mock_range(Some(range_header), total)
+            {
+                let body = payload[start..=end].to_vec();
+                return media_response(
+                    206,
+                    "video/MP2T",
+                    body,
+                    &[
+                        ("Content-Range", format!("bytes {start}-{end}/{total}")),
+                        ("Accept-Ranges", "bytes".to_owned()),
+                    ],
+                );
             }
             media_response(200, "video/MP2T", payload.clone(), &[])
         }
@@ -2539,10 +2539,10 @@ fn ph_playback_transport(page_defs: Value, remote_defs: Option<Value>) -> TaskTr
         if url == page_url {
             return Ok(raw_response(200, page_html.clone(), page_url));
         }
-        if url == "https://www.pornhub.com/media.json" {
-            if let Some(remote) = &remote_json {
-                return Ok(raw_response(200, remote.clone(), url));
-            }
+        if url == "https://www.pornhub.com/media.json"
+            && let Some(remote) = &remote_json
+        {
+            return Ok(raw_response(200, remote.clone(), url));
         }
         Ok(raw_response(404, format!("unexpected {url}"), url))
     })

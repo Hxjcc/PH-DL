@@ -806,21 +806,22 @@ fn run_migrations(writer: &mut Connection) -> anyhow::Result<()> {
 }
 
 fn backfill_job_summaries(conn: &Connection) -> anyhow::Result<()> {
-    let legacy: Vec<(i64, String)> = {
-        let mut stmt = conn.prepare(
-            "SELECT id, params_json FROM jobs WHERE CASE WHEN json_valid(params_json) \
-             THEN json_array_length(params_json, '$.urls') > ? ELSE 0 END",
-        )?;
-        let rows = stmt.query_map([JOB_SUMMARY_URL_LIMIT as i64], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })?;
-        let mut collected = Vec::new();
-        for row in rows {
-            collected.push(row?);
-        }
-        collected
-    };
-    for (job_id, params_json) in legacy {
+    // Keep only one large URL list alive and finish each SELECT before mutating jobs.
+    let mut stmt = conn.prepare(
+        "SELECT id, params_json FROM jobs WHERE id >= ? AND CASE WHEN json_valid(params_json) \
+         THEN json_array_length(params_json, '$.urls') > ? ELSE 0 END ORDER BY id LIMIT 1",
+    )?;
+    let mut next_id = Some(i64::MIN);
+    while let Some(cursor) = next_id {
+        let next = {
+            let mut rows = stmt.query([cursor, JOB_SUMMARY_URL_LIMIT as i64])?;
+            let Some(row) = rows.next()? else {
+                break;
+            };
+            (row.get::<_, i64>(0)?, row.get::<_, String>(1)?)
+        };
+        let (job_id, params_json) = next;
+        next_id = job_id.checked_add(1);
         let parsed: Value = serde_json::from_str(&params_json)
             .with_context(|| format!("invalid params_json for job {job_id} during v20 backfill"))?;
         let Some(params) = parsed.as_object() else {

@@ -44,7 +44,8 @@ pub type OnProfileCallback = Arc<dyn Fn(String, String) -> BoxFuture<()> + Send 
 pub type OnCanonicalTargetCallback = Arc<dyn Fn(String, String) -> BoxFuture<()> + Send + Sync>;
 pub type OnSubscribeActionCallback =
     Arc<dyn Fn(SubscribeAction, String) -> BoxFuture<()> + Send + Sync>;
-pub type OnPageCallback = Arc<dyn Fn(Vec<ListedVideo>) -> BoxFuture<()> + Send + Sync>;
+pub type OnPageCallback =
+    Arc<dyn Fn(Vec<ListedVideo>) -> BoxFuture<anyhow::Result<()>> + Send + Sync>;
 pub type OnPageProgressCallback = Arc<dyn Fn(i64, i64, i64) + Send + Sync>;
 pub type OnErrorCallback = Arc<dyn Fn(String) + Send + Sync>;
 pub type LookupSkippedCallback =
@@ -204,17 +205,17 @@ fn is_off_target_redirect(initial_url: &str, final_url: &str, target_type: Optio
     let req_parts = decoded_path_segments(initial_url);
     let fin_parts = decoded_path_segments(final_url);
     let mut norm_type = target_type.unwrap_or("").trim().to_lowercase();
-    if norm_type.is_empty() {
-        if let Some(first) = req_parts.first() {
-            match first.as_str() {
-                "model" | "pornstar" => norm_type = first.clone(),
-                "channel" | "channels" => norm_type = "channel".to_owned(),
-                "likedvideos" => norm_type = "liked".to_owned(),
-                "users" | "user" if req_parts.iter().any(|p| p == "favorites") => {
-                    norm_type = "favorites".to_owned()
-                }
-                _ => {}
+    if norm_type.is_empty()
+        && let Some(first) = req_parts.first()
+    {
+        match first.as_str() {
+            "model" | "pornstar" => norm_type = first.clone(),
+            "channel" | "channels" => norm_type = "channel".to_owned(),
+            "likedvideos" => norm_type = "liked".to_owned(),
+            "users" | "user" if req_parts.iter().any(|p| p == "favorites") => {
+                norm_type = "favorites".to_owned()
             }
+            _ => {}
         }
     }
     match norm_type.as_str() {
@@ -476,14 +477,15 @@ fn extract_video_cards(
             li_items.extend(collect_nodes(*root, &fallback_sels, true));
         }
     }
-    if li_items.is_empty() && !has_explicit_empty {
-        if let Some(selector) = parse_selector("li[data-video-vkey]") {
-            for root in &search_roots {
-                li_items.extend(
-                    root.select(&selector)
-                        .filter(|node| !is_non_content_video_node(*node)),
-                );
-            }
+    if li_items.is_empty()
+        && !has_explicit_empty
+        && let Some(selector) = parse_selector("li[data-video-vkey]")
+    {
+        for root in &search_roots {
+            li_items.extend(
+                root.select(&selector)
+                    .filter(|node| !is_non_content_video_node(*node)),
+            );
         }
     }
 
@@ -524,10 +526,10 @@ fn extract_video_cards(
         if !(a_tag.is_some() && (has_vkey || href.contains("viewkey="))) {
             continue;
         }
-        if !href.is_empty() {
-            if let Some(captures) = VIEWKEY_IN_HREF_RE.captures(&href) {
-                vkey = Some(captures[1].to_owned());
-            }
+        if !href.is_empty()
+            && let Some(captures) = VIEWKEY_IN_HREF_RE.captures(&href)
+        {
+            vkey = Some(captures[1].to_owned());
         }
         let Some(vkey) = vkey.filter(|value| !value.is_empty()) else {
             continue;
@@ -539,18 +541,17 @@ fn extract_video_cards(
             continue;
         };
         let mut title = a_tag.attr("title").unwrap_or("").trim().to_owned();
-        if title.is_empty() && !selectors.list_page_video_image_for_title.trim().is_empty() {
-            if let Some(image_selector) = parse_selector(&selectors.list_page_video_image_for_title)
-            {
-                if let Some(img) = a_tag.select(&image_selector).next() {
-                    title = img.attr("alt").unwrap_or("").trim().to_owned();
-                }
-            }
+        if title.is_empty()
+            && !selectors.list_page_video_image_for_title.trim().is_empty()
+            && let Some(image_selector) = parse_selector(&selectors.list_page_video_image_for_title)
+            && let Some(img) = a_tag.select(&image_selector).next()
+        {
+            title = img.attr("alt").unwrap_or("").trim().to_owned();
         }
-        if title.is_empty() {
-            if let Some(title_node) = select_one(li, &span_title_sels) {
-                title = element_text(title_node).trim().to_owned();
-            }
+        if title.is_empty()
+            && let Some(title_node) = select_one(li, &span_title_sels)
+        {
+            title = element_text(title_node).trim().to_owned();
         }
         if title.is_empty() {
             title = "未知标题".to_owned();
@@ -992,36 +993,36 @@ pub async fn scan_list_pages(
                 report_error(current_page, "上游重定向，没有返回指定页");
                 continue;
             }
-            if !canonical_notified {
-                if let Some((canon_type, canon_user)) = extract_canonical_target_from_url(
+            if !canonical_notified
+                && let Some((canon_type, canon_user)) = extract_canonical_target_from_url(
                     &response.final_url,
                     effective_target_type.as_deref(),
-                ) {
-                    canonical_notified = true;
-                    let req_type = effective_target_type
-                        .as_deref()
-                        .unwrap_or("")
-                        .trim()
-                        .to_lowercase();
-                    let req_user = effective_profile_username
-                        .as_deref()
-                        .unwrap_or("")
-                        .trim()
-                        .to_owned();
-                    let user_changed = !req_user.is_empty()
-                        && req_user != "_currentUser_"
-                        && canon_user.to_lowercase() != req_user.to_lowercase();
-                    let type_changed = matches!(req_type.as_str(), "model" | "pornstar")
-                        && matches!(canon_type.as_str(), "model" | "pornstar")
-                        && canon_type != req_type;
-                    if user_changed || type_changed {
-                        effective_target_type = Some(canon_type.clone());
-                        effective_profile_username = Some(canon_user.clone());
-                        active_list_url =
-                            build_target_list_url(Some(&canon_user), &canon_type, "pornhub", false);
-                        if let Some(callback) = &options.on_canonical_target {
-                            callback(canon_type, canon_user).await;
-                        }
+                )
+            {
+                canonical_notified = true;
+                let req_type = effective_target_type
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .to_lowercase();
+                let req_user = effective_profile_username
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                let user_changed = !req_user.is_empty()
+                    && req_user != "_currentUser_"
+                    && canon_user.to_lowercase() != req_user.to_lowercase();
+                let type_changed = matches!(req_type.as_str(), "model" | "pornstar")
+                    && matches!(canon_type.as_str(), "model" | "pornstar")
+                    && canon_type != req_type;
+                if user_changed || type_changed {
+                    effective_target_type = Some(canon_type.clone());
+                    effective_profile_username = Some(canon_user.clone());
+                    active_list_url =
+                        build_target_list_url(Some(&canon_user), &canon_type, "pornhub", false);
+                    if let Some(callback) = &options.on_canonical_target {
+                        callback(canon_type, canon_user).await;
                     }
                 }
             }
@@ -1055,12 +1056,10 @@ pub async fn scan_list_pages(
                     callback(parsed.avatar_url, parsed.display_name).await;
                 }
             }
-            if want_subscribe {
-                if let Some(action) = parsed.subscribe_action {
-                    subscribe_notified = true;
-                    if let Some(callback) = &options.on_subscribe_action {
-                        callback(action, referer).await;
-                    }
+            if want_subscribe && let Some(action) = parsed.subscribe_action {
+                subscribe_notified = true;
+                if let Some(callback) = &options.on_subscribe_action {
+                    callback(action, referer).await;
                 }
             }
             if raw_items.is_empty() {
@@ -1086,13 +1085,13 @@ pub async fn scan_list_pages(
             let mut added_this_page = 0usize;
             let mut new_unique_on_page = 0usize;
             let total_on_page = raw_items.len() as i64;
-            if let Some(indices) = specific_map.get(&current_page) {
-                if indices.iter().any(|index| *index >= total_on_page) {
-                    report_error(
-                        current_page,
-                        &format!("部分指定位置超出此页 {total_on_page} 个视频"),
-                    );
-                }
+            if let Some(indices) = specific_map.get(&current_page)
+                && indices.iter().any(|index| *index >= total_on_page)
+            {
+                report_error(
+                    current_page,
+                    &format!("部分指定位置超出此页 {total_on_page} 个视频"),
+                );
             }
             let mut page_videos: Vec<ListedVideo> = Vec::new();
             let known_on_page = if let Some(callback) = &options.lookup_skipped {
@@ -1105,10 +1104,10 @@ pub async fn scan_list_pages(
                 raw_items.iter().enumerate()
             {
                 let item_idx = idx as i64 + 1;
-                if let Some(indices) = specific_map.get(&current_page) {
-                    if !indices.contains(&(item_idx - 1)) {
-                        continue;
-                    }
+                if let Some(indices) = specific_map.get(&current_page)
+                    && !indices.contains(&(item_idx - 1))
+                {
+                    continue;
                 }
                 if seen_all_vkeys.contains(vkey) {
                     continue;
@@ -1130,10 +1129,12 @@ pub async fn scan_list_pages(
                 });
                 added_this_page += 1;
             }
-            if let Some(callback) = &options.on_page {
-                if !page_videos.is_empty() {
-                    callback(page_videos.clone()).await;
-                }
+            if let Some(callback) = &options.on_page
+                && !page_videos.is_empty()
+                && let Err(err) = callback(page_videos.clone()).await
+            {
+                report_error(current_page, &format!("保存分页结果失败: {err}"));
+                return collected;
             }
             collected.extend(page_videos);
             ctx.emit(
@@ -1153,19 +1154,17 @@ pub async fn scan_list_pages(
                 end_reached = true;
                 break;
             }
-            if options.catch_up && !batch_failed {
-                if let Some(last) = raw_items.last() {
-                    if skip_set.contains(&last.0) || known_on_page.contains(&last.0) {
-                        ctx.emit(
-                            "INFO",
-                            &format!(
-                                "[PornHub 扫描] 第 {current_page} 页已衔接已知视频，结束补扫。"
-                            ),
-                        );
-                        end_reached = true;
-                        break;
-                    }
-                }
+            if options.catch_up
+                && !batch_failed
+                && let Some(last) = raw_items.last()
+                && (skip_set.contains(&last.0) || known_on_page.contains(&last.0))
+            {
+                ctx.emit(
+                    "INFO",
+                    &format!("[PornHub 扫描] 第 {current_page} 页已衔接已知视频，结束补扫。"),
+                );
+                end_reached = true;
+                break;
             }
         }
         if is_natural && batch_failed {

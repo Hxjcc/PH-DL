@@ -274,7 +274,7 @@ fn finish_job_in(
     params.remove("resume_mode");
     let params_json = serde_json::to_string(&Value::Object(params.clone()))?;
     let summary = job_params_summary_json(&params);
-    execute_sql(
+    let (changed, _) = execute_sql(
         conn,
         "UPDATE jobs SET status = ?, error_message = ?, finished_at = ?, params_json = ?, \
          params_summary_json = ? WHERE id = ?",
@@ -287,6 +287,9 @@ fn finish_job_in(
             job_id,
         ),
     )?;
+    if changed != 1 {
+        return Err(anyhow!("任务终态未写入"));
+    }
     if final_status == "completed" && json_str_field(job, "kind") == "baseline_sync" {
         let target_id = python_value_to_sql(params.get("target_id"));
         execute_sql(
@@ -295,7 +298,11 @@ fn finish_job_in(
             SqlParams::new(vec![target_id]),
         )?;
     }
-    get_job_in(conn, job_id, diag)
+    let finished = get_job_in(conn, job_id, diag)?.ok_or_else(|| anyhow!("任务终态无法读回"))?;
+    if json_str_field(&finished, "status") != final_status {
+        return Err(anyhow!("任务终态读回不一致"));
+    }
+    Ok(Some(finished))
 }
 
 fn job_exceeds_item_limit_in(conn: &Connection, job_id: i64, limit: i64) -> anyhow::Result<bool> {
@@ -325,28 +332,26 @@ impl Repository {
         params: &Map<String, Value>,
         trigger: &str,
     ) -> anyhow::Result<Map<String, Value>> {
-        let params_json = serde_json::to_string(&Value::Object(params.clone()))?;
+        let params_json = serde_json::to_string(params)?;
         let summary = job_params_summary_json(params);
-        let job_id = self
-            .db
-            .execute(
-                "
-                INSERT INTO jobs (kind, trigger, status, label, params_json, params_summary_json, created_at)
-                VALUES (?, ?, 'queued', ?, ?, ?, ?)
-                ",
-                (
-                    kind,
-                    trigger,
-                    label,
-                    params_json,
-                    summary,
-                    utc_now_iso(),
-                ),
+        let (kind, label, trigger) = (kind.to_owned(), label.to_owned(), trigger.to_owned());
+        let diag = self.diagnostic.clone();
+        self.db
+            .with_write_tx_opts(
+                move |conn| {
+                    let (_, job_id) = execute_sql(
+                        conn,
+                        "INSERT INTO jobs (kind, trigger, status, label, params_json, params_summary_json, created_at)
+                         VALUES (?, ?, 'queued', ?, ?, ?, ?)",
+                        (kind, trigger, label, params_json, summary, utc_now_iso()),
+                    )?;
+                    get_job_in(conn, job_id, &diag)?
+                        .ok_or_else(|| anyhow!("created job could not be read back"))
+                },
+                false,
+                false,
             )
-            .await?;
-        self.get_job(job_id)
-            .await?
-            .ok_or_else(|| anyhow!("created job could not be read back"))
+            .await
     }
 
     pub async fn create_scheduled_job(
@@ -358,7 +363,7 @@ impl Repository {
         self.db
             .with_write_tx_opts(
                 move |conn| -> anyhow::Result<Option<Map<String, Value>>> {
-                    if Self::scheduler_last_run_date_in(conn).as_deref() == Some(date.as_str()) {
+                    if Self::scheduler_last_run_date_in(conn)?.as_deref() == Some(date.as_str()) {
                         return Ok(None);
                     }
                     let now = utc_now_iso();
@@ -378,7 +383,9 @@ impl Repository {
                             now,
                         ),
                     )?;
-                    get_job_in(conn, job_id, &diag)
+                    let job = get_job_in(conn, job_id, &diag)?
+                        .ok_or_else(|| anyhow!("scheduled job could not be read back"))?;
+                    Ok(Some(job))
                 },
                 false,
                 false,
@@ -481,18 +488,26 @@ impl Repository {
         &self,
         job_id: i64,
     ) -> anyhow::Result<Option<Map<String, Value>>> {
-        let changed = self
-            .db
-            .execute_returning(
-                "UPDATE jobs SET status='scanning', started_at=? WHERE id=? AND status='queued' RETURNING id",
-                (utc_now_iso(), job_id),
+        let diag = self.diagnostic.clone();
+        self.db
+            .with_write_tx_opts(
+                move |conn| {
+                    let (changed, _) = execute_sql(
+                        conn,
+                        "UPDATE jobs SET status='scanning', started_at=? WHERE id=? AND status='queued'",
+                        (utc_now_iso(), job_id),
+                    )?;
+                    if changed == 0 {
+                        return Ok(None);
+                    }
+                    let job = get_job_in(conn, job_id, &diag)?
+                        .ok_or_else(|| anyhow!("claimed job could not be read back"))?;
+                    Ok(Some(job))
+                },
+                false,
+                false,
             )
-            .await?;
-        if changed.is_some() {
-            self.get_job(job_id).await
-        } else {
-            Ok(None)
-        }
+            .await
     }
 
     pub async fn cancel_queued_job(
@@ -611,7 +626,9 @@ impl Repository {
                         )?;
                         refresh_counts_in(conn, job_id, false, 0, &diag)?;
                     }
-                    get_job_in(conn, job_id, &diag)
+                    let job = get_job_in(conn, job_id, &diag)?
+                        .ok_or_else(|| anyhow!("requeued job could not be read back"))?;
+                    Ok(Some(job))
                 },
                 false,
                 false,
@@ -1284,11 +1301,11 @@ impl Repository {
             .await
     }
 
-    pub async fn update_job_item(
+    pub(super) fn job_item_update(
         &self,
         item_id: i64,
         fields: &Map<String, Value>,
-    ) -> anyhow::Result<Option<Map<String, Value>>> {
+    ) -> (String, Vec<SqlValue>) {
         let allowed = [
             "site",
             "viewkey",
@@ -1330,16 +1347,20 @@ impl Repository {
             }
         }
         params.push(SqlValue::Integer(item_id));
-        let mut item = self
-            .db
-            .execute_returning(
-                &format!(
-                    "UPDATE job_items SET {} WHERE id = ? RETURNING *",
-                    sets.join(", ")
-                ),
-                params,
-            )
-            .await?;
+        let sql = format!(
+            "UPDATE job_items SET {} WHERE id = ? RETURNING *",
+            sets.join(", ")
+        );
+        (sql, params)
+    }
+
+    pub async fn update_job_item(
+        &self,
+        item_id: i64,
+        fields: &Map<String, Value>,
+    ) -> anyhow::Result<Option<Map<String, Value>>> {
+        let (sql, params) = self.job_item_update(item_id, fields);
+        let mut item = self.db.execute_returning(&sql, params).await?;
         if let Some(item) = item.as_mut() {
             redact_job_error(item, &self.diagnostic);
         }

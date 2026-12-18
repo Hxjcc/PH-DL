@@ -261,10 +261,10 @@ pub fn parse_xhamster_thumb_items_with_stats(
         inner.total = raw_thumbs.len() as i64;
     }
     for (index, item) in raw_thumbs.iter().enumerate() {
-        if let Some(inner) = selection.as_deref() {
-            if !inner.positions.contains(&(index as i64)) {
-                continue;
-            }
+        if let Some(inner) = selection.as_deref()
+            && !inner.positions.contains(&(index as i64))
+        {
+            continue;
         }
         if is_thumb_unavailable(item) {
             skipped_locked += 1;
@@ -291,10 +291,10 @@ pub fn parse_xhamster_thumb_items_with_stats(
                 .to_owned();
             if !id_slug.is_empty() {
                 vkey = Some(id_slug);
-            } else if let Some(id) = item.get("id") {
-                if value_is_truthy(Some(id)) {
-                    vkey = Some(format!("xh_{}", truthy_value_string(Some(id))));
-                }
+            } else if let Some(id) = item.get("id")
+                && value_is_truthy(Some(id))
+            {
+                vkey = Some(format!("xh_{}", truthy_value_string(Some(id))));
             }
         }
         let Some(vkey) = vkey.filter(|value| !value.is_empty()) else {
@@ -441,13 +441,14 @@ fn extract_bound_user_from_initials(initials: &Map<String, Value>) -> Option<(St
         if trimmed.is_empty() {
             continue;
         }
-        if let Some((target_type, slug)) = parse_xhamster_target_from_url(trimmed) {
-            if target_type == "users" && !slug.is_empty() {
-                return Some((
-                    slug.clone(),
-                    build_xhamster_list_url(Some(&slug), "users", 1),
-                ));
-            }
+        if let Some((target_type, slug)) = parse_xhamster_target_from_url(trimmed)
+            && target_type == "users"
+            && !slug.is_empty()
+        {
+            return Some((
+                slug.clone(),
+                build_xhamster_list_url(Some(&slug), "users", 1),
+            ));
         }
     }
     None
@@ -698,18 +699,16 @@ pub async fn scan_xhamster_list_pages(
                 async move {
                     let page_url =
                         build_xhamster_paged_url(&active_url, target_type.as_deref(), page_num);
-                    if page_num == 1 && !is_shorts_list {
-                        if let Some(first_pages) = &first_pages {
-                            if let Some(cached) = first_pages.take(&page_url) {
-                                ctx.emit(
-                                    "INFO",
-                                    &format!(
-                                        "[xHamster 扫描] 复用自动识别时获取的列表首页: {page_url}"
-                                    ),
-                                );
-                                return (page_num, page_url, Ok(cached));
-                            }
-                        }
+                    if page_num == 1
+                        && !is_shorts_list
+                        && let Some(first_pages) = &first_pages
+                        && let Some(cached) = first_pages.take(&page_url)
+                    {
+                        ctx.emit(
+                            "INFO",
+                            &format!("[xHamster 扫描] 复用自动识别时获取的列表首页: {page_url}"),
+                        );
+                        return (page_num, page_url, Ok(cached));
                     }
                     ctx.emit(
                         "INFO",
@@ -794,42 +793,40 @@ pub async fn scan_xhamster_list_pages(
                 }
                 continue;
             }
-            if !canonical_notified && effective_target_type.as_deref().unwrap_or("") != "favorites"
-            {
-                if let Some((canon_type, canon_user)) =
+            if !canonical_notified
+                && effective_target_type.as_deref().unwrap_or("") != "favorites"
+                && let Some((canon_type, canon_user)) =
                     parse_xhamster_target_from_url(&response.final_url)
-                {
-                    if matches!(
-                        canon_type.as_str(),
-                        "creator" | "pornstar" | "users" | "channel"
-                    ) {
-                        canonical_notified = true;
-                        let req_type = effective_target_type
-                            .as_deref()
-                            .unwrap_or("")
-                            .trim()
-                            .to_lowercase();
-                        let req_user = effective_profile_username
-                            .as_deref()
-                            .unwrap_or("")
-                            .trim()
-                            .to_owned();
-                        let user_changed = !req_user.is_empty()
-                            && req_user != "_currentUser_"
-                            && canon_user.to_lowercase() != req_user.to_lowercase();
-                        let type_changed = !req_type.is_empty() && canon_type != req_type;
-                        if user_changed || type_changed {
-                            effective_target_type = Some(canon_type.clone());
-                            effective_profile_username = Some(canon_user.clone());
-                            active_list_url = if is_shorts_list {
-                                build_xhamster_shorts_list_url(Some(&canon_user), &canon_type, 1)
-                            } else {
-                                build_xhamster_list_url(Some(&canon_user), &canon_type, 1)
-                            };
-                            if let Some(callback) = &options.on_canonical_target {
-                                callback(canon_type, canon_user).await;
-                            }
-                        }
+                && matches!(
+                    canon_type.as_str(),
+                    "creator" | "pornstar" | "users" | "channel"
+                )
+            {
+                canonical_notified = true;
+                let req_type = effective_target_type
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .to_lowercase();
+                let req_user = effective_profile_username
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                let user_changed = !req_user.is_empty()
+                    && req_user != "_currentUser_"
+                    && canon_user.to_lowercase() != req_user.to_lowercase();
+                let type_changed = !req_type.is_empty() && canon_type != req_type;
+                if user_changed || type_changed {
+                    effective_target_type = Some(canon_type.clone());
+                    effective_profile_username = Some(canon_user.clone());
+                    active_list_url = if is_shorts_list {
+                        build_xhamster_shorts_list_url(Some(&canon_user), &canon_type, 1)
+                    } else {
+                        build_xhamster_list_url(Some(&canon_user), &canon_type, 1)
+                    };
+                    if let Some(callback) = &options.on_canonical_target {
+                        callback(canon_type, canon_user).await;
                     }
                 }
             }
@@ -874,26 +871,24 @@ pub async fn scan_xhamster_list_pages(
                     discovered_inline_shorts = parsed.inline_shorts;
                 }
             }
-            if let Some(max_pages) = parsed.max_pages {
-                if known_max_pages.is_none_or(|current| max_pages < current) {
-                    known_max_pages = Some(max_pages);
-                }
+            if let Some(max_pages) = parsed.max_pages
+                && known_max_pages.is_none_or(|current| max_pages < current)
+            {
+                known_max_pages = Some(max_pages);
             }
-            if let Some(callback) = &options.on_profile {
-                if !profile_found
-                    && (!parsed.avatar_url.is_empty() || !parsed.display_name.is_empty())
-                {
-                    profile_found = true;
-                    callback(parsed.avatar_url, parsed.display_name).await;
-                }
+            if let Some(callback) = &options.on_profile
+                && !profile_found
+                && (!parsed.avatar_url.is_empty() || !parsed.display_name.is_empty())
+            {
+                profile_found = true;
+                callback(parsed.avatar_url, parsed.display_name).await;
             }
-            if let Some(callback) = &options.on_subscribe_action {
-                if !subscribe_notified {
-                    if let Some(action) = parsed.subscribe_action {
-                        subscribe_notified = true;
-                        callback(action, referer).await;
-                    }
-                }
+            if let Some(callback) = &options.on_subscribe_action
+                && !subscribe_notified
+                && let Some(action) = parsed.subscribe_action
+            {
+                subscribe_notified = true;
+                callback(action, referer).await;
             }
             if parsed.skipped_locked > 0 {
                 ctx.emit(
@@ -906,17 +901,16 @@ pub async fn scan_xhamster_list_pages(
             }
             if raw_items.is_empty() {
                 if parsed.skipped_locked > 0 {
-                    if !specific_map.is_empty() {
-                        if let Some(selected) = selection.as_ref() {
-                            if specific_map.get(&current_page).is_some_and(|indices| {
-                                indices.iter().any(|index| *index >= selected.total)
-                            }) {
-                                report_error(
-                                    current_page,
-                                    &format!("部分指定位置超出此页 {} 个视频", selected.total),
-                                );
-                            }
-                        }
+                    if !specific_map.is_empty()
+                        && let Some(selected) = selection.as_ref()
+                        && specific_map.get(&current_page).is_some_and(|indices| {
+                            indices.iter().any(|index| *index >= selected.total)
+                        })
+                    {
+                        report_error(
+                            current_page,
+                            &format!("部分指定位置超出此页 {} 个视频", selected.total),
+                        );
                     }
                     consecutive_locked_only_pages += 1;
                     if is_natural
@@ -957,13 +951,13 @@ pub async fn scan_xhamster_list_pages(
                 .as_ref()
                 .map(|selected| selected.total)
                 .unwrap_or(raw_items.len() as i64);
-            if let Some(indices) = specific_map.get(&current_page) {
-                if indices.iter().any(|index| *index >= total_on_page) {
-                    report_error(
-                        current_page,
-                        &format!("部分指定位置超出此页 {total_on_page} 个视频"),
-                    );
-                }
+            if let Some(indices) = specific_map.get(&current_page)
+                && indices.iter().any(|index| *index >= total_on_page)
+            {
+                report_error(
+                    current_page,
+                    &format!("部分指定位置超出此页 {total_on_page} 个视频"),
+                );
             }
             let mut page_videos: Vec<ListedVideo> = Vec::new();
             let known_on_page = if let Some(callback) = &options.lookup_skipped {
@@ -976,10 +970,10 @@ pub async fn scan_xhamster_list_pages(
                 raw_items.iter().enumerate()
             {
                 let mut item_idx = index as i64 + 1;
-                if let Some(selected) = selection.as_ref() {
-                    if let Some(slot) = selected.slots.get(index) {
-                        item_idx = *slot;
-                    }
+                if let Some(selected) = selection.as_ref()
+                    && let Some(slot) = selected.slots.get(index)
+                {
+                    item_idx = *slot;
                 }
                 if seen_all_vkeys.contains(vkey) {
                     continue;
@@ -1004,10 +998,12 @@ pub async fn scan_xhamster_list_pages(
                 });
                 added_this_page += 1;
             }
-            if let Some(callback) = &options.on_page {
-                if !page_videos.is_empty() {
-                    callback(page_videos.clone()).await;
-                }
+            if let Some(callback) = &options.on_page
+                && !page_videos.is_empty()
+                && let Err(err) = callback(page_videos.clone()).await
+            {
+                report_error(current_page, &format!("保存分页结果失败: {err}"));
+                return collected;
             }
             collected.extend(page_videos);
             ctx.emit(
@@ -1037,19 +1033,17 @@ pub async fn scan_xhamster_list_pages(
                 end_reached = true;
                 break;
             }
-            if options.catch_up && !batch_failed {
-                if let Some(last) = raw_items.last() {
-                    if skip_set.contains(&last.0) || known_on_page.contains(&last.0) {
-                        ctx.emit(
-                            "INFO",
-                            &format!(
-                                "[xHamster 扫描] 第 {current_page} 页已衔接已知视频，结束补扫。"
-                            ),
-                        );
-                        end_reached = true;
-                        break;
-                    }
-                }
+            if options.catch_up
+                && !batch_failed
+                && let Some(last) = raw_items.last()
+                && (skip_set.contains(&last.0) || known_on_page.contains(&last.0))
+            {
+                ctx.emit(
+                    "INFO",
+                    &format!("[xHamster 扫描] 第 {current_page} 页已衔接已知视频，结束补扫。"),
+                );
+                end_reached = true;
+                break;
             }
         }
         if is_natural && batch_failed {
@@ -1248,8 +1242,11 @@ pub async fn scan_xhamster_list_pages(
                 });
             }
             if !inline_videos.is_empty() {
-                if let Some(callback) = &options.on_page {
-                    callback(inline_videos.clone()).await;
+                if let Some(callback) = &options.on_page
+                    && let Err(err) = callback(inline_videos.clone()).await
+                {
+                    report_error(1, &format!("保存分页结果失败: {err}"));
+                    return collected;
                 }
                 collected.extend(inline_videos.clone());
                 if let Some(callback) = &options.on_page_progress {

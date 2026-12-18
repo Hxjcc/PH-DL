@@ -41,9 +41,9 @@ use crate::services::uploader::{
 
 use super::TaskManager;
 use super::helpers::{
-    PendingParseSpec, existing_local_file, item_site, json_i64, json_str,
-    ledger_quality_satisfies_request, prune_empty_parents, resolve_download_and_temp_dirs,
-    target_folder_name, uploaded_ledger_satisfies_request,
+    LocalFileError, PendingParseSpec, existing_local_file, expected_file_size, item_site, json_i64,
+    json_str, ledger_quality_satisfies_request, prune_empty_parents,
+    resolve_download_and_temp_dirs, target_folder_name, uploaded_ledger_satisfies_request,
 };
 
 pub type OnDetailParsedCallback =
@@ -113,10 +113,9 @@ impl PipelineShared {
             .unwrap_or_else(|p| p.into_inner())
             .get(&item_id)
             .cloned()
+            && !name.is_empty()
         {
-            if !name.is_empty() {
-                return name;
-            }
+            return name;
         }
         let key = uploader.trim().to_lowercase();
         self.known_display_names
@@ -561,6 +560,10 @@ impl PipelineShared {
                 };
 
                 let batch_opts = UploadBatchOptions {
+                    expected_sizes: remaining_entries
+                        .iter()
+                        .map(|entry| (entry.viewkey.clone(), entry.file_size))
+                        .collect(),
                     session_cache: Some(self.upload_session_cache.clone()),
                     on_progress: Some(on_progress),
                     on_file_verified: Some(on_file_verified),
@@ -790,6 +793,50 @@ impl PipelineShared {
         self.refresh_job_progress(false).await;
     }
 
+    async fn fail_local_item(&self, item_id: i64, message: &str) {
+        self.mgr
+            .events()
+            .emit_log("ERROR", message, Some(self.job_id));
+        let patch = Map::from_iter([
+            ("status".to_owned(), json!("failed")),
+            ("error_message".to_owned(), json!(message)),
+        ]);
+        match self.mgr.repo().update_job_item(item_id, &patch).await {
+            Ok(Some(row)) => self.emit_item_updated(Some(row)),
+            _ => {
+                self.mgr.set_current_halt_reason(message.to_owned());
+                self.cancel.cancel();
+            }
+        }
+        self.refresh_job_progress(false).await;
+    }
+
+    async fn persist_download(
+        &self,
+        item_id: i64,
+        spec: &VideoUpsert,
+        patch: &Map<String, Value>,
+        reused: bool,
+    ) -> bool {
+        match self
+            .mgr
+            .repo()
+            .record_download(item_id, spec, patch, reused)
+            .await
+        {
+            Ok(item) => {
+                self.emit_item_updated(Some(item));
+                self.mgr.events().broadcast("history_changed", json!({}));
+                true
+            }
+            Err(err) => {
+                self.fail_local_item(item_id, &format!("保存视频账本失败，已保留文件: {err}"))
+                    .await;
+                false
+            }
+        }
+    }
+
     async fn download_one(
         self: &Arc<Self>,
         item_id: i64,
@@ -887,7 +934,14 @@ impl PipelineShared {
         let will_upload = self.options.auto_upload && upload_req_raw != Some(0);
         let requested = self.resolve_item_qualities(item_id);
         let mut ledger = if !vkey.is_empty() {
-            self.mgr.repo().get_video(&vkey).await.ok().flatten()
+            match self.mgr.repo().get_video(&vkey).await {
+                Ok(ledger) => ledger,
+                Err(err) => {
+                    self.fail_local_item(item_id, &format!("读取视频账本失败: {err}"))
+                        .await;
+                    return;
+                }
+            }
         } else {
             None
         };
@@ -995,36 +1049,41 @@ impl PipelineShared {
         let downloads_root = self.mgr.env().downloads_dir();
         let min_size = self.settings.min_file_size_bytes.max(0) as u64;
         let item_local_path = json_str(&item, "local_path").to_owned();
-        let mut local_file: Option<(PathBuf, u64)> =
-            if !vkey.is_empty() && !item_local_path.is_empty() {
-                let p = item_local_path.clone();
-                let root = downloads_root.clone();
-                tokio::task::spawn_blocking(move || existing_local_file(&p, &root, min_size))
-                    .await
-                    .ok()
-                    .flatten()
-            } else {
-                None
-            };
-        let own_local_file = local_file.is_some();
+        let mut local_file = None;
+        let mut own_local_file = false;
         let mut local_quality = item_quality_str.clone();
-        if local_file.is_none()
-            && let Some(ref row) = ledger
-            && json_str(row, "status") == "downloaded"
-            && quality_matches
-        {
-            let ledger_local = json_str(row, "local_path").to_owned();
-            if !ledger_local.is_empty() && ledger_local != item_local_path {
+        let expected = expected_file_size(Some(&item), ledger.as_ref());
+        let ledger_path = ledger
+            .as_ref()
+            .filter(|row| json_str(row, "status") == "downloaded" && quality_matches)
+            .map(|row| json_str(row, "local_path"))
+            .unwrap_or_default();
+        if !vkey.is_empty() && !self.options.redownload {
+            for (path, own) in [(item_local_path.as_str(), true), (ledger_path, false)] {
+                if path.is_empty() || (!own && path == item_local_path) {
+                    continue;
+                }
+                let path = path.to_owned();
                 let root = downloads_root.clone();
-                let found = tokio::task::spawn_blocking(move || {
-                    existing_local_file(&ledger_local, &root, min_size)
+                let result = tokio::task::spawn_blocking(move || {
+                    existing_local_file(&path, &root, min_size, expected)
                 })
-                .await
-                .ok()
-                .flatten();
-                if found.is_some() {
-                    local_file = found;
-                    local_quality = json_str(row, "quality").to_owned();
+                .await;
+                match result {
+                    Ok(Ok(file)) => {
+                        local_file = Some(file);
+                        own_local_file = own;
+                        if !own && let Some(row) = ledger.as_ref() {
+                            local_quality = json_str(row, "quality").to_owned();
+                        }
+                        break;
+                    }
+                    Ok(Err(LocalFileError::Missing)) => continue,
+                    _ => {
+                        self.fail_local_item(item_id, "本地文件校验失败，已保留原文件和账本")
+                            .await;
+                        return;
+                    }
                 }
             }
         }
@@ -1080,8 +1139,6 @@ impl PipelineShared {
                 spec.quality = local_quality.clone();
                 spec.video_page_url = page_url.clone();
             }
-            let _ = self.mgr.repo().upsert_video(&vkey, &spec).await;
-
             let mut patch = Map::new();
             patch.insert(
                 "status".to_owned(),
@@ -1113,14 +1170,9 @@ impl PipelineShared {
                     "本地已有符合画质的完整文件，跳过".to_owned()
                 }),
             );
-            let it = self
-                .mgr
-                .repo()
-                .update_job_item(item_id, &patch)
-                .await
-                .ok()
-                .flatten();
-            self.emit_item_updated(it);
+            if !self.persist_download(item_id, &spec, &patch, true).await {
+                return;
+            }
             if will_upload {
                 let dl_parent = existing_local
                     .parent()
@@ -1666,8 +1718,6 @@ impl PipelineShared {
             duration_seconds: dur_sec,
             ..VideoUpsert::default()
         };
-        let _ = self.mgr.repo().upsert_video(&vkey, &spec).await;
-
         let mut done_patch = Map::new();
         done_patch.insert("status".to_owned(), Value::String("downloaded".to_owned()));
         done_patch.insert("quality".to_owned(), Value::String(final_quality.clone()));
@@ -1683,15 +1733,15 @@ impl PipelineShared {
         );
         done_patch.insert("bytes_total".to_owned(), Value::from(outcome.file_size));
         done_patch.insert("error_message".to_owned(), Value::String(String::new()));
-        let it = self
-            .mgr
-            .repo()
-            .update_job_item(item_id, &done_patch)
+        if !self
+            .persist_download(item_id, &spec, &done_patch, false)
             .await
-            .ok()
-            .flatten();
-        self.emit_item_updated(it);
-        self.mgr.events().broadcast("history_changed", json!({}));
+        {
+            if handoff_slot_to_upload {
+                self.scheduler.release_download_slot().await;
+            }
+            return;
+        }
 
         self.mgr.events().emit_log(
             "INFO",
@@ -1761,7 +1811,14 @@ impl PipelineShared {
                 loop {
                     let next_id = {
                         let mut guard = rx.lock().await;
-                        guard.recv().await
+                        tokio::select! {
+                            biased;
+                            _ = shared.cancel.cancelled() => {
+                                guard.close();
+                                None
+                            }
+                            id = guard.recv() => id,
+                        }
                     };
                     let Some(iid) = next_id else {
                         break;
@@ -1774,6 +1831,9 @@ impl PipelineShared {
             }));
         }
 
+        // Only workers own the receiver. The last exit wakes every blocked producer.
+        drop(rx);
+
         // Streaming producer: pre-parse items that need detail lookup with bounded concurrency,
         // forwarding ready item IDs straight into the download channel.
         let parse_concurrency = self.settings.max_concurrent_video_details.max(1) as usize;
@@ -1785,7 +1845,12 @@ impl PipelineShared {
                 break;
             }
             if let Some(spec) = active_parse_specs.remove(&iid) {
-                let Ok(permit) = parse_sem.clone().acquire_owned().await else {
+                let permit = tokio::select! {
+                    biased;
+                    _ = self.cancel.cancelled() => break,
+                    result = parse_sem.clone().acquire_owned() => result,
+                };
+                let Ok(permit) = permit else {
                     break;
                 };
                 if self.cancel.is_cancelled() {
@@ -1800,11 +1865,17 @@ impl PipelineShared {
                         return;
                     }
                     if shared.parse_and_prepare_item(&spec).await && !shared.cancel.is_cancelled() {
-                        let _ = tx_clone.send(spec.item_id).await;
+                        tokio::select! {
+                            _ = shared.cancel.cancelled() => {}
+                            _ = tx_clone.send(spec.item_id) => {}
+                        }
                     }
                 }));
-            } else if tx.send(iid).await.is_err() {
-                break;
+            } else {
+                tokio::select! {
+                    _ = self.cancel.cancelled() => break,
+                    sent = tx.send(iid) => if sent.is_err() { break; },
+                }
             }
         }
 
@@ -1944,13 +2015,12 @@ impl PipelineShared {
                     && ledger_quality_satisfies_request(Some(l), requested.as_ref(), &item_quality)
                 {
                     let root = downloads_root.clone();
+                    let expected = expected_file_size(row, Some(l));
                     let found = tokio::task::spawn_blocking(move || {
-                        existing_local_file(&lp, &root, min_size)
+                        existing_local_file(&lp, &root, min_size, expected)
                     })
-                    .await
-                    .ok()
-                    .flatten();
-                    if found.is_some() {
+                    .await;
+                    if matches!(found, Ok(Ok(_))) {
                         active_parse_specs.remove(&iid);
                     }
                 }
@@ -2191,18 +2261,19 @@ async fn commit_verified_entry(
             .await
             .ok()
             .flatten();
-        if current_snap != Some(snap) {
+        if snap.st_size != entry.file_size || current_snap != Some(snap) {
             return false;
         }
         let local_str = entry.local_path.to_string_lossy().into_owned();
         let recorded = shared
             .mgr
             .repo()
-            .record_verified_upload(
+            .record_verified_upload_checked(
                 &entry.viewkey,
                 &local_str,
                 verified_remote_path,
                 Some(entry.item_id),
+                Some(entry.file_size as i64),
             )
             .await
             .unwrap_or(false);

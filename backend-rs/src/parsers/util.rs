@@ -75,10 +75,10 @@ pub fn urljoin(base: &str, reference: &str) -> String {
     if reference.is_empty() {
         return base.to_owned();
     }
-    if let Ok(base_url) = Url::parse(base) {
-        if let Ok(joined) = base_url.join(reference) {
-            return joined.to_string();
-        }
+    if let Ok(base_url) = Url::parse(base)
+        && let Ok(joined) = base_url.join(reference)
+    {
+        return joined.to_string();
     }
     if let Ok(absolute) = Url::parse(reference) {
         return absolute.to_string();

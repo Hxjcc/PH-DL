@@ -535,7 +535,7 @@ impl AdaptiveDiskScheduler {
                 }
                 tokio::select! {
                     _ = &mut notified => {},
-                    _ = wait_cancelled_only(cancel_event) => return (false, "已取消".to_owned()),
+                    _ = cancel_event.cancelled() => return (false, "已取消".to_owned()),
                     _ = tokio::time::sleep(Duration::from_secs_f64(1.0)) => {},
                 }
             }
@@ -669,7 +669,7 @@ impl AdaptiveDiskScheduler {
                     }
                     tokio::select! {
                         _ = &mut notified => {},
-                        _ = wait_cancelled_only(cancel_event) => return (false, "已取消".to_owned()),
+                        _ = cancel_event.cancelled() => return (false, "已取消".to_owned()),
                         _ = tokio::time::sleep(Duration::from_secs_f64(1.0)) => {},
                     }
                 }
@@ -699,17 +699,22 @@ impl AdaptiveDiskScheduler {
             let notified = self.inner.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let blocked =
-                self.lock_state().pending_upload_count >= self.inner.max_pending_upload_files;
-            if !blocked {
+            let acquired = {
                 let mut state = self.lock_state();
                 if cancel_event.is_cancelled() {
                     return false;
                 }
-                Self::record_video_size_in(&mut state, size_bytes);
-                state.pending_upload_count += 1;
-                state.pending_upload_bytes = state.pending_upload_bytes.saturating_add(size_bytes);
-                drop(state);
+                if state.pending_upload_count >= self.inner.max_pending_upload_files {
+                    false
+                } else {
+                    Self::record_video_size_in(&mut state, size_bytes);
+                    state.pending_upload_count += 1;
+                    state.pending_upload_bytes =
+                        state.pending_upload_bytes.saturating_add(size_bytes);
+                    true
+                }
+            };
+            if acquired {
                 self.inner.notify.notify_waiters();
                 self.emit_status(false);
                 return true;
@@ -719,7 +724,7 @@ impl AdaptiveDiskScheduler {
             }
             tokio::select! {
                 _ = &mut notified => {},
-                _ = wait_cancelled_only(cancel_event) => return false,
+                _ = cancel_event.cancelled() => return false,
                 _ = tokio::time::sleep(Duration::from_secs_f64(1.0)) => {},
             }
         }
@@ -785,15 +790,6 @@ enum AcquireOutcome {
         blocked_by_large_waiter: bool,
         effective_allowed: u32,
     },
-}
-
-async fn wait_cancelled_only(cancel: &CancelFlag) {
-    loop {
-        if cancel.is_cancelled() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
 }
 
 struct SmartPoolState {
@@ -1061,7 +1057,7 @@ impl SmartUploadPool {
             }
             tokio::select! {
                 _ = &mut notified => {},
-                _ = wait_cancelled_only(cancel_event) => return None,
+                _ = cancel_event.cancelled() => return None,
                 _ = tokio::time::sleep(Duration::from_secs_f64(1.0)) => {},
             }
         }

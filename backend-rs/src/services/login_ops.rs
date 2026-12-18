@@ -349,11 +349,11 @@ impl LoginOperationManager {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .take();
-            if let Some(handle) = handle {
-                if !handle.is_finished() {
-                    handle.abort();
-                    pending.push((op.clone(), handle));
-                }
+            if let Some(handle) = handle
+                && !handle.is_finished()
+            {
+                handle.abort();
+                pending.push((op.clone(), handle));
             }
         }
         for (op, handle) in pending {

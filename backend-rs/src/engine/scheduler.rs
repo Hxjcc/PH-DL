@@ -17,7 +17,8 @@ use crate::db::repo::Repository;
 use crate::events::EventBus;
 use crate::state::compute_next_run_iso;
 
-pub type AutoUpdateTriggerFuture = Pin<Box<dyn Future<Output = Option<i64>> + Send>>;
+pub type AutoUpdateTriggerFuture =
+    Pin<Box<dyn Future<Output = anyhow::Result<Option<i64>>> + Send>>;
 pub type AutoUpdateTrigger = Arc<dyn Fn(String) -> AutoUpdateTriggerFuture + Send + Sync>;
 
 pub struct UpdateScheduler {
@@ -208,7 +209,7 @@ async fn check_once(
         return Ok(());
     }
     let today_str = now.date_naive().format("%Y-%m-%d").to_string();
-    let job_id = (trigger)(today_str.clone()).await;
+    let job_id = (trigger)(today_str.clone()).await?;
     {
         let mut guard = last_run_date
             .lock()

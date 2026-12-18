@@ -54,6 +54,10 @@ use self::helpers::{
 pub const REMOTE_UPLOAD_LIMIT_COOLDOWN_SECONDS: f64 = 6.0 * 3600.0;
 pub const REMOTE_STORAGE_FULL_COOLDOWN_SECONDS: f64 = 24.0 * 3600.0;
 
+#[derive(Debug, Error)]
+#[error("任务终态写入失败: {0}")]
+struct FinishError(#[source] anyhow::Error);
+
 #[derive(Debug, Error, Clone)]
 #[error("{0}")]
 pub struct TempFilesInUse(pub String);
@@ -104,7 +108,8 @@ struct TaskManagerInner {
     runtime: RuntimeStatus,
     deps: Mutex<TaskManagerDeps>,
     state: Mutex<QueueState>,
-    queue_lock: tokio::sync::Mutex<()>,
+    queue_lock: Arc<tokio::sync::Mutex<()>>,
+    resync_queue: AtomicBool,
     queue_notify: Notify,
     worker_task: Mutex<Option<JoinHandle<()>>>,
     stopping: AtomicBool,
@@ -132,7 +137,8 @@ impl TaskManager {
                 runtime,
                 deps: Mutex::new(TaskManagerDeps::default()),
                 state: Mutex::new(QueueState::default()),
-                queue_lock: tokio::sync::Mutex::new(()),
+                queue_lock: Arc::new(tokio::sync::Mutex::new(())),
+                resync_queue: AtomicBool::new(false),
                 queue_notify: Notify::new(),
                 worker_task: Mutex::new(None),
                 stopping: AtomicBool::new(false),
@@ -425,7 +431,7 @@ impl TaskManager {
         }));
     }
 
-    pub async fn stop(&self) {
+    pub fn begin_shutdown(&self) {
         self.inner.stopping.store(true, Ordering::SeqCst);
         {
             let state = self.lock_state();
@@ -434,6 +440,10 @@ impl TaskManager {
             }
         }
         self.inner.queue_notify.notify_waiters();
+    }
+
+    pub async fn stop(&self) {
+        self.begin_shutdown();
         let handle = {
             let mut slot = self
                 .inner
@@ -442,14 +452,13 @@ impl TaskManager {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             slot.take()
         };
-        if let Some(mut handle) = handle {
-            if tokio::time::timeout(Duration::from_secs(5), &mut handle)
+        if let Some(mut handle) = handle
+            && tokio::time::timeout(Duration::from_secs(5), &mut handle)
                 .await
                 .is_err()
-            {
-                handle.abort();
-                let _ = handle.await;
-            }
+        {
+            handle.abort();
+            let _ = handle.await;
         }
         self.inner.runtime.set_worker_healthy(false);
     }
@@ -487,7 +496,40 @@ impl TaskManager {
         Ok(restored)
     }
 
+    // A dropped HTTP request must not interrupt registration after SQLite commits.
+    async fn queue_change<T: Send + 'static>(
+        &self,
+        operation: impl Future<Output = AppResult<T>> + Send + 'static,
+    ) -> AppResult<T> {
+        let mgr = self.clone();
+        tokio::spawn(async move {
+            let result = operation.await;
+            if matches!(&result, Err(AppError::Internal(_))) {
+                mgr.inner.resync_queue.store(true, Ordering::SeqCst);
+                mgr.inner.queue_notify.notify_one();
+            }
+            result
+        })
+        .await
+        .map_err(anyhow::Error::from)?
+    }
+
     pub async fn enqueue_job(
+        &self,
+        kind: &str,
+        label: &str,
+        params: Map<String, Value>,
+        trigger: &str,
+    ) -> AppResult<Map<String, Value>> {
+        let mgr = self.clone();
+        let (kind, label, trigger) = (kind.to_owned(), label.to_owned(), trigger.to_owned());
+        self.queue_change(
+            async move { mgr.enqueue_job_inner(&kind, &label, params, &trigger).await },
+        )
+        .await
+    }
+
+    async fn enqueue_job_inner(
         &self,
         kind: &str,
         label: &str,
@@ -521,6 +563,13 @@ impl TaskManager {
     }
 
     pub async fn enqueue_scheduled_job(&self, date: &str) -> AppResult<Option<i64>> {
+        let mgr = self.clone();
+        let date = date.to_owned();
+        self.queue_change(async move { mgr.enqueue_scheduled_job_inner(&date).await })
+            .await
+    }
+
+    async fn enqueue_scheduled_job_inner(&self, date: &str) -> AppResult<Option<i64>> {
         let job = {
             let _guard = self.inner.queue_lock.lock().await;
             let Some(job) = self.inner.repo.create_scheduled_job(date).await? else {
@@ -606,6 +655,12 @@ impl TaskManager {
     }
 
     pub async fn resume_job_in_place(&self, job_id: i64) -> AppResult<Map<String, Value>> {
+        let mgr = self.clone();
+        self.queue_change(async move { mgr.resume_job_in_place_inner(job_id).await })
+            .await
+    }
+
+    async fn resume_job_in_place_inner(&self, job_id: i64) -> AppResult<Map<String, Value>> {
         let active_error = "运行或排队中的任务无法重试，请先停止";
         let requeued = {
             let _guard = self.inner.queue_lock.lock().await;
@@ -736,13 +791,16 @@ impl TaskManager {
                 if self.inner.stopping.load(Ordering::SeqCst) {
                     return;
                 }
-                let recovered = self.inner.repo.recover_interrupted_jobs().await;
-                let restored = self.restore_queued_jobs().await;
-                if let (Ok(_), Ok(_)) = (recovered, restored) {
-                    self.inner.worker_degraded.store(false, Ordering::SeqCst);
-                    self.inner.runtime.set_worker_healthy(true);
-                    self.inner.events.broadcast("resync_required", json!({}));
-                    break;
+                if self.inner.repo.recover_interrupted_jobs().await.is_ok() {
+                    if let Some(job_id) = self.current_job_id() {
+                        self.publish_job_finished(job_id, None);
+                    }
+                    if self.restore_queued_jobs().await.is_ok() {
+                        self.inner.worker_degraded.store(false, Ordering::SeqCst);
+                        self.inner.runtime.set_worker_healthy(true);
+                        self.inner.events.broadcast("resync_required", json!({}));
+                        break;
+                    }
                 }
                 self.inner
                     .events
@@ -752,10 +810,13 @@ impl TaskManager {
         }
     }
 
-    async fn next_queued_item(&self) -> Option<(i64, u64)> {
+    async fn next_queued_item(&self) -> anyhow::Result<Option<(i64, u64)>> {
         loop {
             if self.inner.stopping.load(Ordering::SeqCst) {
-                return None;
+                return Ok(None);
+            }
+            if self.inner.resync_queue.swap(false, Ordering::SeqCst) {
+                self.restore_queued_jobs().await?;
             }
             let notified = self.inner.queue_notify.notified();
             tokio::pin!(notified);
@@ -763,11 +824,11 @@ impl TaskManager {
             {
                 let mut state = self.lock_state();
                 if let Some(pair) = state.queue.pop_front() {
-                    return Some(pair);
+                    return Ok(Some(pair));
                 }
             }
             if self.inner.stopping.load(Ordering::SeqCst) {
-                return None;
+                return Ok(None);
             }
             notified.await;
         }
@@ -775,9 +836,10 @@ impl TaskManager {
 
     async fn worker_loop(&self) -> anyhow::Result<()> {
         while !self.inner.stopping.load(Ordering::SeqCst) {
-            let Some((job_id, token)) = self.next_queued_item().await else {
+            let Some((job_id, token)) = self.next_queued_item().await? else {
                 return Ok(());
             };
+            let cancel_flag = CancelFlag::new();
             let should_run = {
                 let _guard = self.inner.queue_lock.lock().await;
                 let mut state = self.lock_state();
@@ -788,6 +850,10 @@ impl TaskManager {
                     return Ok(());
                 } else {
                     state.pending_tokens.remove(&job_id);
+                    state.current_job_id = Some(job_id);
+                    state.current_cancel = Some(cancel_flag.clone());
+                    state.current_halt_reason.clear();
+                    state.current_xh_ctx = None;
                     self.sync_runtime_counts(&state);
                     true
                 }
@@ -795,10 +861,7 @@ impl TaskManager {
             if !should_run {
                 continue;
             }
-            if let Err(err) = self.run_job(job_id).await {
-                let finished = self.fail_job(job_id, &err.to_string()).await;
-                self.publish_job_finished(job_id, finished);
-            }
+            self.run_job(job_id, cancel_flag).await?;
             let _ = self.inner.repo.prune_old_jobs(200).await;
         }
         Ok(())
@@ -811,45 +874,51 @@ impl TaskManager {
         message: &str,
         cancel_items: bool,
         cancel_flag: Option<CancelFlag>,
-    ) -> Option<Map<String, Value>> {
-        let mgr_fin = self.clone();
-        let on_finalizing: Box<dyn FnOnce() + Send> = Box::new(move || {
-            mgr_fin.lock_state().finalizing_job_id = Some(job_id);
-        });
-        let halted = !self.current_halt_reason().is_empty();
-        let cancel_requested: Option<Box<dyn FnOnce() -> bool + Send>> = if halted {
-            None
-        } else {
-            cancel_flag.map(|flag| {
-                Box::new(move || flag.is_cancelled()) as Box<dyn FnOnce() -> bool + Send>
-            })
-        };
-        match self
-            .inner
-            .repo
-            .finish_job_with_callbacks(
-                job_id,
-                status,
-                message,
-                cancel_items,
-                cancel_requested,
-                Some(on_finalizing),
-            )
-            .await
-        {
-            Ok(result) => result,
-            Err(_) => {
-                let mut state = self.lock_state();
-                if state.finalizing_job_id == Some(job_id) {
-                    state.finalizing_job_id = None;
+    ) -> anyhow::Result<Option<Map<String, Value>>> {
+        let mut attempt = 0;
+        loop {
+            let mgr = self.clone();
+            let on_finalizing = Box::new(move || {
+                mgr.lock_state().finalizing_job_id = Some(job_id);
+            });
+            let cancel_requested = cancel_flag
+                .clone()
+                .filter(|_| self.current_halt_reason().is_empty())
+                .map(|flag| {
+                    Box::new(move || flag.is_cancelled()) as Box<dyn FnOnce() -> bool + Send>
+                });
+            let result = self
+                .inner
+                .repo
+                .finish_job_with_callbacks(
+                    job_id,
+                    status,
+                    message,
+                    cancel_items,
+                    cancel_requested,
+                    Some(on_finalizing),
+                )
+                .await;
+            match result {
+                Ok(finished) => return Ok(finished),
+                Err(err) if attempt >= 3 => return Err(FinishError(err).into()),
+                Err(_) => {
+                    self.lock_state().finalizing_job_id = None;
+                    tokio::time::sleep(Duration::from_millis(100 << attempt)).await;
+                    attempt += 1;
                 }
-                None
             }
         }
     }
 
-    async fn cancel_active_job(&self, job_id: i64, message: &str) -> Option<Map<String, Value>> {
-        let job = self.inner.repo.get_job(job_id).await.ok().flatten()?;
+    async fn cancel_active_job(
+        &self,
+        job_id: i64,
+        message: &str,
+    ) -> anyhow::Result<Option<Map<String, Value>>> {
+        let Some(job) = self.inner.repo.get_job(job_id).await? else {
+            return Ok(None);
+        };
         let job_error = json_str(&job, "error_message");
         let final_msg = if job_scan_incomplete(&job)
             || job_error.contains("扫描未完成")
@@ -863,7 +932,11 @@ impl TaskManager {
             .await
     }
 
-    async fn fail_job(&self, job_id: i64, err_msg: &str) -> Option<Map<String, Value>> {
+    async fn fail_job(
+        &self,
+        job_id: i64,
+        err_msg: &str,
+    ) -> anyhow::Result<Option<Map<String, Value>>> {
         self.inner.events.emit_log(
             "ERROR",
             &format!("任务执行发生未捕获异常: {err_msg}"),
@@ -877,13 +950,7 @@ impl TaskManager {
                         let _guard = self.inner.queue_lock.lock().await;
                         let is_cancelling = self.lock_state().cancelling_job_id == Some(job_id);
                         if is_cancelling {
-                            return self
-                                .inner
-                                .repo
-                                .cancel_queued_job(job_id)
-                                .await
-                                .ok()
-                                .flatten();
+                            return self.inner.repo.cancel_queued_job(job_id).await;
                         }
                         if !self.inner.stopping.load(Ordering::SeqCst) {
                             let mut state = self.lock_state();
@@ -891,10 +958,10 @@ impl TaskManager {
                                 self.enqueue_in(&mut state, job_id);
                             }
                         }
-                        return None;
+                        return Ok(None);
                     }
                     if status != "scanning" && status != "running" {
-                        return Some(job);
+                        return Ok(Some(job));
                     }
                     let job_error = json_str(&job, "error_message");
                     let final_msg = if job_scan_incomplete(&job)
@@ -905,23 +972,19 @@ impl TaskManager {
                     } else {
                         err_msg.to_owned()
                     };
-                    let was_cancelling = self.lock_state().cancelling_job_id == Some(job_id);
-                    let flag = CancelFlag::new();
-                    if was_cancelling {
-                        flag.cancel();
-                    }
+                    let flag = self.lock_state().current_cancel.clone();
                     return self
-                        .commit_job(job_id, "failed", &final_msg, false, Some(flag))
+                        .commit_job(job_id, "failed", &final_msg, false, flag)
                         .await;
                 }
-                Ok(None) => return None,
+                Ok(None) => return Ok(None),
                 Err(_) if attempt < 4 => {
                     tokio::time::sleep(Duration::from_secs_f64(0.2 * 2f64.powi(attempt))).await;
                 }
-                Err(_) => return None,
+                Err(err) => return Err(err),
             }
         }
-        None
+        anyhow::bail!("读取任务终态失败")
     }
 
     fn publish_job_finished(&self, job_id: i64, finished: Option<Map<String, Value>>) {
@@ -954,33 +1017,14 @@ impl TaskManager {
         self.inner.events.broadcast("overview_changed", json!({}));
     }
 
-    async fn run_job(&self, job_id: i64) -> anyhow::Result<()> {
-        let cancel_flag = CancelFlag::new();
-        {
-            let mut state = self.lock_state();
-            state.pending_tokens.remove(&job_id);
-            state.current_job_id = Some(job_id);
-            state.current_cancel = Some(cancel_flag.clone());
-            state.current_halt_reason.clear();
-            state.current_xh_ctx = None;
-            self.sync_runtime_counts(&state);
-        }
-
-        let started = match self.inner.repo.claim_queued_job(job_id).await {
-            Ok(Some(job)) => job,
-            Ok(None) => {
-                self.publish_job_finished(job_id, None);
-                return Ok(());
-            }
-            Err(err) => {
-                let finished = self.fail_job(job_id, &err.to_string()).await;
-                self.publish_job_finished(job_id, finished);
-                return Ok(());
-            }
+    async fn run_job(&self, job_id: i64, cancel_flag: CancelFlag) -> anyhow::Result<()> {
+        let Some(started) = self.inner.repo.claim_queued_job(job_id).await? else {
+            self.publish_job_finished(job_id, None);
+            return Ok(());
         };
 
         let finished = if cancel_flag.is_cancelled() {
-            self.cancel_active_job(job_id, "已取消").await
+            self.cancel_active_job(job_id, "已取消").await?
         } else {
             self.inner
                 .events
@@ -991,7 +1035,8 @@ impl TaskManager {
                 .await
             {
                 Ok(result) => result,
-                Err(err) => self.fail_job(job_id, &err.to_string()).await,
+                Err(err) if err.is::<FinishError>() => return Err(err),
+                Err(err) => self.fail_job(job_id, &err.to_string()).await?,
             }
         };
 
@@ -1010,6 +1055,7 @@ impl TaskManager {
         if let Some(msg) = log_summary {
             self.inner.events.emit_log("INFO", &msg, Some(job_id));
         }
+        let _ = self.inner.repo.db.shrink_memory().await;
         Ok(())
     }
 
@@ -1032,7 +1078,7 @@ impl TaskManager {
             .cookie_str(cookie)
             .concurrency(settings.max_concurrent_video_details.max(1) as usize)
             .timeout_secs(settings.request_timeout)
-            .max_retries(settings.max_retries_page_fetch.max(1) as usize)
+            .max_retries(usize::try_from(settings.max_retries_page_fetch).unwrap_or(0))
             .retry_delay_base(settings.retry_delay_base)
             .retry_delay_max(settings.retry_delay_max)
             .cancel(cancel_flag)
@@ -1611,14 +1657,14 @@ impl TaskManager {
 
         if needs_ph_cookie {
             if cancel_flag.is_cancelled() {
-                return Ok(self.cancel_active_job(job_id, "已取消").await);
+                return self.cancel_active_job(job_id, "已取消").await;
             }
             let notify = kind == "auto_update" && json_str(job, "trigger") == "schedule";
             let checked = self
                 .ensure_valid_cookie(settings, job_id, notify, &cancel_flag)
                 .await?;
             if cancel_flag.is_cancelled() {
-                return Ok(self.cancel_active_job(job_id, "已取消").await);
+                return self.cancel_active_job(job_id, "已取消").await;
             }
             match checked {
                 Some(updated) => settings = updated,
@@ -1627,22 +1673,22 @@ impl TaskManager {
                         "{scan_error_prefix}{}",
                         self.inner.runtime.cookie_status().message
                     );
-                    return Ok(self
+                    return self
                         .commit_job(job_id, "failed", &msg, false, Some(cancel_flag))
-                        .await);
+                        .await;
                 }
             }
         }
 
         if needs_xh_cookie {
             if cancel_flag.is_cancelled() {
-                return Ok(self.cancel_active_job(job_id, "已取消").await);
+                return self.cancel_active_job(job_id, "已取消").await;
             }
             let checked = self
                 .ensure_valid_xh_cookie(settings, job_id, &cancel_flag)
                 .await?;
             if cancel_flag.is_cancelled() {
-                return Ok(self.cancel_active_job(job_id, "已取消").await);
+                return self.cancel_active_job(job_id, "已取消").await;
             }
             match checked {
                 Some(updated) => settings = updated,
@@ -1651,9 +1697,9 @@ impl TaskManager {
                         "{scan_error_prefix}{}",
                         self.inner.runtime.xh_cookie_status().message
                     );
-                    return Ok(self
+                    return self
                         .commit_job(job_id, "failed", &msg, false, Some(cancel_flag))
-                        .await);
+                        .await;
                 }
             }
         } else if needs_xh_ctx
@@ -1730,7 +1776,7 @@ impl TaskManager {
                 }
                 other => {
                     self.lock_state().current_xh_ctx = None;
-                    return Ok(self
+                    return self
                         .commit_job(
                             job_id,
                             "failed",
@@ -1738,7 +1784,7 @@ impl TaskManager {
                             false,
                             Some(cancel_flag),
                         )
-                        .await);
+                        .await;
                 }
             },
         };
@@ -1781,7 +1827,7 @@ impl TaskManager {
             } else {
                 "completed"
             };
-            return Ok(self
+            return self
                 .commit_job(
                     job_id,
                     final_status,
@@ -1789,7 +1835,7 @@ impl TaskManager {
                     cancel_flag.is_cancelled(),
                     Some(cancel_flag),
                 )
-                .await);
+                .await;
         }
         Ok(Some(final_job))
     }
@@ -1976,22 +2022,32 @@ impl TaskManager {
     }
 
     pub async fn clear_idle_temp_files(&self) -> Result<usize, TempFilesInUse> {
-        let _guard = self.inner.queue_lock.lock().await;
+        let guard = self.inner.queue_lock.clone().lock_owned().await;
         if let Some(current_id) = self.current_job_id() {
             return Err(TempFilesInUse(format!(
                 "任务 #{current_id} 正在运行，请先停止后再清理临时文件"
             )));
         }
-        if let Ok(Some(owner)) = self.inner.repo.queued_checkpoint_owner().await {
+        let owner = self
+            .inner
+            .repo
+            .queued_checkpoint_owner()
+            .await
+            .map_err(|_| TempFilesInUse("无法确认断点归属，请稍后重试".to_owned()))?;
+        if let Some(owner) = owner {
             return Err(TempFilesInUse(format!(
                 "续传或重试任务 #{owner} 已排队，请先取消排队再清理临时文件"
             )));
         }
         let temp_root = self.inner.env.temp_dir();
-        let removed = tokio::task::spawn_blocking(move || clear_temp_files_in(&temp_root))
-            .await
-            .unwrap_or(0);
-        self.lock_state().temp_count_cache = None;
-        Ok(removed)
+        let mgr = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let removed = clear_temp_files_in(&temp_root);
+            mgr.lock_state().temp_count_cache = None;
+            removed
+        })
+        .await
+        .map_err(|_| TempFilesInUse("清理临时文件失败".to_owned()))
     }
 }

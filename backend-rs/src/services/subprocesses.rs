@@ -393,13 +393,12 @@ pub async fn run_bounded_process(
             let code = exit_code_from_status(&status);
             let mut stdout = String::new();
             let mut overflow = false;
-            if let Some(handle) = captured_task {
-                if let Some((text, did_overflow)) =
+            if let Some(handle) = captured_task
+                && let Some((text, did_overflow)) =
                     await_reader(handle, Duration::from_secs(5)).await
-                {
-                    stdout = text;
-                    overflow = did_overflow;
-                }
+            {
+                stdout = text;
+                overflow = did_overflow;
             }
             if let Some(handle) = streaming_task {
                 let _ = await_reader(handle, Duration::from_secs(5)).await;

@@ -222,6 +222,7 @@ struct SubscriberState {
     queue: VecDeque<Value>,
     needs_resync: bool,
     resync_enqueued: bool,
+    log_watermark: Option<Value>,
 }
 
 struct SubscriberInner {
@@ -243,6 +244,7 @@ impl SubscriberQueue {
                     queue: VecDeque::with_capacity(SUBSCRIBER_QUEUE_MAXSIZE),
                     needs_resync: false,
                     resync_enqueued: false,
+                    log_watermark: None,
                 }),
                 notify: Notify::new(),
             }),
@@ -324,9 +326,13 @@ impl SubscriberQueue {
     /// Pop one packet and run the consumer-side resync maintenance.
     pub fn try_pop(&self) -> Option<Value> {
         let mut state = self.lock();
-        let event = state.queue.pop_front()?;
+        let mut event = state.queue.pop_front()?;
         if event.get("type").and_then(Value::as_str) == Some("resync_required") {
             state.resync_enqueued = false;
+            // A clear can be evicted after resync has already been enqueued.
+            if let Some(mark) = &state.log_watermark {
+                event["data"] = mark.clone();
+            }
         }
         if state.needs_resync
             && !state.resync_enqueued
@@ -416,6 +422,7 @@ struct EventBusState {
     max_logs: usize,
     boot_id: String,
     log_seq: u64,
+    cleared_through: Option<u64>,
     live_progress: HashMap<i64, Map<String, Value>>,
     raw_upload_speeds: HashMap<i64, f64>,
     job_upload_items: HashMap<i64, HashSet<i64>>,
@@ -662,6 +669,7 @@ impl EventBus {
                     max_logs,
                     boot_id: hex::encode(boot_bytes),
                     log_seq: 0,
+                    cleared_through: None,
                     live_progress: HashMap::new(),
                     raw_upload_speeds: HashMap::new(),
                     job_upload_items: HashMap::new(),
@@ -703,6 +711,12 @@ impl EventBus {
         state.next_subscriber_id += 1;
         let id = state.next_subscriber_id;
         let queue = SubscriberQueue::new();
+        if let Some(through_id) = state.cleared_through {
+            queue.lock().log_watermark = Some(json!({
+                "boot_id": state.boot_id,
+                "through_id": through_id,
+            }));
+        }
         state.subscribers.insert(id, queue.clone());
         if was_empty && !state.raw_upload_speeds.is_empty() {
             let item_ids: Vec<i64> = state.raw_upload_speeds.keys().copied().collect();
@@ -1131,9 +1145,14 @@ impl EventBus {
     pub fn clear_logs(&self) -> Map<String, Value> {
         let mut state = self.lock_state();
         state.logs.clear();
+        let through_id = state.log_seq;
+        state.cleared_through = Some(through_id);
         let mut watermark = Map::new();
         watermark.insert("boot_id".to_owned(), Value::String(state.boot_id.clone()));
-        watermark.insert("through_id".to_owned(), Value::from(state.log_seq));
+        watermark.insert("through_id".to_owned(), Value::from(through_id));
+        for queue in state.subscribers.values() {
+            queue.lock().log_watermark = Some(Value::Object(watermark.clone()));
+        }
         watermark
     }
 
@@ -1180,6 +1199,27 @@ mod tests {
             Some((100_000_000, 50_000_000))
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overflow_resync_carries_latest_evicted_log_clear() {
+        let bus = EventBus::new(500, str::to_owned);
+        let queue = bus.subscribe();
+        bus.emit_log("INFO", "old", None);
+        let mark = bus.clear_logs();
+        bus.broadcast("logs_cleared", Value::Object(mark.clone()));
+        for _ in 0..=SUBSCRIBER_QUEUE_MAXSIZE {
+            bus.broadcast("overview_changed", json!({}));
+        }
+        bus.emit_log("INFO", "new", None);
+        let packets: Vec<_> = std::iter::from_fn(|| queue.try_pop()).collect();
+        assert!(!packets.iter().any(|event| event["type"] == "logs_cleared"));
+        let sync = packets
+            .iter()
+            .find(|event| event["type"] == "resync_required")
+            .unwrap();
+        assert_eq!(sync["data"], Value::Object(mark));
+        assert_eq!(sync["data"]["through_id"], 1);
     }
 
     #[tokio::test]

@@ -112,6 +112,7 @@ async fn run_socket(
 
         tokio::select! {
             biased;
+            _ = state.shutdown.cancelled() => break,
             _ = &mut invalidation_changed => {
                 session_invalidated = true;
                 break;

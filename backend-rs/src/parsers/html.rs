@@ -21,10 +21,10 @@ pub fn select_one<'a>(root: ElementRef<'a>, selectors: &[String]) -> Option<Elem
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(selector) = parse_selector(trimmed) {
-            if let Some(found) = root.select(&selector).next() {
-                return Some(found);
-            }
+        if let Some(selector) = parse_selector(trimmed)
+            && let Some(found) = root.select(&selector).next()
+        {
+            return Some(found);
         }
     }
     None

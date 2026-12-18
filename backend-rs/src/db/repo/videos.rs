@@ -451,11 +451,15 @@ fn build_display_map(rows: Vec<Map<String, Value>>) -> HashMap<(String, String),
     mapping
 }
 
-type HistoryQueryResult = (
-    Vec<Map<String, Value>>,
-    i64,
-    HashMap<(String, String), String>,
-);
+type DisplayMap = HashMap<(String, String), String>;
+type HistoryQueryResult = (Vec<Map<String, Value>>, i64, Option<DisplayMap>);
+
+pub(crate) struct HistoryPage {
+    pub items: Vec<Map<String, Value>>,
+    pub total: i64,
+    pub facets: Option<Map<String, Value>>,
+    pub stats: Option<Map<String, Value>>,
+}
 
 const DISPLAY_MAP_SQL: &str = "
     SELECT LOWER(site) AS site_low, LOWER(TRIM(username)) AS uname, display_name
@@ -637,6 +641,29 @@ impl Repository {
             rows.extend(self.db.fetch_all(&sql, chunk.to_vec()).await?);
         }
         Ok(rows)
+    }
+
+    pub(crate) async fn clear_missing_upload_paths(
+        &self,
+        paths: &[(String, String)],
+    ) -> anyhow::Result<usize> {
+        let paths = paths.to_vec();
+        self.db
+            .with_write_tx(move |conn| {
+                let mut count = 0;
+                for (key, path) in paths {
+                    count += execute_sql(
+                        conn,
+                        "UPDATE videos SET upload_requested=0, local_path=''
+                         WHERE status='downloaded' AND upload_requested=1
+                           AND viewkey=? AND local_path=?",
+                        (key, path),
+                    )?
+                    .0;
+                }
+                Ok(count)
+            })
+            .await
     }
 
     pub async fn clear_missing_pending_uploads(
@@ -954,6 +981,44 @@ impl Repository {
         }
     }
 
+    pub(crate) async fn record_download(
+        &self,
+        item_id: i64,
+        spec: &VideoUpsert,
+        patch: &Map<String, Value>,
+        reused: bool,
+    ) -> anyhow::Result<Map<String, Value>> {
+        let (params, key, _) = build_upsert_video_params(&spec.viewkey, spec, &utc_now_iso());
+        let (sql, fields) = self.job_item_update(item_id, patch);
+        let size = spec.file_size;
+        self.db
+            .with_write_tx(move |conn| {
+                if key.is_empty() {
+                    return Err(anyhow!("视频标识为空"));
+                }
+                if reused
+                    && query_opt(
+                        conn,
+                        "SELECT 1 FROM videos WHERE viewkey=? AND file_size>0 AND file_size<>?",
+                        (key.clone(), size),
+                    )?
+                    .is_some()
+                {
+                    return Err(anyhow!("本地文件大小与账本不符"));
+                }
+                if execute_sql(conn, UPSERT_VIDEO_SQL, params)?.0 != 1 {
+                    return Err(anyhow!("视频账本写入冲突"));
+                }
+                let item =
+                    query_opt(conn, &sql, fields)?.ok_or_else(|| anyhow!("下载条目不存在"))?;
+                if json_str_field(&item, "viewkey") != key {
+                    return Err(anyhow!("下载条目标识已变化"));
+                }
+                Ok(item)
+            })
+            .await
+    }
+
     pub async fn upsert_video(&self, viewkey: &str, spec: &VideoUpsert) -> anyhow::Result<()> {
         if viewkey.is_empty() {
             return Ok(());
@@ -968,6 +1033,39 @@ impl Repository {
             self.warn_video_site_conflicts(&[(key, site)]).await;
         }
         Ok(())
+    }
+
+    /// One page is atomic. An unchanged row on the same site is already persisted.
+    pub(crate) async fn save_baseline_page(
+        &self,
+        records: Vec<VideoUpsert>,
+    ) -> anyhow::Result<usize> {
+        self.db
+            .with_write_tx(move |conn| {
+                let now = utc_now_iso();
+                let mut saved = 0;
+                for record in records {
+                    let key = record.viewkey.trim();
+                    if key.is_empty() {
+                        return Err(anyhow!("基线视频标识为空"));
+                    }
+                    let (params, _, site) = build_upsert_video_params(key, &record, &now);
+                    let (changed, _) = execute_sql(conn, UPSERT_VIDEO_SQL, params)?;
+                    if changed == 0
+                        && query_opt(
+                            conn,
+                            "SELECT 1 FROM videos WHERE viewkey=? AND site=?",
+                            (key, site),
+                        )?
+                        .is_none()
+                    {
+                        return Err(anyhow!("基线视频未保存: {key}"));
+                    }
+                    saved += 1;
+                }
+                Ok(saved)
+            })
+            .await
     }
 
     pub async fn upsert_videos_batch(&self, records: &[VideoUpsert]) -> anyhow::Result<usize> {
@@ -1103,6 +1201,18 @@ impl Repository {
         remote_path: &str,
         item_id: Option<i64>,
     ) -> anyhow::Result<bool> {
+        self.record_verified_upload_checked(viewkey, local_path, remote_path, item_id, None)
+            .await
+    }
+
+    pub(crate) async fn record_verified_upload_checked(
+        &self,
+        viewkey: &str,
+        local_path: &str,
+        remote_path: &str,
+        item_id: Option<i64>,
+        expected_size: Option<i64>,
+    ) -> anyhow::Result<bool> {
         let viewkey = viewkey.to_owned();
         let local_path = local_path.to_owned();
         let remote_path = remote_path.to_owned();
@@ -1114,8 +1224,22 @@ impl Repository {
                     "
                     UPDATE videos SET status='uploaded', remote_path=?, uploaded_at=?, upload_requested=0
                     WHERE viewkey=? AND local_path=?
+                      AND (? IS NULL OR file_size=?)
+                      AND NOT EXISTS (
+                        SELECT 1 FROM job_items i WHERE i.id=?
+                          AND i.bytes_total>0 AND videos.file_size>0
+                          AND i.bytes_total<>videos.file_size
+                      )
                     ",
-                    (remote_path, now, viewkey.clone(), local_path.clone()),
+                    (
+                        remote_path,
+                        now,
+                        viewkey.clone(),
+                        local_path.clone(),
+                        expected_size,
+                        expected_size,
+                        item_id,
+                    ),
                 )?;
                 if rowcount == 0 {
                     return Ok(false);
@@ -1225,230 +1349,267 @@ impl Repository {
                 .filter(|(version, _)| *version == snapshot_version)
                 .map(|(_, mapping)| mapping.clone())
         };
-        let display_for_closure = cached_display.clone();
-        let built_display = cached_display.is_none();
-        let (rows, total, display_map) = self
+        let (rows, total, built_display) = self
             .db
-            .with_history_read(move |conn| -> anyhow::Result<HistoryQueryResult> {
-                let mut clauses: Vec<String> = Vec::new();
-                let mut params: Vec<SqlValue> = Vec::new();
-                let site_filter = if query.site.trim().is_empty() {
-                    String::new()
-                } else {
-                    normalize_site(&query.site)
-                };
-                let search_clean = query.search.trim().to_owned();
-                let uploader_clean = query.uploader.trim().to_owned();
-                let uploader_lower = uploader_clean.to_lowercase();
-                let mut site_folded_into_uploader = false;
-                if !uploader_clean.is_empty() {
-                    if uploader_lower == "my_liked" {
-                        if !site_filter.is_empty() {
-                            clauses.push(
-                                "v.rowid IN (SELECT rowid FROM videos WHERE site = ? AND LOWER(uploader) = 'my_liked' UNION SELECT rowid FROM videos WHERE LOWER(target_type) = 'liked' AND site = ?)".to_owned(),
-                            );
-                            params.push(SqlValue::Text(site_filter.clone()));
-                            params.push(SqlValue::Text(site_filter.clone()));
-                            site_folded_into_uploader = true;
-                        } else {
-                            clauses.push(
-                                "v.rowid IN (SELECT rowid FROM videos WHERE LOWER(uploader) = 'my_liked' UNION SELECT rowid FROM videos WHERE LOWER(target_type) = 'liked')".to_owned(),
-                            );
-                        }
-                    } else if uploader_lower == "my_favorites" {
-                        if site_filter == "xhamster" {
-                            clauses.push(
-                                "v.rowid IN (SELECT rowid FROM videos WHERE site = 'xhamster' AND LOWER(uploader) = 'my_favorites' UNION SELECT rowid FROM videos WHERE LOWER(target_type) = 'favorites' AND site = 'xhamster')".to_owned(),
-                            );
-                            site_folded_into_uploader = true;
-                        } else if !site_filter.is_empty() {
-                            clauses.push("v.site = ?".to_owned());
-                            params.push(SqlValue::Text(site_filter.clone()));
-                            clauses.push("LOWER(v.uploader) = 'my_favorites'".to_owned());
-                            site_folded_into_uploader = true;
-                        } else {
-                            clauses.push(
-                                "v.rowid IN (SELECT rowid FROM videos WHERE LOWER(uploader) = 'my_favorites' UNION SELECT rowid FROM videos WHERE LOWER(target_type) = 'favorites' AND site = 'xhamster')".to_owned(),
-                            );
-                        }
-                    } else {
-                        if !site_filter.is_empty() {
-                            clauses.push("v.site = ?".to_owned());
-                            params.push(SqlValue::Text(site_filter.clone()));
-                            site_folded_into_uploader = true;
-                        }
-                        clauses.push("LOWER(v.uploader) = LOWER(?)".to_owned());
-                        params.push(SqlValue::Text(uploader_clean.clone()));
-                    }
-                }
-                if !site_filter.is_empty() && !site_folded_into_uploader {
-                    clauses.push("v.site = ?".to_owned());
-                    params.push(SqlValue::Text(site_filter.clone()));
-                }
-                if !query.status.trim().is_empty() {
-                    clauses.push("v.status = ?".to_owned());
-                    params.push(SqlValue::Text(query.status.trim().to_owned()));
-                }
-                if !query.quality.trim().is_empty() {
-                    clauses.push("v.quality = ?".to_owned());
-                    params.push(SqlValue::Text(query.quality.trim().to_owned()));
-                }
-                let norm_time_range = query.time_range.trim().to_lowercase();
-                if norm_time_range == "published_7d" {
-                    clauses.push("v.published_at != '' AND v.published_at >= ?".to_owned());
-                    params.push(SqlValue::Text(local_date_days_ago(7)));
-                } else if norm_time_range == "published_30d" {
-                    clauses.push("v.published_at != '' AND v.published_at >= ?".to_owned());
-                    params.push(SqlValue::Text(local_date_days_ago(30)));
-                } else if norm_time_range == "activity_7d" {
-                    clauses.push(
-                        "v.status IN ('uploaded', 'downloaded') AND COALESCE(v.downloaded_at, v.uploaded_at, v.created_at) >= ?".to_owned(),
-                    );
-                    params.push(SqlValue::Text(iso_today_utc_start_for_activity_cutoff()));
-                }
-                let order_sql = if query.sort_by.trim().to_lowercase() == "published" {
-                    "v.published_at DESC, COALESCE(v.downloaded_at, v.uploaded_at, v.created_at) DESC, v.viewkey DESC"
-                } else {
-                    "COALESCE(v.downloaded_at, v.uploaded_at, v.created_at) DESC, v.viewkey DESC"
-                };
-                let query_page = if query.clamp_page
-                    && let Some(known_total) = query.known_total
-                {
-                    super::video_page_for_total(query.page, query.page_size, known_total)
-                } else {
-                    query.page
-                };
-                let raw_offset = (i128::from(query_page) - 1) * i128::from(query.page_size);
-                let offset = raw_offset.clamp(0, i128::from(i64::MAX)) as i64;
-                if !search_clean.is_empty() {
-                    let like = format!("%{search_clean}%");
-                    let (target_sql, target_params): (String, Vec<SqlValue>) = if site_filter.is_empty() {
-                        (
-                            "SELECT DISTINCT site, LOWER(TRIM(username)) AS uname FROM targets WHERE display_name LIKE ?".to_owned(),
-                            vec![SqlValue::Text(like.clone())],
-                        )
-                    } else {
-                        (
-                            "SELECT DISTINCT site, LOWER(TRIM(username)) AS uname FROM targets WHERE display_name LIKE ? AND site = ?".to_owned(),
-                            vec![
-                                SqlValue::Text(like.clone()),
-                                SqlValue::Text(site_filter.clone()),
-                            ],
-                        )
-                    };
-                    let target_rows = query_all(conn, &target_sql, target_params)?;
-                    let mut matched_by_site: Vec<(String, Vec<String>)> = Vec::new();
-                    for row in target_rows {
-                        let uname = json_str_field(&row, "uname").trim().to_owned();
-                        if uname.is_empty() {
-                            continue;
-                        }
-                        let site_key = normalize_site(&json_str_field(&row, "site"));
-                        if let Some((_, names)) = matched_by_site
-                            .iter_mut()
-                            .find(|(site, _)| *site == site_key)
-                        {
-                            if !names.contains(&uname) {
-                                names.push(uname);
-                            }
-                        } else {
-                            matched_by_site.push((site_key, vec![uname]));
-                        }
-                    }
-                    let mut search_parts = vec![
-                        "v.title LIKE ?".to_owned(),
-                        "v.viewkey LIKE ?".to_owned(),
-                        "v.uploader LIKE ?".to_owned(),
-                        "v.uploader_display_name LIKE ?".to_owned(),
-                    ];
-                    let mut search_params: Vec<SqlValue> = vec![
-                        SqlValue::Text(like.clone()),
-                        SqlValue::Text(like.clone()),
-                        SqlValue::Text(like.clone()),
-                        SqlValue::Text(like.clone()),
-                    ];
-                    for (matched_site, unames) in matched_by_site {
-                        let placeholders = vec!["?"; unames.len()].join(",");
-                        if !site_filter.is_empty() {
-                            search_parts.push(format!(
-                                "LOWER(TRIM(v.uploader)) IN ({placeholders})"
-                            ));
-                            search_params.extend(
-                                unames.into_iter().map(SqlValue::Text),
-                            );
-                        } else {
-                            search_parts.push(format!(
-                                "(v.site = ? AND LOWER(TRIM(v.uploader)) IN ({placeholders}))"
-                            ));
-                            search_params.push(SqlValue::Text(matched_site));
-                            search_params.extend(
-                                unames.into_iter().map(SqlValue::Text),
-                            );
-                        }
-                    }
-                    clauses.push(format!("({})", search_parts.join(" OR ")));
-                    params.extend(search_params);
-                }
-                let where_sql = if clauses.is_empty() {
-                    String::new()
-                } else {
-                    format!("WHERE {}", clauses.join(" AND "))
-                };
-                let page_sql = format!(
-                    "SELECT v.* FROM videos v {where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?"
-                );
-                let mut page_params = params.clone();
-                page_params.push(SqlValue::Integer(query.page_size));
-                page_params.push(SqlValue::Integer(offset));
-                let mut rows = query_all(conn, &page_sql, page_params)?;
-                let total = if let Some(known) = query.known_total {
-                    known
-                } else if (rows.len() as i64) < query.page_size
-                    && (offset == 0 || !rows.is_empty())
-                {
-                    offset + rows.len() as i64
-                } else {
-                    let count_row = query_opt(
-                        conn,
-                        &format!("SELECT COUNT(*) AS cnt FROM videos v {where_sql}"),
-                        params.clone(),
-                    )?;
-                    count_row
-                        .map(|row| json_i64_field(&row, "cnt"))
-                        .unwrap_or(0)
-                };
-                if query.clamp_page {
-                    let last_page = super::video_page_for_total(query_page, query.page_size, total);
-                    if last_page != query_page {
-                        let raw_last_offset =
-                            (i128::from(last_page) - 1) * i128::from(query.page_size);
-                        let last_offset =
-                            raw_last_offset.clamp(0, i128::from(i64::MAX)) as i64;
-                        let mut last_params = params.clone();
-                        last_params.push(SqlValue::Integer(query.page_size));
-                        last_params.push(SqlValue::Integer(last_offset));
-                        rows = query_all(conn, &page_sql, last_params)?;
-                    }
-                }
-                let display_map = if rows.is_empty() {
-                    HashMap::new()
-                } else if let Some(cached) = display_for_closure {
-                    cached
-                } else {
-                    let target_rows = query_all(conn, DISPLAY_MAP_SQL, ())?;
-                    build_display_map(target_rows)
-                };
-                Ok((rows, total, display_map))
-            })
+            .with_history_read(move |conn| Self::page_in(conn, &query, cached_display.as_ref()))
             .await?;
-        if built_display && snapshot_version == self.db.video_meta_version() {
+        if let Some(display) = built_display
+            && snapshot_version == self.db.video_meta_version()
+        {
             let mut guard = self
                 .display_map_cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            *guard = Some((snapshot_version, display_map.clone()));
+            *guard = Some((snapshot_version, display));
         }
-        let mut rows = rows;
+        Ok((rows, total))
+    }
+
+    /// Keep the entire response on one SQLite snapshot, including target names.
+    pub(crate) async fn history_page(
+        &self,
+        mut query: VideoQuery,
+        include_meta: bool,
+    ) -> anyhow::Result<HistoryPage> {
+        self.db
+            .with_history_read(move |conn| {
+                let site = if query.site.trim().is_empty() {
+                    String::new()
+                } else {
+                    normalize_site(&query.site)
+                };
+                let mut stats = None;
+                let mut facets = None;
+                let mut display = None;
+                query.known_total = None;
+                if include_meta {
+                    let counts = Self::stats_in(conn, &site)?;
+                    if query.search.trim().is_empty()
+                        && query.uploader.trim().is_empty()
+                        && query.status.trim().is_empty()
+                        && query.quality.trim().is_empty()
+                        && query.time_range.trim().is_empty()
+                    {
+                        query.known_total = counts.get("total").and_then(Value::as_i64);
+                    }
+                    let names = build_display_map(query_all(conn, DISPLAY_MAP_SQL, ())?);
+                    facets = Some(Self::facets_in(conn, &site, &names)?);
+                    display = Some(names);
+                    stats = Some(counts);
+                }
+                let (items, total, _) = Self::page_in(conn, &query, display.as_ref())?;
+                Ok(HistoryPage {
+                    items,
+                    total,
+                    facets,
+                    stats,
+                })
+            })
+            .await
+    }
+
+    fn page_in(
+        conn: &Connection,
+        query: &VideoQuery,
+        cached: Option<&DisplayMap>,
+    ) -> anyhow::Result<HistoryQueryResult> {
+        let mut clauses: Vec<String> = Vec::new();
+        let mut params: Vec<SqlValue> = Vec::new();
+        let site_filter = if query.site.trim().is_empty() {
+            String::new()
+        } else {
+            normalize_site(&query.site)
+        };
+        let search_clean = query.search.trim().to_owned();
+        let uploader_clean = query.uploader.trim().to_owned();
+        let uploader_lower = uploader_clean.to_lowercase();
+        let mut site_folded_into_uploader = false;
+        if !uploader_clean.is_empty() {
+            if uploader_lower == "my_liked" {
+                if !site_filter.is_empty() {
+                    clauses.push(
+                        "v.rowid IN (SELECT rowid FROM videos WHERE site = ? AND LOWER(uploader) = 'my_liked' UNION SELECT rowid FROM videos WHERE LOWER(target_type) = 'liked' AND site = ?)".to_owned(),
+                    );
+                    params.push(SqlValue::Text(site_filter.clone()));
+                    params.push(SqlValue::Text(site_filter.clone()));
+                    site_folded_into_uploader = true;
+                } else {
+                    clauses.push(
+                        "v.rowid IN (SELECT rowid FROM videos WHERE LOWER(uploader) = 'my_liked' UNION SELECT rowid FROM videos WHERE LOWER(target_type) = 'liked')".to_owned(),
+                    );
+                }
+            } else if uploader_lower == "my_favorites" {
+                if site_filter == "xhamster" {
+                    clauses.push(
+                        "v.rowid IN (SELECT rowid FROM videos WHERE site = 'xhamster' AND LOWER(uploader) = 'my_favorites' UNION SELECT rowid FROM videos WHERE LOWER(target_type) = 'favorites' AND site = 'xhamster')".to_owned(),
+                    );
+                    site_folded_into_uploader = true;
+                } else if !site_filter.is_empty() {
+                    clauses.push("v.site = ?".to_owned());
+                    params.push(SqlValue::Text(site_filter.clone()));
+                    clauses.push("LOWER(v.uploader) = 'my_favorites'".to_owned());
+                    site_folded_into_uploader = true;
+                } else {
+                    clauses.push(
+                        "v.rowid IN (SELECT rowid FROM videos WHERE LOWER(uploader) = 'my_favorites' UNION SELECT rowid FROM videos WHERE LOWER(target_type) = 'favorites' AND site = 'xhamster')".to_owned(),
+                    );
+                }
+            } else {
+                if !site_filter.is_empty() {
+                    clauses.push("v.site = ?".to_owned());
+                    params.push(SqlValue::Text(site_filter.clone()));
+                    site_folded_into_uploader = true;
+                }
+                clauses.push("LOWER(v.uploader) = LOWER(?)".to_owned());
+                params.push(SqlValue::Text(uploader_clean.clone()));
+            }
+        }
+        if !site_filter.is_empty() && !site_folded_into_uploader {
+            clauses.push("v.site = ?".to_owned());
+            params.push(SqlValue::Text(site_filter.clone()));
+        }
+        if !query.status.trim().is_empty() {
+            clauses.push("v.status = ?".to_owned());
+            params.push(SqlValue::Text(query.status.trim().to_owned()));
+        }
+        if !query.quality.trim().is_empty() {
+            clauses.push("v.quality = ?".to_owned());
+            params.push(SqlValue::Text(query.quality.trim().to_owned()));
+        }
+        let norm_time_range = query.time_range.trim().to_lowercase();
+        if norm_time_range == "published_7d" {
+            clauses.push("v.published_at != '' AND v.published_at >= ?".to_owned());
+            params.push(SqlValue::Text(local_date_days_ago(7)));
+        } else if norm_time_range == "published_30d" {
+            clauses.push("v.published_at != '' AND v.published_at >= ?".to_owned());
+            params.push(SqlValue::Text(local_date_days_ago(30)));
+        } else if norm_time_range == "activity_7d" {
+            clauses.push(
+                "v.status IN ('uploaded', 'downloaded') AND COALESCE(v.downloaded_at, v.uploaded_at, v.created_at) >= ?".to_owned(),
+            );
+            params.push(SqlValue::Text(iso_today_utc_start_for_activity_cutoff()));
+        }
+        let order_sql = if query.sort_by.trim().to_lowercase() == "published" {
+            "v.published_at DESC, COALESCE(v.downloaded_at, v.uploaded_at, v.created_at) DESC, v.viewkey DESC"
+        } else {
+            "COALESCE(v.downloaded_at, v.uploaded_at, v.created_at) DESC, v.viewkey DESC"
+        };
+        let query_page = if query.clamp_page
+            && let Some(known_total) = query.known_total
+        {
+            super::video_page_for_total(query.page, query.page_size, known_total)
+        } else {
+            query.page
+        };
+        let raw_offset = (i128::from(query_page) - 1) * i128::from(query.page_size);
+        let offset = raw_offset.clamp(0, i128::from(i64::MAX)) as i64;
+        if !search_clean.is_empty() {
+            let like = format!("%{search_clean}%");
+            let (target_sql, target_params): (String, Vec<SqlValue>) = if site_filter.is_empty() {
+                (
+                    "SELECT DISTINCT site, LOWER(TRIM(username)) AS uname FROM targets WHERE display_name LIKE ?".to_owned(),
+                    vec![SqlValue::Text(like.clone())],
+                )
+            } else {
+                (
+                    "SELECT DISTINCT site, LOWER(TRIM(username)) AS uname FROM targets WHERE display_name LIKE ? AND site = ?".to_owned(),
+                    vec![
+                        SqlValue::Text(like.clone()),
+                        SqlValue::Text(site_filter.clone()),
+                    ],
+                )
+            };
+            let target_rows = query_all(conn, &target_sql, target_params)?;
+            let mut matched_by_site: Vec<(String, Vec<String>)> = Vec::new();
+            for row in target_rows {
+                let uname = json_str_field(&row, "uname").trim().to_owned();
+                if uname.is_empty() {
+                    continue;
+                }
+                let site_key = normalize_site(&json_str_field(&row, "site"));
+                if let Some((_, names)) = matched_by_site
+                    .iter_mut()
+                    .find(|(site, _)| *site == site_key)
+                {
+                    if !names.contains(&uname) {
+                        names.push(uname);
+                    }
+                } else {
+                    matched_by_site.push((site_key, vec![uname]));
+                }
+            }
+            let mut search_parts = vec![
+                "v.title LIKE ?".to_owned(),
+                "v.viewkey LIKE ?".to_owned(),
+                "v.uploader LIKE ?".to_owned(),
+                "v.uploader_display_name LIKE ?".to_owned(),
+            ];
+            let mut search_params: Vec<SqlValue> = vec![
+                SqlValue::Text(like.clone()),
+                SqlValue::Text(like.clone()),
+                SqlValue::Text(like.clone()),
+                SqlValue::Text(like.clone()),
+            ];
+            for (matched_site, unames) in matched_by_site {
+                let placeholders = vec!["?"; unames.len()].join(",");
+                if !site_filter.is_empty() {
+                    search_parts.push(format!("LOWER(TRIM(v.uploader)) IN ({placeholders})"));
+                    search_params.extend(unames.into_iter().map(SqlValue::Text));
+                } else {
+                    search_parts.push(format!(
+                        "(v.site = ? AND LOWER(TRIM(v.uploader)) IN ({placeholders}))"
+                    ));
+                    search_params.push(SqlValue::Text(matched_site));
+                    search_params.extend(unames.into_iter().map(SqlValue::Text));
+                }
+            }
+            clauses.push(format!("({})", search_parts.join(" OR ")));
+            params.extend(search_params);
+        }
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+        let page_sql =
+            format!("SELECT v.* FROM videos v {where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?");
+        let mut page_params = params.clone();
+        page_params.push(SqlValue::Integer(query.page_size));
+        page_params.push(SqlValue::Integer(offset));
+        let mut rows = query_all(conn, &page_sql, page_params)?;
+        let total = if let Some(known) = query.known_total {
+            known
+        } else if (rows.len() as i64) < query.page_size && (offset == 0 || !rows.is_empty()) {
+            offset + rows.len() as i64
+        } else {
+            let count_row = query_opt(
+                conn,
+                &format!("SELECT COUNT(*) AS cnt FROM videos v {where_sql}"),
+                params.clone(),
+            )?;
+            count_row
+                .map(|row| json_i64_field(&row, "cnt"))
+                .unwrap_or(0)
+        };
+        if query.clamp_page {
+            let last_page = super::video_page_for_total(query_page, query.page_size, total);
+            if last_page != query_page {
+                let raw_last_offset = (i128::from(last_page) - 1) * i128::from(query.page_size);
+                let last_offset = raw_last_offset.clamp(0, i128::from(i64::MAX)) as i64;
+                let mut last_params = params.clone();
+                last_params.push(SqlValue::Integer(query.page_size));
+                last_params.push(SqlValue::Integer(last_offset));
+                rows = query_all(conn, &page_sql, last_params)?;
+            }
+        }
+        if rows.is_empty() {
+            return Ok((rows, total, None));
+        }
+        let mut built = None;
+        let display_map: &DisplayMap = match cached {
+            Some(names) => names,
+            None => built.insert(build_display_map(query_all(conn, DISPLAY_MAP_SQL, ())?)),
+        };
         for row in &mut rows {
             let s_low = normalize_site(&json_str_field(row, "site"));
             row.insert("site".to_owned(), Value::String(s_low.clone()));
@@ -1481,83 +1642,63 @@ impl Repository {
                 Value::String(display_name),
             );
         }
-        Ok((rows, total))
+        Ok((rows, total, built))
     }
 
-    pub async fn get_video_filter_facets(&self, site: &str) -> anyhow::Result<Map<String, Value>> {
-        let site_filter = if site.trim().is_empty() {
-            String::new()
+    fn facets_in(
+        conn: &Connection,
+        site_filter: &str,
+        display_map: &DisplayMap,
+    ) -> anyhow::Result<Map<String, Value>> {
+        let where_site = if site_filter.is_empty() {
+            ""
         } else {
-            normalize_site(site)
+            " AND site = ?"
         };
-        let version = self.db.video_meta_version();
-        {
-            let cache = self.facets_cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((cached_version, data)) = cache.get(&site_filter)
-                && *cached_version == version
-                && let Some(map) = data.as_object()
-            {
-                return Ok(map.clone());
-            }
-        }
-        let site_filter_closure = site_filter.clone();
-        let (uploader_rows, has_liked_row, quality_rows, site_rows, target_rows) = self
-            .db
-            .with_read(move |conn| {
-                let where_site = if site_filter_closure.is_empty() {
-                    ""
-                } else {
-                    " AND site = ?"
-                };
-                let site_params: Vec<SqlValue> = if site_filter_closure.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![SqlValue::Text(site_filter_closure.clone())]
-                };
-                let uploader_rows = query_all(
-                    conn,
-                    &format!(
-                        "
-                        SELECT COALESCE(MIN(CASE WHEN uploader != LOWER(uploader) THEN uploader END), MIN(uploader)) AS uploader,
-                               site,
-                               MAX(CASE WHEN uploader_display_name != '' THEN uploader_display_name ELSE '' END) AS video_display_name
-                        FROM videos
-                        WHERE uploader != ''{where_site}
-                        GROUP BY site, LOWER(uploader)
-                        ORDER BY LOWER(uploader) ASC
-                        "
-                    ),
-                    site_params.clone(),
-                )?;
-                let has_liked_row = query_opt(
-                    conn,
-                    &format!(
-                        "SELECT 1 AS hit FROM videos WHERE LOWER(target_type) = 'liked'{where_site} LIMIT 1"
-                    ),
-                    site_params.clone(),
-                )?;
-                let quality_rows = query_all(
-                    conn,
-                    &format!(
-                        "
-                        SELECT DISTINCT quality FROM videos
-                        WHERE quality != ''{where_site}
-                        ORDER BY CAST(REPLACE(REPLACE(LOWER(quality), 'p', ''), 'k', '') AS INTEGER) DESC,
-                                 quality DESC
-                        "
-                    ),
-                    site_params.clone(),
-                )?;
-                let site_rows = query_all(
-                    conn,
-                    "SELECT DISTINCT site FROM videos WHERE site != '' ORDER BY site ASC",
-                    (),
-                )?;
-                let target_rows = query_all(conn, DISPLAY_MAP_SQL, ())?;
-                Ok((uploader_rows, has_liked_row, quality_rows, site_rows, target_rows))
-            })
-            .await?;
-        let display_map = build_display_map(target_rows);
+        let site_params: Vec<SqlValue> = if site_filter.is_empty() {
+            Vec::new()
+        } else {
+            vec![SqlValue::Text(site_filter.to_owned())]
+        };
+        let uploader_rows = query_all(
+            conn,
+            &format!(
+                "
+                SELECT COALESCE(MIN(CASE WHEN uploader != LOWER(uploader) THEN uploader END), MIN(uploader)) AS uploader,
+                       site,
+                       MAX(CASE WHEN uploader_display_name != '' THEN uploader_display_name ELSE '' END) AS video_display_name
+                FROM videos
+                WHERE uploader != ''{where_site}
+                GROUP BY site, LOWER(uploader)
+                ORDER BY LOWER(uploader) ASC
+                "
+            ),
+            site_params.clone(),
+        )?;
+        let has_liked_row = query_opt(
+            conn,
+            &format!(
+                "SELECT 1 AS hit FROM videos WHERE LOWER(target_type) = 'liked'{where_site} LIMIT 1"
+            ),
+            site_params.clone(),
+        )?;
+        let quality_rows = query_all(
+            conn,
+            &format!(
+                "
+                SELECT DISTINCT quality FROM videos
+                WHERE quality != ''{where_site}
+                ORDER BY CAST(REPLACE(REPLACE(LOWER(quality), 'p', ''), 'k', '') AS INTEGER) DESC,
+                         quality DESC
+                "
+            ),
+            site_params.clone(),
+        )?;
+        let site_rows = query_all(
+            conn,
+            "SELECT DISTINCT site FROM videos WHERE site != '' ORDER BY site ASC",
+            (),
+        )?;
         let mut video_display_map: HashMap<(String, String), String> = HashMap::new();
         let mut uploaders: Vec<String> = Vec::new();
         let mut seen_up: HashMap<String, usize> = HashMap::new();
@@ -1598,7 +1739,7 @@ impl Repository {
                 "xHamster Favorites".to_owned()
             } else {
                 let s_low = if !site_filter.is_empty() {
-                    site_filter.clone()
+                    site_filter.to_owned()
                 } else {
                     uploader_sites
                         .get(&low)
@@ -1638,6 +1779,79 @@ impl Repository {
         );
         result.insert("uploader_labels".to_owned(), Value::Object(uploader_labels));
         result.insert("qualities".to_owned(), Value::Array(qualities));
+        Ok(result)
+    }
+
+    fn stats_in(conn: &Connection, site_filter: &str) -> anyhow::Result<Map<String, Value>> {
+        let where_site = if site_filter.is_empty() {
+            ""
+        } else {
+            " WHERE site = ?"
+        };
+        let cutoff_7d = local_date_days_ago(7);
+        let mut params: Vec<SqlValue> = vec![SqlValue::Text(cutoff_7d)];
+        if !site_filter.is_empty() {
+            params.push(SqlValue::Text(site_filter.to_owned()));
+        }
+        let row = query_opt(
+            conn,
+            &format!(
+                "
+                SELECT
+                    COUNT(*) AS total,
+                    COALESCE(SUM(CASE WHEN status = 'uploaded' THEN 1 ELSE 0 END), 0) AS uploaded,
+                    COALESCE(SUM(CASE WHEN status = 'downloaded' THEN 1 ELSE 0 END), 0) AS downloaded,
+                    COALESCE(SUM(CASE WHEN status = 'baseline' THEN 1 ELSE 0 END), 0) AS baseline,
+                    COALESCE(SUM(CASE WHEN published_at != '' AND published_at >= ? THEN 1 ELSE 0 END), 0) AS published_7d,
+                    COALESCE(SUM(CASE WHEN {BASELINE_METADATA_FILTER} THEN 1 ELSE 0 END), 0) AS baseline_missing_metadata
+                FROM videos
+                {where_site}
+                "
+            ),
+            params,
+        )?;
+        let mut counts = Map::new();
+        for key in [
+            "total",
+            "uploaded",
+            "downloaded",
+            "baseline",
+            "published_7d",
+            "baseline_missing_metadata",
+        ] {
+            let value = row
+                .as_ref()
+                .map(|row| json_i64_field(row, key))
+                .unwrap_or(0);
+            counts.insert(key.to_owned(), Value::from(value));
+        }
+        Ok(counts)
+    }
+
+    pub async fn get_video_filter_facets(&self, site: &str) -> anyhow::Result<Map<String, Value>> {
+        let site_filter = if site.trim().is_empty() {
+            String::new()
+        } else {
+            normalize_site(site)
+        };
+        let version = self.db.video_meta_version();
+        {
+            let cache = self.facets_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_version, data)) = cache.get(&site_filter)
+                && *cached_version == version
+                && let Some(map) = data.as_object()
+            {
+                return Ok(map.clone());
+            }
+        }
+        let filter = site_filter.clone();
+        let result = self
+            .db
+            .with_read(move |conn| {
+                let names = build_display_map(query_all(conn, DISPLAY_MAP_SQL, ())?);
+                Self::facets_in(conn, &filter, &names)
+            })
+            .await?;
         let result_value = Value::Object(result.clone());
         if version == self.db.video_meta_version() {
             let mut cache = self.facets_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -1669,50 +1883,11 @@ impl Repository {
                 return Ok((counts.clone(), true));
             }
         }
-        let where_site = if site_filter.is_empty() {
-            ""
-        } else {
-            " WHERE site = ?"
-        };
-        let cutoff_7d = local_date_days_ago(7);
-        let mut params: Vec<SqlValue> = vec![SqlValue::Text(cutoff_7d)];
-        if !site_filter.is_empty() {
-            params.push(SqlValue::Text(site_filter.clone()));
-        }
-        let row = self
+        let filter = site_filter.clone();
+        let counts = self
             .db
-            .fetch_one(
-                &format!(
-                    "
-                    SELECT
-                        COUNT(*) AS total,
-                        COALESCE(SUM(CASE WHEN status = 'uploaded' THEN 1 ELSE 0 END), 0) AS uploaded,
-                        COALESCE(SUM(CASE WHEN status = 'downloaded' THEN 1 ELSE 0 END), 0) AS downloaded,
-                        COALESCE(SUM(CASE WHEN status = 'baseline' THEN 1 ELSE 0 END), 0) AS baseline,
-                        COALESCE(SUM(CASE WHEN published_at != '' AND published_at >= ? THEN 1 ELSE 0 END), 0) AS published_7d,
-                        COALESCE(SUM(CASE WHEN {BASELINE_METADATA_FILTER} THEN 1 ELSE 0 END), 0) AS baseline_missing_metadata
-                    FROM videos
-                    {where_site}
-                    "
-                ),
-                params,
-            )
+            .with_read(move |conn| Self::stats_in(conn, &filter))
             .await?;
-        let mut counts = Map::new();
-        for key in [
-            "total",
-            "uploaded",
-            "downloaded",
-            "baseline",
-            "published_7d",
-            "baseline_missing_metadata",
-        ] {
-            let value = row
-                .as_ref()
-                .map(|row| json_i64_field(row, key))
-                .unwrap_or(0);
-            counts.insert(key.to_owned(), Value::from(value));
-        }
         if version == self.db.video_meta_version() {
             let mut cache = self.stats_cache.lock().unwrap_or_else(|e| e.into_inner());
             if cache.len() >= 4 {
@@ -1730,5 +1905,58 @@ impl Repository {
 
     pub async fn get_video_stats_all(&self) -> anyhow::Result<Map<String, Value>> {
         self.get_video_stats("").await
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+    use crate::db::Database;
+
+    #[tokio::test]
+    async fn history_response_stays_consistent_during_wal_commits() {
+        let dir = std::env::temp_dir().join(format!("phdl-history-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::new(dir.join("test.db"));
+        db.connect().await.unwrap();
+        let repo = Repository::new(db.clone());
+        let writer = repo.clone();
+        let writes = tokio::spawn(async move {
+            for i in 0..60 {
+                let key = format!("video{i}");
+                let spec = VideoUpsert::new(&key)
+                    .with_status("downloaded")
+                    .with_uploader(format!("user{i}"));
+                writer.upsert_video(&key, &spec).await.unwrap();
+            }
+        });
+        let query = VideoQuery {
+            page: 1000,
+            page_size: 7,
+            clamp_page: true,
+            ..VideoQuery::default()
+        };
+        for _ in 0..80 {
+            let page = repo.history_page(query.clone(), true).await.unwrap();
+            assert_eq!(page.stats.unwrap()["total"], page.total);
+            let facets = page.facets.unwrap();
+            let uploaders = facets["uploaders"].as_array().unwrap();
+            assert_eq!(uploaders.len() as i64, page.total);
+            let expected = if page.total == 0 {
+                0
+            } else {
+                (page.total - 1) % 7 + 1
+            };
+            assert_eq!(page.items.len() as i64, expected);
+            assert!(
+                page.items
+                    .iter()
+                    .all(|item| uploaders.contains(&item["uploader"]))
+            );
+        }
+        writes.await.unwrap();
+        assert_eq!(repo.history_page(query, true).await.unwrap().total, 60);
+        db.close().await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -325,7 +325,7 @@ fn ph_list_html(model: &str, videos: &[(&str, &str)]) -> String {
 fn ph_video_html(vk: &str, title: &str, uploader: &str, media_url: &str, quality: &str) -> String {
     format!(
         r#"<html><head><title>{title} - Pornhub</title></head><body>
-            <div class="usernameBadgesWrapper"><a href="/model/{uploader}">{uploader}</a></div>
+            <div class="userInfo"><div class="usernameBadgesWrapper"><a href="/model/{uploader}">{uploader}</a></div></div>
             <script>
             var flashvars_12345 = {{
                 "video_title": "{title}",
@@ -1192,6 +1192,8 @@ async fn multi_remote_failover_cooldown_and_restore_queued_jobs() {
     assert!(state.tasks.get_remote_cooldowns_snapshot().is_empty());
 
     // Also verify enqueue_scheduled_job deduplicates per day
+    // Seed before enqueue so the worker cannot scan before the fixture exists.
+    state.tasks.stop().await;
     let sched1 = state
         .tasks
         .enqueue_scheduled_job("2026-12-18")
@@ -1227,6 +1229,7 @@ async fn multi_remote_failover_cooldown_and_restore_queued_jobs() {
         )
         .await
         .unwrap();
+    state.tasks.start();
     let sched_id = sched1.unwrap();
     let _ = wait_job_finished(&state.repo, sched_id, Duration::from_secs(10)).await;
     let ghost = state.repo.get_video("vk_ghost").await.unwrap().unwrap();
@@ -1366,4 +1369,535 @@ async fn all_remotes_exhausted_halts_and_preserves_local_file_plus_disk_wait_ret
     let _ = state.db.close().await;
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&script_dir);
+}
+
+async fn enqueue(state: &AppState, kind: &str, params: Value) -> i64 {
+    let job = state
+        .tasks
+        .enqueue_job(kind, kind, params.as_object().unwrap().clone(), "manual")
+        .await
+        .unwrap();
+    job["id"].as_i64().unwrap()
+}
+
+async fn offline_tasks(label: &str) -> (AppState, PathBuf) {
+    let (state, dir) = make_state(label, None).await;
+    let settings = json!({
+        "ph_cookie": "session_id=ok",
+        "min_file_size_bytes": 64,
+        "min_free_disk_gb": 0.0,
+        "max_concurrent_downloads": 1,
+        "max_concurrent_video_details": 6,
+        "max_retries_page_fetch": 0,
+        "retry_delay_base": 0.0,
+        "page_delay_min": 0.0,
+        "page_delay_max": 0.0,
+        "uploader_enabled": false,
+    });
+    state
+        .repo
+        .patch_settings(settings.as_object().unwrap())
+        .await
+        .unwrap();
+    state.set_parser_transport(Some(Arc::new(|req| {
+        Box::pin(async move {
+            let mut url = req.url;
+            let mut status_code = 200;
+            let text = if url.contains("/videos") {
+                url = url.replace("/model/old/", "/pornstar/canonical/");
+                ph_list_html(
+                    "canonical",
+                    &[
+                        ("vkpass1", "Keep"),
+                        ("vkblock1", "Keep blocked"),
+                        ("vklow1", "Keep low"),
+                        ("vkgone1", "Keep gone"),
+                        ("vkskip1", "Other"),
+                    ],
+                )
+            } else if let Some((_, key)) = url.split_once("viewkey=") {
+                let (title, quality) = match key {
+                    "vkblock1" => ("Keep blocked", "1080"),
+                    "vklow1" => ("Keep low", "720"),
+                    "vkskip1" => ("Other", "1080"),
+                    "vkgone1" => {
+                        status_code = 404;
+                        ("Keep gone", "1080")
+                    }
+                    _ => ("Keep", "1080"),
+                };
+                ph_video_html(
+                    key,
+                    title,
+                    "canonical",
+                    &format!("https://ev.phncdn.com/videos/202610/05/{key}.mp4"),
+                    quality,
+                )
+            } else {
+                ph_cookie_ok_html("tester")
+            };
+            Ok(RawHttpResponse {
+                status_code,
+                final_url: url,
+                text,
+                ..RawHttpResponse::default()
+            })
+        })
+    })));
+    (state, dir)
+}
+
+#[tokio::test]
+async fn full_prefetch_cancellation_releases_all_producers_and_runs_next_job() {
+    let (state, dir) = offline_tasks("cancel-full-prefetch").await;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let started = entered.clone();
+    state
+        .tasks
+        .set_download_override(Some(Arc::new(move |opts| {
+            let started = started.clone();
+            Box::pin(async move {
+                started.notify_one();
+                opts.cancel_event.unwrap().cancelled().await;
+                DownloadOutcome {
+                    cancelled: true,
+                    ..DownloadOutcome::default()
+                }
+            })
+        })));
+    let urls: Vec<_> = (0..24)
+        .map(|id| format!("https://www.pornhub.com/view_video.php?viewkey=vkqueue{id}"))
+        .collect();
+    let first = enqueue(&state, "manual_urls", json!({"urls": urls})).await;
+    let second = enqueue(&state, "check_updates", json!({})).await;
+    state.tasks.start();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        entered.notified().await;
+        loop {
+            let items = state.repo.list_job_items(first, None).await.unwrap();
+            // One being downloaded, four buffered, at least four waiting on send.
+            if items.iter().filter(|row| row["download_url"] != "").count() >= 9 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("prefetch queue did not saturate");
+    assert!(state.tasks.cancel_job(first).await.unwrap());
+    let done = wait_job_finished(&state.repo, second, Duration::from_secs(4)).await;
+    assert_eq!(done["status"], "completed");
+    let cancelled = state.repo.get_job(first).await.unwrap().unwrap();
+    assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(state.tasks.queued_count(), 0);
+    state.tasks.stop().await;
+    state.db.close().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn mismatched_mp4_is_neither_reused_nor_uploaded_or_forgotten() {
+    let (state, dir) = offline_tasks("wrong-copy").await;
+    let path = state.env.downloads_dir().join("replacement.mp4");
+    let bytes = valid_mp4_bytes(4096);
+    std::fs::write(&path, &bytes).unwrap();
+    let expected = 2 * bytes.len() as i64;
+    let spec = VideoUpsert::new("vkpass1")
+        .with_status("downloaded")
+        .with_quality("1080p")
+        .with_local_path(path.to_string_lossy())
+        .with_file_size(expected)
+        .with_upload_requested(Some(true));
+    state.repo.upsert_video("vkpass1", &spec).await.unwrap();
+    let small = state.env.downloads_dir().join("too-small.mp4");
+    std::fs::write(&small, [0; 16]).unwrap();
+    let too_small = VideoUpsert::new("vksmall")
+        .with_status("downloaded")
+        .with_local_path(small.to_string_lossy())
+        .with_file_size(16)
+        .with_upload_requested(Some(true));
+    state
+        .repo
+        .upsert_video("vksmall", &too_small)
+        .await
+        .unwrap();
+    let patch = json!({"uploader_enabled": true, "rclone_remote": "pikpak"});
+    state
+        .repo
+        .patch_settings(patch.as_object().unwrap())
+        .await
+        .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    state.tasks.set_download_override(Some(Arc::new(move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { DownloadOutcome::default() })
+    })));
+    let compensation = enqueue(&state, "auto_update", json!({"auto_upload": true})).await;
+    let manual = enqueue(
+        &state,
+        "manual_urls",
+        json!({
+            "urls": ["https://www.pornhub.com/view_video.php?viewkey=vkpass1"],
+            "auto_upload": true,
+        }),
+    )
+    .await;
+    state.tasks.start();
+    let done = wait_job_finished(&state.repo, manual, Duration::from_secs(8)).await;
+    let pending = state.repo.list_job_items(compensation, None).await.unwrap();
+    assert!(pending.is_empty());
+    assert_eq!(done["failed_items"], 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let row = state.repo.get_video("vkpass1").await.unwrap().unwrap();
+    assert_eq!(row["file_size"], expected);
+    assert_eq!(row["local_path"], path.to_string_lossy().as_ref());
+    assert_eq!(row["upload_requested"], 1);
+    assert_eq!(row["status"], "downloaded");
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+    let retained = state.repo.get_video("vksmall").await.unwrap().unwrap();
+    assert_eq!(retained["upload_requested"], 1);
+    assert_eq!(retained["local_path"], small.to_string_lossy().as_ref());
+    state.tasks.stop().await;
+    state.db.close().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn export_applies_detail_filters_deduplicates_and_counts_only_real_errors() {
+    let (state, dir) = offline_tasks("export-contract").await;
+    let events = state.events.subscribe();
+    let filters = json!({
+        "export_only": true, "quality": "1080p", "keywords": "keep",
+        "exclude_keywords": "blocked", "pages": "1", "target_type": "model",
+        "usernames": ["old", "other"]
+    });
+    let target = enqueue(&state, "manual_target", filters.clone()).await;
+    let mut options = filters;
+    options["urls"] = json!([
+        "https://www.pornhub.com/view_video.php?viewkey=vkpass1",
+        "https://www.pornhub.com/view_video.php?viewkey=vkblock1",
+        "https://www.pornhub.com/view_video.php?viewkey=vklow1",
+        "https://www.pornhub.com/view_video.php?viewkey=vkgone1",
+        "https://www.pornhub.com/view_video.php?viewkey=vkskip1",
+        "https://www.pornhub.com/view_video.php?viewkey=vkpass1&duplicate=1"
+    ]);
+    options["add_to_auto_track"] = json!(true);
+    let urls = enqueue(&state, "manual_urls", options).await;
+    state.tasks.start();
+    for job in [target, urls] {
+        let done = wait_job_finished(&state.repo, job, Duration::from_secs(10)).await;
+        assert_eq!(done["status"], "partial_failed", "{done:?}");
+        assert_eq!(done["done_items"], 1);
+        assert_eq!(done["total_items"], 2);
+        assert_eq!(done["failed_items"], 1);
+        assert_eq!(
+            done["export_text"],
+            "https://www.pornhub.com/view_video.php?viewkey=vkpass1\n"
+        );
+        assert!(
+            state
+                .repo
+                .list_job_items(job, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let targets = state.repo.list_targets().await.unwrap();
+    assert!(targets.iter().any(|t| t["username"] == "canonical"));
+    let packets: Vec<_> = std::iter::from_fn(|| events.try_pop()).collect();
+    assert!(packets.iter().any(|p| {
+        p["type"] == "job_scan"
+            && p["data"]["mode"] == "pages"
+            && p["data"]["current_target"] == "canonical"
+            && p["data"]["total_targets"] == 2
+    }));
+    assert!(!state.events.scan_status_snapshot().contains_key(&target));
+    state.tasks.stop().await;
+    state.db.close().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn storage_failures_roll_back_readback_and_block_successors_until_recovered() {
+    let (state, dir) = make_state("queue-faults", None).await;
+    state
+        .db
+        .execute(
+            "CREATE TRIGGER lose_readback AFTER INSERT ON jobs BEGIN
+           INSERT INTO settings(key,value_json,updated_at) VALUES ('readback_marker','1','now');
+           DELETE FROM jobs WHERE id = NEW.id;
+         END",
+            (),
+        )
+        .await
+        .unwrap();
+    let result = state
+        .tasks
+        .enqueue_job("check_updates", "fault", Map::new(), "manual")
+        .await;
+    assert!(result.is_err());
+    let marker = state
+        .db
+        .fetch_one("SELECT 1 FROM settings WHERE key='readback_marker'", ())
+        .await
+        .unwrap();
+    assert!(marker.is_none());
+    assert_eq!(state.tasks.queued_count(), 0);
+    state
+        .db
+        .execute("DROP TRIGGER lose_readback", ())
+        .await
+        .unwrap();
+    let first = enqueue(&state, "check_updates", json!({})).await;
+    let second = enqueue(&state, "check_updates", json!({})).await;
+    state
+        .db
+        .execute(
+            "CREATE TRIGGER reject_finish BEFORE UPDATE OF status ON jobs
+         WHEN NEW.status IN ('completed','failed','partial_failed','cancelled')
+         BEGIN SELECT RAISE(ABORT,'injected terminal failure'); END",
+            (),
+        )
+        .await
+        .unwrap();
+    state.tasks.start();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while state.tasks.worker_healthy() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(state.tasks.current_job_id(), Some(first));
+    let queued = state.repo.get_job(second).await.unwrap().unwrap();
+    assert_eq!(queued["status"], "queued");
+    state
+        .db
+        .execute("DROP TRIGGER reject_finish", ())
+        .await
+        .unwrap();
+    let next = wait_job_finished(&state.repo, second, Duration::from_secs(6)).await;
+    assert_eq!(next["status"], "completed");
+    let cancelled = state.repo.get_job(first).await.unwrap().unwrap();
+    assert_eq!(cancelled["status"], "cancelled");
+    assert!(state.tasks.worker_healthy());
+    state.tasks.stop().await;
+    let partial = state.env.temp_dir().join("Clip [vk4001].mp4.tmp");
+    std::fs::write(&partial, [0xaa; 512]).unwrap();
+    state.db.close().await.unwrap();
+    assert!(state.tasks.clear_idle_temp_files().await.is_err());
+    assert!(partial.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn failed_baseline_page_rolls_back_and_retry_keeps_canonical_identity() {
+    let (state, dir) = offline_tasks("baseline-fault").await;
+    let target = state
+        .repo
+        .upsert_target(&TargetUpsert::new("old").with_init_baseline(true))
+        .await
+        .unwrap();
+    let id = target["id"].as_i64().unwrap();
+    state
+        .db
+        .execute(
+            "CREATE TRIGGER reject_page BEFORE INSERT ON videos WHEN NEW.viewkey='vkblock1'
+         BEGIN SELECT RAISE(ABORT,'injected baseline failure'); END",
+            (),
+        )
+        .await
+        .unwrap();
+    let events = state.events.subscribe();
+    let params = json!({"target_id": id, "pages": "1"});
+    let first = enqueue(&state, "baseline_sync", params.clone()).await;
+    state.tasks.start();
+    let done = wait_job_finished(&state.repo, first, Duration::from_secs(8)).await;
+    assert_eq!(done["status"], "failed", "{done:?}");
+    assert_eq!(done["done_items"], 0);
+    assert!(state.repo.get_video("vkpass1").await.unwrap().is_none());
+    let row = state.repo.get_target(id).await.unwrap().unwrap();
+    assert_eq!(row["baseline_pending"], json!(true));
+    assert_eq!(row["username"], "canonical");
+    assert_eq!(row["target_type"], "pornstar");
+    state
+        .db
+        .execute("DROP TRIGGER reject_page", ())
+        .await
+        .unwrap();
+    let retry = enqueue(&state, "baseline_sync", params).await;
+    let done = wait_job_finished(&state.repo, retry, Duration::from_secs(8)).await;
+    assert_eq!(done["status"], "completed", "{done:?}");
+    assert_eq!(done["done_items"], 5);
+    let video = state.repo.get_video("vkpass1").await.unwrap().unwrap();
+    assert_eq!(video["uploader"], "canonical");
+    assert_eq!(video["target_type"], "pornstar");
+    let row = state.repo.get_target(id).await.unwrap().unwrap();
+    assert_eq!(row["baseline_pending"], json!(false));
+    assert!(std::iter::from_fn(|| events.try_pop()).any(|p| {
+        p["type"] == "job_scan" && p["data"]["mode"] == "baseline" && p["data"]["found_videos"] == 5
+    }));
+    state.tasks.stop().await;
+    state.db.close().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn failed_download_item_transition_rolls_back_ledger_and_preserves_file() {
+    let (state, dir) = offline_tasks("ledger-fault").await;
+    state
+        .db
+        .execute(
+            "CREATE TRIGGER reject_download BEFORE UPDATE OF status ON job_items
+         WHEN NEW.status='downloaded' BEGIN SELECT RAISE(ABORT,'injected item failure'); END",
+            (),
+        )
+        .await
+        .unwrap();
+    let path = state.env.downloads_dir().join("retained.mp4");
+    let output = path.clone();
+    state.tasks.set_download_override(Some(Arc::new(move |_| {
+        let path = output.clone();
+        Box::pin(async move {
+            let bytes = valid_mp4_bytes(4096);
+            std::fs::write(&path, &bytes).unwrap();
+            DownloadOutcome {
+                success: true,
+                file_size: bytes.len() as u64,
+                local_path: Some(path),
+                ..DownloadOutcome::default()
+            }
+        })
+    })));
+    let job = enqueue(
+        &state,
+        "manual_urls",
+        json!({
+            "urls": ["https://www.pornhub.com/view_video.php?viewkey=vkpass1"]
+        }),
+    )
+    .await;
+    state.tasks.start();
+    let done = wait_job_finished(&state.repo, job, Duration::from_secs(8)).await;
+    assert_eq!(done["status"], "partial_failed");
+    assert_eq!(done["done_items"], 0);
+    assert_eq!(done["failed_items"], 1);
+    assert!(state.repo.get_video("vkpass1").await.unwrap().is_none());
+    assert!(path.exists());
+
+    state
+        .db
+        .execute("DROP TRIGGER reject_download", ())
+        .await
+        .unwrap();
+    state
+        .db
+        .execute(
+            "CREATE TRIGGER reject_video BEFORE INSERT ON videos
+             BEGIN SELECT RAISE(ABORT,'injected video failure'); END",
+            (),
+        )
+        .await
+        .unwrap();
+    let second = enqueue(
+        &state,
+        "manual_urls",
+        json!({"urls": ["https://www.pornhub.com/view_video.php?viewkey=vkpass1"]}),
+    )
+    .await;
+    let done = wait_job_finished(&state.repo, second, Duration::from_secs(8)).await;
+    assert_eq!(done["status"], "partial_failed");
+    assert_eq!(done["done_items"], 0);
+    assert_eq!(done["failed_items"], 1);
+    assert!(state.repo.get_video("vkpass1").await.unwrap().is_none());
+    assert!(path.exists());
+    state.tasks.stop().await;
+    state.db.close().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn dropped_enqueue_request_cannot_orphan_a_committed_job() {
+    let (state, dir) = make_state("detached-enqueue", None).await;
+    let db = state.db.clone();
+    let (ready, started) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let writer = tokio::spawn(async move {
+        db.with_write_tx(move |_| {
+            ready.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+    });
+    started.await.unwrap();
+    {
+        let request = state
+            .tasks
+            .enqueue_job("check_updates", "detached", Map::new(), "manual");
+        tokio::pin!(request);
+        assert!(futures_util::poll!(&mut request).is_pending());
+    }
+    release.send(()).unwrap();
+    writer.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while state.tasks.queued_count() != 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let ids = state.repo.list_queued_job_ids().await.unwrap();
+    assert_eq!(ids.len(), 1);
+    state.tasks.start();
+    let done = wait_job_finished(&state.repo, ids[0], Duration::from_secs(5)).await;
+    assert_eq!(done["status"], "completed");
+    state.tasks.stop().await;
+    state.db.close().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn local_copy_requires_an_independent_item_or_ledger_size() {
+    use phdl_backend::engine::task_manager::helpers::{
+        LocalFileError, existing_local_file, expected_file_size,
+    };
+
+    let dir = unique_dir("local-size");
+    let file = dir.join("test.mp4");
+    let path = file.to_str().unwrap();
+    let media = valid_mp4_bytes(2048);
+    let size = media.len() as u64;
+    let ledger = json!({"file_size": size});
+    let item = json!({"bytes_total": size + 1});
+    let expected = expected_file_size(item.as_object(), ledger.as_object());
+    assert_eq!(expected, Some(size + 1));
+    assert_eq!(
+        existing_local_file(path, &dir, 64, expected),
+        Err(LocalFileError::Missing)
+    );
+    std::fs::write(&file, media).unwrap();
+    assert_eq!(
+        existing_local_file(path, &dir, 64, expected),
+        Err(LocalFileError::SizeMismatch)
+    );
+    let fallback = expected_file_size(json!({"bytes_total": 0}).as_object(), ledger.as_object());
+    assert_eq!(fallback, Some(size));
+    assert_eq!(
+        existing_local_file(path, &dir, 64, fallback).unwrap().1,
+        size
+    );
+    assert_eq!(
+        existing_local_file(path, &dir, size + 1, fallback),
+        Err(LocalFileError::TooSmall)
+    );
+    std::fs::write(&file, vec![0; size as usize]).unwrap();
+    assert_eq!(
+        existing_local_file(path, &dir, 64, fallback),
+        Err(LocalFileError::Invalid)
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }

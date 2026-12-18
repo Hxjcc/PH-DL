@@ -53,13 +53,13 @@ fn least_factor(n: u128) -> Result<u128, String> {
     if n <= 1 {
         return Ok(n);
     }
-    if n % 2 == 0 {
+    if n.is_multiple_of(2) {
         return Ok(2);
     }
-    if n % 3 == 0 {
+    if n.is_multiple_of(3) {
         return Ok(3);
     }
-    if n % 5 == 0 {
+    if n.is_multiple_of(5) {
         return Ok(5);
     }
     for step in 0..MAX_FACTOR_STEPS {
@@ -68,7 +68,7 @@ fn least_factor(n: u128) -> Result<u128, String> {
             return Ok(n);
         }
         for d in [0u128, 4, 6, 10, 12, 16, 22, 24] {
-            if n % (i + d) == 0 {
+            if n.is_multiple_of(i + d) {
                 return Ok(i + d);
             }
         }

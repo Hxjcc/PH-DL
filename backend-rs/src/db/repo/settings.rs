@@ -100,22 +100,24 @@ fn save_runtime_settings_in(conn: &Connection, settings: &RuntimeSettings) -> an
     Ok(())
 }
 
-fn scheduler_last_run_date_in(conn: &Connection) -> Option<String> {
-    let row = query_opt(
+fn scheduler_last_run_date_in(conn: &Connection) -> anyhow::Result<Option<String>> {
+    let Some(row) = query_opt(
         conn,
         "SELECT value_json FROM settings WHERE key = ?",
         ("scheduler_state",),
-    )
-    .ok()
-    .flatten()?;
-    let raw = row.get("value_json").and_then(Value::as_str)?;
-    let parsed: Value = serde_json::from_str(raw).ok()?;
-    let value = parsed.as_object()?.get("last_run_date")?;
-    if json_truthy(value) {
-        Some(python_str_value(value))
-    } else {
-        None
-    }
+    )?
+    else {
+        return Ok(None);
+    };
+    let raw = row
+        .get("value_json")
+        .and_then(Value::as_str)
+        .unwrap_or("null");
+    let parsed: Value = serde_json::from_str(raw)?;
+    Ok(parsed
+        .get("last_run_date")
+        .filter(|value| json_truthy(value))
+        .map(python_str_value))
 }
 
 fn cookie_field<'a>(settings: &'a RuntimeSettings, prefix: &str, suffix: &str) -> Option<&'a str> {
@@ -367,7 +369,7 @@ impl Repository {
         Ok(())
     }
 
-    pub(crate) fn scheduler_last_run_date_in(conn: &Connection) -> Option<String> {
+    pub(crate) fn scheduler_last_run_date_in(conn: &Connection) -> anyhow::Result<Option<String>> {
         scheduler_last_run_date_in(conn)
     }
 

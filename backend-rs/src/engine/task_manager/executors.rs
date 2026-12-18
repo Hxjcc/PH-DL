@@ -8,6 +8,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use serde_json::{Map, Value, json};
 use tokio::sync::Semaphore;
 
@@ -17,17 +18,19 @@ use crate::db::repo::{
 };
 use crate::parsers::client::TaskHttpContext;
 use crate::parsers::pornhub::list_scanner::{
-    ListedVideo, OnCanonicalTargetCallback, OnErrorCallback, OnPageCallback, OnProfileCallback,
-    OnSubscribeActionCallback, ScanListOptions, build_target_list_url, scan_list_pages,
+    ListedVideo, OnCanonicalTargetCallback, OnErrorCallback, OnPageCallback,
+    OnPageProgressCallback, OnProfileCallback, OnSubscribeActionCallback, ScanListOptions,
+    build_target_list_url, scan_list_pages,
 };
 use crate::parsers::pornhub::target::{SubscribeAction, resolve_target_type};
 use crate::parsers::pornhub::video::{
-    DetailFetchOptions, VideoDetail, collect_video_urls, extract_viewkey_from_url,
-    fetch_video_details_batch, safe_video_page_url,
+    DetailFetchOptions, VideoDetail, build_video_page_url, collect_video_urls,
+    extract_viewkey_from_url, fetch_single_video_detail, fetch_video_details_batch,
+    safe_video_page_url,
 };
 use crate::parsers::xhamster::profile::{XhFirstPages, resolve_xhamster_target_with_profile};
 use crate::parsers::xhamster::url::{
-    build_xhamster_short_page_url, detect_site_from_url, is_xhamster_url,
+    build_xhamster_short_page_url, detect_site_from_url, is_xhamster_short_url, is_xhamster_url,
 };
 use crate::services::downloader::{ProbeDownloadOptions, probe_download_size};
 use crate::services::filename::normalized_quality;
@@ -36,13 +39,302 @@ use crate::services::notifier::{build_auto_update_report, send_serverchan};
 
 use super::TaskManager;
 use super::helpers::{
-    PendingParseSpec, effective_auto_upload, existing_local_file, format_export_lines, item_key,
-    item_site, json_bool, json_i64, json_str, parse_string_list, quality_set, retry_checkpoint,
-    split_csv_set, target_folder_name,
+    LocalFileError, PendingParseSpec, effective_auto_upload, existing_local_file,
+    expected_file_size, format_export_lines, item_key, item_site, json_bool, json_i64, json_str,
+    parse_string_list, quality_set, retry_checkpoint, split_csv_set, target_folder_name,
 };
 use super::pipeline::{OnDetailParsedCallback, PipelineOptions};
 
+type ScanIdentity = Arc<Mutex<(String, String)>>;
+type ResumeItems = (
+    Vec<i64>,
+    HashMap<i64, PendingParseSpec>,
+    HashMap<i64, Option<BTreeSet<String>>>,
+);
+
+#[derive(Default)]
+struct ResumeQualities {
+    explicit: bool,
+    default: Option<BTreeSet<String>>,
+    by_target: HashMap<(String, String, String), BTreeSet<String>>,
+    by_user: HashMap<(String, String), BTreeSet<String>>,
+}
+
+impl ResumeQualities {
+    async fn load(
+        mgr: &TaskManager,
+        params: &Map<String, Value>,
+        settings: &RuntimeSettings,
+    ) -> anyhow::Result<Self> {
+        let mut result = Self {
+            explicit: params.get("quality").is_some_and(|value| !value.is_null()),
+            default: TaskManager::resolve_requested_qualities(params, settings),
+            ..Self::default()
+        };
+        if result.explicit {
+            return Ok(result);
+        }
+        for target in mgr.repo().list_targets().await? {
+            let Some(q) = quality_set(Some(json_str(&target, "preferred_quality"))) else {
+                continue;
+            };
+            let site = normalize_site(json_str(&target, "site"));
+            let user = json_str(&target, "username").trim().to_lowercase();
+            let kind = json_str(&target, "target_type").trim().to_lowercase();
+            if kind == "liked" || (site == "xhamster" && kind == "favorites") {
+                for name in [format!("my_{kind}"), "_currentuser_".to_owned()] {
+                    result
+                        .by_target
+                        .insert((site.clone(), name, kind.clone()), q.clone());
+                }
+            } else if kind != "favorites" {
+                result
+                    .by_user
+                    .entry((site.clone(), user.clone()))
+                    .or_insert_with(|| q.clone());
+            }
+            result.by_target.insert((site, user, kind), q);
+        }
+        Ok(result)
+    }
+
+    fn resolve(
+        &self,
+        site: &str,
+        user: &str,
+        kind: &str,
+        previous: &str,
+        verified: bool,
+    ) -> Option<BTreeSet<String>> {
+        let prior = normalized_quality(previous);
+        if verified && !prior.is_empty() {
+            return Some(BTreeSet::from([prior]));
+        }
+        if self.explicit {
+            return self.default.clone();
+        }
+        let user = user.trim().to_lowercase();
+        let kind = kind.trim().to_lowercase();
+        let fallback = if matches!(kind.as_str(), "liked" | "favorites") {
+            None
+        } else {
+            self.by_user.get(&(site.to_owned(), user.clone()))
+        };
+        self.by_target
+            .get(&(site.to_owned(), user, kind))
+            .or(fallback)
+            .cloned()
+            .or_else(|| self.default.clone())
+            .or_else(|| quality_set(Some(&prior)))
+    }
+}
+
+#[derive(Default)]
+struct ExportResults {
+    urls: Vec<String>,
+    seen: HashSet<String>,
+    failures: HashMap<String, (usize, String)>,
+}
+
+impl ExportResults {
+    fn record(&mut self, detail: &VideoDetail) {
+        if detail.filtered_out || detail.error.as_deref() == Some("操作已取消") {
+            return;
+        }
+        let key = item_key(&detail.viewkey, &detail.page_url);
+        if self.seen.contains(&key) {
+            return;
+        }
+        if detail.error.is_some()
+            || detail.viewkey.is_empty()
+            || detail
+                .download_url
+                .as_deref()
+                .is_none_or(|url| url.trim().is_empty())
+        {
+            let order = self.failures.len() + self.seen.len();
+            self.failures.entry(key).or_insert_with(|| {
+                let reason = detail
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "缺少视频或媒体信息".to_owned());
+                (order, reason)
+            });
+            return;
+        }
+        self.failures.remove(&key);
+        self.seen.insert(key);
+        let site = detect_site_from_url(Some(if detail.page_url.is_empty() {
+            &detail.referer_url
+        } else {
+            &detail.page_url
+        }));
+        let url = if is_xhamster_short_url(Some(&detail.page_url)) {
+            safe_video_page_url(Some(&detail.page_url), site, &detail.viewkey)
+        } else {
+            build_video_page_url(site, &detail.viewkey)
+        };
+        self.urls.push(url);
+    }
+}
+
+fn check_notification(
+    notes: &[String],
+    checked: usize,
+    errors: usize,
+    notify_if_empty: bool,
+) -> Option<(&'static str, String)> {
+    if !notes.is_empty() {
+        return Some(("PH-DL 更新检查汇总", notes.join("\n\n---\n\n")));
+    }
+    (checked > 0 && errors == 0 && notify_if_empty).then(|| {
+        (
+            "PH-DL 更新检查：无新内容",
+            format!("本次共检查 {checked} 个目标，均无更新。"),
+        )
+    })
+}
+
 impl TaskManager {
+    fn scan_progress(
+        &self,
+        job_id: i64,
+        identity: &ScanIdentity,
+        position: Option<(usize, usize)>,
+        prior: i64,
+    ) -> OnPageProgressCallback {
+        let events = self.events().clone();
+        let identity = identity.clone();
+        let callback: OnPageProgressCallback = Arc::new(move |page, _, found| {
+            let current = identity.lock().unwrap_or_else(|p| p.into_inner()).0.clone();
+            let mut status = Map::from_iter([
+                ("current_target".to_owned(), json!(current)),
+                ("page".to_owned(), json!(page)),
+                ("found_videos".to_owned(), json!(prior + found)),
+            ]);
+            if let Some((index, total)) = position {
+                status.insert("mode".to_owned(), json!("pages"));
+                status.insert("target_index".to_owned(), json!(index));
+                status.insert("total_targets".to_owned(), json!(total));
+            } else {
+                status.insert("mode".to_owned(), json!("baseline"));
+            }
+            events.emit_scan_status(job_id, &status);
+        });
+        callback(1, 0, 0);
+        callback
+    }
+
+    fn scan_canonical_target(
+        &self,
+        identity: &ScanIdentity,
+        target_id: Option<i64>,
+        errors: &Arc<Mutex<Vec<String>>>,
+    ) -> OnCanonicalTargetCallback {
+        let mgr = self.clone();
+        let identity = identity.clone();
+        let errors = errors.clone();
+        Arc::new(move |kind, user| {
+            let mgr = mgr.clone();
+            let errors = errors.clone();
+            let identity = identity.clone();
+            Box::pin(async move {
+                if let Some(id) = target_id {
+                    let patch = Map::from_iter([
+                        ("username".to_owned(), json!(user)),
+                        ("target_type".to_owned(), json!(kind)),
+                    ]);
+                    match mgr.repo().update_target(id, &patch).await {
+                        Ok(Some(_)) => {
+                            mgr.events().broadcast("targets_changed", json!({}));
+                            mgr.events().broadcast("overview_changed", json!({}));
+                        }
+                        result => {
+                            let message = match result {
+                                Err(err) => format!("更新规范目标失败: {err}"),
+                                _ => "监控目标已不存在".to_owned(),
+                            };
+                            errors
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .push(message);
+                        }
+                    }
+                }
+                *identity.lock().unwrap_or_else(|p| p.into_inner()) = (user, kind);
+            })
+        })
+    }
+
+    async fn export_candidates(
+        &self,
+        ctx: &Arc<TaskHttpContext>,
+        settings: &RuntimeSettings,
+        urls: Vec<String>,
+        options: DetailFetchOptions,
+        linkage: Option<OnDetailParsedCallback>,
+        results: &mut ExportResults,
+    ) {
+        let xh_ctx = self.current_xh_ctx();
+        let requests =
+            urls.into_iter().enumerate().map(|(index, url)| {
+                let site_ctx = self.ctx_for_site(ctx, &xh_ctx, detect_site_from_url(Some(&url)));
+                let mut opts = options.clone();
+                opts.item_num = index as i64 + 1;
+                async move {
+                    fetch_single_video_detail(&site_ctx, &url, &settings.selectors, &opts).await
+                }
+            });
+        let mut details = futures_util::stream::iter(requests)
+            .buffered(settings.max_concurrent_video_details.max(1) as usize);
+        while let Some(detail) = details.next().await {
+            if ctx.is_cancelled() {
+                break;
+            }
+            results.record(&detail);
+            if let Some(callback) = &linkage
+                && (detail.error.is_none() || detail.filtered_out)
+            {
+                callback(detail).await;
+            }
+        }
+    }
+
+    async fn save_export(
+        &self,
+        job_id: i64,
+        results: ExportResults,
+        scan_errors: &[String],
+    ) -> anyhow::Result<()> {
+        let text = format_export_lines(&results.urls);
+        let done = text.lines().count();
+        let failed = results.failures.len();
+        let mut errors = Vec::new();
+        if let Some(msg) = scan_errors.first() {
+            errors.push(format!("扫描未完成：{msg}"));
+        }
+        if let Some((_, reason)) = results.failures.values().min_by_key(|(order, _)| *order) {
+            errors.push(format!("{failed} 条解析失败：{reason}"));
+        }
+        let fields = Map::from_iter([
+            ("export_text".to_owned(), json!(text)),
+            ("total_items".to_owned(), json!(done + failed)),
+            ("done_items".to_owned(), json!(done)),
+            ("failed_items".to_owned(), json!(failed)),
+            ("error_message".to_owned(), json!(errors.join("；"))),
+        ]);
+        if let Some(updated) = self.repo().update_job(job_id, &fields).await? {
+            self.events()
+                .broadcast("job_updated", Value::Object(updated));
+        }
+        self.events().emit_log(
+            "INFO",
+            &format!("已导出 {done} 条链接，{failed} 条解析失败。"),
+            Some(job_id),
+        );
+        Ok(())
+    }
+
     fn ctx_for_site<'a>(
         &self,
         ph_ctx: &'a Arc<TaskHttpContext>,
@@ -178,11 +470,7 @@ impl TaskManager {
         items: &[Map<String, Value>],
         params: &Map<String, Value>,
         settings: &RuntimeSettings,
-    ) -> (
-        Vec<i64>,
-        HashMap<i64, PendingParseSpec>,
-        HashMap<i64, Option<BTreeSet<String>>>,
-    ) {
+    ) -> anyhow::Result<ResumeItems> {
         let mut item_ids = Vec::new();
         let mut parse_specs = HashMap::new();
         let mut item_qualities: HashMap<i64, Option<BTreeSet<String>>> = HashMap::new();
@@ -195,7 +483,22 @@ impl TaskManager {
                 .get("group_by_uploader")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-        let default_requested = Self::resolve_requested_qualities(params, settings);
+        if items.is_empty() {
+            return Ok((item_ids, parse_specs, item_qualities));
+        }
+        let qualities = ResumeQualities::load(self, params, settings).await?;
+        let keys = items
+            .iter()
+            .filter(|row| !json_str(row, "local_path").is_empty())
+            .map(|row| json_str(row, "viewkey").to_owned())
+            .collect::<Vec<_>>();
+        let ledgers: HashMap<_, _> = self
+            .repo()
+            .get_videos_by_viewkeys(keys)
+            .await?
+            .into_iter()
+            .map(|row| (json_str(&row, "viewkey").to_owned(), row))
+            .collect();
         let temp_root = self.env().temp_dir();
         let downloads_root = self.env().downloads_dir();
         let min_size = settings.min_file_size_bytes.max(0) as u64;
@@ -232,8 +535,9 @@ impl TaskManager {
             let has_local = if !local_path.is_empty() {
                 let lp = local_path.clone();
                 let dr = downloads_root.clone();
+                let expected = expected_file_size(Some(item), ledgers.get(&viewkey));
                 tokio::task::spawn_blocking(move || {
-                    existing_local_file(&lp, &dr, min_size).is_some()
+                    existing_local_file(&lp, &dr, min_size, expected).is_ok()
                 })
                 .await
                 .unwrap_or(false)
@@ -241,18 +545,18 @@ impl TaskManager {
                 false
             };
 
-            let item_quality = normalized_quality(if !cp_quality.is_empty() {
-                &cp_quality
-            } else {
+            let previous = if cp_quality.is_empty() {
                 json_str(item, "quality")
-            });
-            let requested = if !verified_temp.is_empty() && !item_quality.is_empty() {
-                let mut set = BTreeSet::new();
-                set.insert(item_quality);
-                Some(set)
             } else {
-                default_requested.clone()
+                &cp_quality
             };
+            let requested = qualities.resolve(
+                &site,
+                &uploader,
+                &target_type,
+                previous,
+                !verified_temp.is_empty() && !cp_quality.is_empty(),
+            );
             item_qualities.insert(iid, requested);
             item_ids.push(iid);
 
@@ -280,7 +584,7 @@ impl TaskManager {
                 }
             }
         }
-        (item_ids, parse_specs, item_qualities)
+        Ok((item_ids, parse_specs, item_qualities))
     }
 
     fn url_creator_linkage_handler(
@@ -423,11 +727,13 @@ impl TaskManager {
 
         let mut all_item_ids: Vec<i64> = Vec::new();
         let mut parse_specs: HashMap<i64, PendingParseSpec> = HashMap::new();
-        let mut export_urls: Vec<String> = Vec::new();
+        let mut exports = ExportResults::default();
+        let mut prior_found = 0;
+        let total_targets = usernames.len();
         let mut uploader_display_names: HashMap<String, String> = HashMap::new();
         let mut scan_errors: Vec<String> = Vec::new();
 
-        for raw_user in usernames {
+        for (target_index, raw_user) in usernames.into_iter().enumerate() {
             if cancel.is_cancelled() {
                 break;
             }
@@ -489,27 +795,13 @@ impl TaskManager {
             } else {
                 uname.clone()
             };
-            if !resolved_display.is_empty() {
-                uploader_display_names.insert(default_uploader.clone(), resolved_display.clone());
-                let _ = self
-                    .repo()
-                    .update_target_profile_by_username(
-                        &uname,
-                        &utype,
-                        &resolved_avatar,
-                        &resolved_display,
-                        &site,
-                    )
-                    .await;
-                let _ = self
-                    .repo()
-                    .update_videos_uploader_display_name(
-                        &site,
-                        &default_uploader,
-                        &resolved_display,
-                    )
-                    .await;
-            }
+            let identity = Arc::new(Mutex::new((default_uploader.clone(), utype.clone())));
+            let progress = self.scan_progress(
+                job_id,
+                &identity,
+                Some((target_index + 1, total_targets)),
+                prior_found,
+            );
 
             let list_url = build_target_list_url(
                 if uname == "_currentUser_" {
@@ -536,50 +828,16 @@ impl TaskManager {
             let target_errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
 
             let on_profile: OnProfileCallback = {
-                let mgr = self.clone();
-                let uname_c = uname.clone();
-                let utype_c = utype.clone();
-                let site_c = site.clone();
-                let def_up = default_uploader.clone();
                 let profile_slot = profile_slot.clone();
-                Arc::new(move |avatar: String, display_name: String| {
-                    let mgr = mgr.clone();
-                    let uname_c = uname_c.clone();
-                    let utype_c = utype_c.clone();
-                    let site_c = site_c.clone();
-                    let def_up = def_up.clone();
+                Arc::new(move |avatar, display_name| {
                     let profile_slot = profile_slot.clone();
                     Box::pin(async move {
-                        {
-                            let mut guard = profile_slot.lock().unwrap_or_else(|p| p.into_inner());
-                            if !avatar.is_empty() {
-                                guard.0 = avatar.clone();
-                            }
-                            if !display_name.is_empty() {
-                                guard.1 = display_name.clone();
-                            }
+                        let mut guard = profile_slot.lock().unwrap_or_else(|p| p.into_inner());
+                        if !avatar.is_empty() {
+                            guard.0 = avatar;
                         }
-                        if !is_self_col {
-                            let _ = mgr
-                                .repo()
-                                .update_target_profile_by_username(
-                                    &uname_c,
-                                    &utype_c,
-                                    &avatar,
-                                    &display_name,
-                                    &site_c,
-                                )
-                                .await;
-                            if !display_name.is_empty() {
-                                let _ = mgr
-                                    .repo()
-                                    .update_videos_uploader_display_name(
-                                        &site_c,
-                                        &def_up,
-                                        &display_name,
-                                    )
-                                    .await;
-                            }
+                        if !display_name.is_empty() {
+                            guard.1 = display_name;
                         }
                     })
                 })
@@ -619,6 +877,9 @@ impl TaskManager {
                 profile_username: (!is_self_col).then_some(uname.clone()),
                 on_profile: Some(on_profile),
                 on_subscribe_action: on_subscribe,
+                on_canonical_target: (!is_self_col)
+                    .then(|| self.scan_canonical_target(&identity, None, &target_errors)),
+                on_page_progress: Some(progress),
                 on_error: Some(on_error),
                 include_bound_user: !shorts_only,
                 include_shorts: true,
@@ -632,10 +893,34 @@ impl TaskManager {
                 break;
             }
 
+            prior_found += listed.len() as i64;
+            let (default_uploader, utype) =
+                identity.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            let uname = if is_self_col {
+                uname
+            } else {
+                default_uploader.clone()
+            };
             let (final_avatar, final_display) = profile_slot
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .clone();
+            if !is_self_col && (!final_avatar.is_empty() || !final_display.is_empty()) {
+                self.repo()
+                    .update_target_profile_by_username(
+                        &uname,
+                        &utype,
+                        &final_avatar,
+                        &final_display,
+                        &site,
+                    )
+                    .await?;
+                if !final_display.is_empty() {
+                    self.repo()
+                        .update_videos_uploader_display_name(&site, &uname, &final_display)
+                        .await?;
+                }
+            }
             if !final_display.is_empty() {
                 uploader_display_names.insert(default_uploader.clone(), final_display.clone());
             }
@@ -658,7 +943,10 @@ impl TaskManager {
                     .clone();
                 let (action_opt, ref_url) = match captured {
                     Some((a, r)) => (Some(a), r),
-                    None => (None, list_url.clone()),
+                    None => (
+                        None,
+                        build_target_list_url(Some(&uname), &utype, &site, shorts_only),
+                    ),
                 };
                 let _ = self
                     .auto_subscribe_creator(
@@ -681,9 +969,24 @@ impl TaskManager {
             scan_errors.extend(t_errs);
 
             if export_only {
-                for lv in &listed {
-                    export_urls.push(lv.url.clone());
-                }
+                let options = DetailFetchOptions {
+                    preferred_qualities: preferred_qualities.clone(),
+                    include_keywords: include_keywords.clone(),
+                    exclude_keywords: exclude_keywords.clone(),
+                    uploader_hint: Some((default_uploader, utype)),
+                    xh_preferred_codec: settings.xh_preferred_codec.clone(),
+                    timeout: Some(settings.request_timeout),
+                    ..DetailFetchOptions::default()
+                };
+                self.export_candidates(
+                    ctx,
+                    settings,
+                    listed.into_iter().map(|video| video.url).collect(),
+                    options,
+                    None,
+                    &mut exports,
+                )
+                .await;
                 continue;
             }
 
@@ -749,34 +1052,9 @@ impl TaskManager {
             return Ok(());
         }
 
+        self.events().clear_scan_status(job_id);
         if export_only {
-            let export_text = format_export_lines(&export_urls);
-            let mut fields = Map::new();
-            fields.insert("export_text".to_owned(), Value::String(export_text));
-            fields.insert(
-                "total_items".to_owned(),
-                Value::from(export_urls.len() as i64),
-            );
-            fields.insert(
-                "done_items".to_owned(),
-                Value::from(export_urls.len() as i64),
-            );
-            if !scan_errors.is_empty() {
-                fields.insert(
-                    "error_message".to_owned(),
-                    Value::String(format!("扫描未完成：{}", scan_errors[0])),
-                );
-            }
-            if let Ok(Some(updated)) = self.repo().update_job(job_id, &fields).await {
-                self.events()
-                    .broadcast("job_updated", Value::Object(updated));
-            }
-            self.events().emit_log(
-                "INFO",
-                &format!("已导出 {} 条视频页面链接。", export_urls.len()),
-                Some(job_id),
-            );
-            return Ok(());
+            return self.save_export(job_id, exports, &scan_errors).await;
         }
 
         if !scan_errors.is_empty() {
@@ -791,7 +1069,7 @@ impl TaskManager {
         let (resumed_ids, resumed_specs, resumed_qualities) =
             if rescan && !historical_items.is_empty() {
                 self.prepare_resume_items(&historical_items, params, settings)
-                    .await
+                    .await?
             } else {
                 (Vec::new(), HashMap::new(), HashMap::new())
             };
@@ -872,21 +1150,22 @@ impl TaskManager {
         let rescan = params.get("resume_mode").and_then(Value::as_str) == Some("rescan");
 
         if export_only {
-            let export_text = format_export_lines(&urls);
-            let mut fields = Map::new();
-            fields.insert("export_text".to_owned(), Value::String(export_text));
-            fields.insert("total_items".to_owned(), Value::from(urls.len() as i64));
-            fields.insert("done_items".to_owned(), Value::from(urls.len() as i64));
-            if let Ok(Some(updated)) = self.repo().update_job(job_id, &fields).await {
-                self.events()
-                    .broadcast("job_updated", Value::Object(updated));
+            let linkage = self.url_creator_linkage_handler(job_id, params, settings, ctx, &xh_ctx);
+            let options = DetailFetchOptions {
+                preferred_qualities,
+                include_keywords,
+                exclude_keywords,
+                xh_preferred_codec: settings.xh_preferred_codec.clone(),
+                timeout: Some(settings.request_timeout),
+                ..DetailFetchOptions::default()
+            };
+            let mut results = ExportResults::default();
+            self.export_candidates(ctx, settings, urls, options, linkage, &mut results)
+                .await;
+            if cancel.is_cancelled() {
+                return Ok(());
             }
-            self.events().emit_log(
-                "INFO",
-                &format!("已导出 {} 条视频页面链接。", urls.len()),
-                Some(job_id),
-            );
-            return Ok(());
+            return self.save_export(job_id, results, &[]).await;
         }
 
         let historical_items = if rescan {
@@ -974,7 +1253,7 @@ impl TaskManager {
         let (resumed_ids, resumed_specs, resumed_qualities) =
             if rescan && !historical_items.is_empty() {
                 self.prepare_resume_items(&historical_items, params, settings)
-                    .await
+                    .await?
             } else {
                 (Vec::new(), HashMap::new(), HashMap::new())
             };
@@ -1072,15 +1351,25 @@ impl TaskManager {
             }
             let lp_check = lp.clone();
             let root = downloads_root.clone();
+            let expected = expected_file_size(None, Some(&row));
             let found = tokio::task::spawn_blocking(move || {
-                existing_local_file(&lp_check, &root, min_size)
+                existing_local_file(&lp_check, &root, min_size, expected)
             })
-            .await
-            .ok()
-            .flatten();
-            let Some((_, actual_size)) = found else {
-                missing_vkeys.push(vk);
-                continue;
+            .await?;
+            let actual_size = match found {
+                Ok((_, size)) => size,
+                Err(LocalFileError::Missing) => {
+                    missing_vkeys.push((vk, lp));
+                    continue;
+                }
+                Err(reason) => {
+                    self.events().emit_log(
+                        "WARNING",
+                        &format!("待补传文件校验未通过，已保留原记录: {vk} ({reason:?})"),
+                        Some(job_id),
+                    );
+                    continue;
+                }
             };
             specs.push(JobItemInput {
                 site,
@@ -1094,7 +1383,7 @@ impl TaskManager {
                 status: "pending".to_owned(),
                 local_path: lp,
                 bytes_downloaded: actual_size as i64,
-                bytes_total: actual_size as i64,
+                bytes_total: expected.unwrap_or(actual_size) as i64,
                 upload_requested: Some(true),
                 published_at: json_str(&row, "published_at").to_owned(),
                 duration_seconds: json_i64(&row, "duration_seconds"),
@@ -1102,16 +1391,13 @@ impl TaskManager {
             });
         }
         if !missing_vkeys.is_empty() {
-            let _ = self
+            let removed = self
                 .repo()
-                .clear_missing_pending_uploads(&missing_vkeys)
-                .await;
+                .clear_missing_upload_paths(&missing_vkeys)
+                .await?;
             self.events().emit_log(
                 "INFO",
-                &format!(
-                    "已清理 {} 条本地文件缺失的待上传补偿记录。",
-                    missing_vkeys.len()
-                ),
+                &format!("已清理 {} 条本地文件缺失的待上传补偿记录。", removed),
                 Some(job_id),
             );
         }
@@ -1213,7 +1499,11 @@ impl TaskManager {
             if cancel.is_cancelled() {
                 break;
             }
-            let Ok(permit) = sem.clone().acquire_owned().await else {
+            let permit = tokio::select! {
+                _ = cancel.cancelled() => break,
+                permit = sem.clone().acquire_owned() => permit,
+            };
+            let Ok(permit) = permit else {
                 break;
             };
             if cancel.is_cancelled() {
@@ -1419,13 +1709,22 @@ impl TaskManager {
                 );
 
                 let lookup_repo = mgr.repo().clone();
+                let lookup_errors = page_errors.clone();
                 let lookup_skipped = Arc::new(move |vkeys: Vec<String>| {
                     let repo = lookup_repo.clone();
+                    let errors = lookup_errors.clone();
                     Box::pin(async move {
-                        repo.get_known_viewkeys(Some(&vkeys), false)
-                            .await
-                            .map(|set| set.into_iter().collect::<BTreeSet<String>>())
-                            .unwrap_or_default()
+                        match repo.get_known_viewkeys(Some(&vkeys), false).await {
+                            Ok(known) => known.into_iter().collect::<BTreeSet<_>>(),
+                            Err(err) => {
+                                errors
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .push(format!("查询历史视频失败: {err}"));
+                                // Do not treat unknown ledger state as a new video.
+                                vkeys.into_iter().collect::<BTreeSet<_>>()
+                            }
+                        }
                     }) as Pin<Box<dyn Future<Output = BTreeSet<String>> + Send>>
                 });
 
@@ -1500,11 +1799,20 @@ impl TaskManager {
                     .filter(|d| !d.viewkey.is_empty())
                     .map(|d| d.viewkey.clone())
                     .collect();
-                let canonical_known = mgr
+                let canonical_known = match mgr
                     .repo()
                     .get_known_viewkeys(Some(&detail_vkeys), false)
                     .await
-                    .unwrap_or_default();
+                {
+                    Ok(known) => known,
+                    Err(err) => {
+                        page_errors
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(format!("读取视频账本失败: {err}"));
+                        detail_vkeys.into_iter().collect()
+                    }
+                };
 
                 let mut candidates: Vec<VideoDetail> = {
                     let disc = discovered_vkeys.lock().unwrap_or_else(|p| p.into_inner());
@@ -1612,7 +1920,7 @@ impl TaskManager {
 
                 let err_summary = errors.iter().take(3).cloned().collect::<Vec<_>>().join("；");
                 let new_vkeys: Vec<String> = valid_new.iter().map(|d| d.viewkey.clone()).collect();
-                let _ = mgr
+                if let Err(err) = mgr
                     .repo()
                     .mark_target_checked(
                         tid,
@@ -1620,7 +1928,17 @@ impl TaskManager {
                         &err_summary,
                         Some(&new_vkeys),
                     )
-                    .await;
+                    .await
+                {
+                    if errors.is_empty() {
+                        *target_error_count.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+                    }
+                    mgr.events().emit_log(
+                        "ERROR",
+                        &format!("保存目标检查状态失败: {err}"),
+                        Some(job_id),
+                    );
+                }
 
                 let folder = target_folder_name(Some(&uname), &utype, &tsite, None);
                 if !valid_new.is_empty() {
@@ -1669,7 +1987,9 @@ impl TaskManager {
         }
 
         for h in handles {
-            let _ = h.await;
+            if h.await.is_err() {
+                *target_error_count.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+            }
         }
 
         let outcomes: Vec<Option<TargetOutcome>> =
@@ -1742,7 +2062,7 @@ impl TaskManager {
             let msg = format!("{err_count} 个目标检查失败，可查看目标列表或实时日志");
             let mut fields = Map::new();
             fields.insert("error_message".to_owned(), Value::String(msg.clone()));
-            let _ = self.repo().update_job(job_id, &fields).await;
+            self.repo().update_job(job_id, &fields).await?;
             self.events().emit_log("WARNING", &msg, Some(job_id));
         }
 
@@ -1782,7 +2102,7 @@ impl TaskManager {
         if auto_download {
             let (resumed_ids, parse_specs, resumed_qualities) = self
                 .prepare_resume_items(&historical_items, params, settings)
-                .await;
+                .await?;
             item_qual_map.extend(resumed_qualities);
             let mut pipeline_ids = resumed_ids;
             pipeline_ids.extend(pending_upload_ids.iter().copied());
@@ -1847,9 +2167,12 @@ impl TaskManager {
                     if !new_by_vec.is_empty()
                         || !uploaded_vec.is_empty()
                         || !failed_vec.is_empty()
-                        || settings.notify_if_no_updates
+                        || (settings.notify_if_no_updates && err_count == 0 && total_targets > 0)
                     {
-                        let _ = send_serverchan(&title, &body, settings, false).await;
+                        tokio::select! {
+                            _ = cancel.cancelled() => {}
+                            _ = send_serverchan(&title, &body, settings, false) => {}
+                        }
                     }
                 }
             } else {
@@ -1865,11 +2188,16 @@ impl TaskManager {
                         )
                         .await;
                 }
-                self.events()
-                    .emit_log("INFO", "本次自动追更未发现新视频。", Some(job_id));
-                if settings.notify_if_no_updates {
-                    let (title, body) = build_auto_update_report(&[], &[], &[]);
-                    let _ = send_serverchan(&title, &body, settings, false).await;
+                if err_count == 0 && total_targets > 0 {
+                    self.events()
+                        .emit_log("INFO", "本次自动追更未发现新视频。", Some(job_id));
+                    if settings.notify_if_no_updates {
+                        let (title, body) = build_auto_update_report(&[], &[], &[]);
+                        tokio::select! {
+                            _ = cancel.cancelled() => {}
+                            _ = send_serverchan(&title, &body, settings, false) => {}
+                        }
+                    }
                 }
             }
         } else {
@@ -1883,14 +2211,27 @@ impl TaskManager {
                     Value::String(check_notes.join("\n\n")),
                 );
             }
-            if let Ok(Some(updated)) = self.repo().update_job(job_id, &fields).await {
+            if let Some(updated) = self.repo().update_job(job_id, &fields).await? {
                 self.events()
                     .broadcast("job_updated", Value::Object(updated));
             }
-            if total_new == 0 {
+            if total_new == 0 && err_count == 0 && total_targets > 0 {
                 self.events()
                     .emit_log("INFO", "检查完成，未发现新视频。", Some(job_id));
-            } else {
+            }
+            let notification = check_notification(
+                &check_notes,
+                total_targets,
+                err_count,
+                settings.notify_if_no_updates && total_new == 0,
+            );
+            if let Some((title, body)) = notification {
+                tokio::select! {
+                    _ = cancel.cancelled() => {}
+                    _ = send_serverchan(title, &body, settings, false) => {}
+                }
+            }
+            if total_new > 0 {
                 self.events().emit_log(
                     "INFO",
                     &format!("检查完成，共发现 {total_new} 个新视频。"),
@@ -1915,13 +2256,7 @@ impl TaskManager {
         let xh_ctx = self.current_xh_ctx();
         let target_id = json_i64(params, "target_id");
         let Some(target) = self.repo().get_target(target_id).await? else {
-            let mut fields = Map::new();
-            fields.insert(
-                "error_message".to_owned(),
-                Value::String("监控目标不存在".to_owned()),
-            );
-            let _ = self.repo().update_job(job_id, &fields).await;
-            return Ok(());
+            anyhow::bail!("监控目标不存在");
         };
         let tsite = normalize_site(json_str(&target, "site"));
         let site_ctx = self.ctx_for_site(ctx, &xh_ctx, &tsite);
@@ -1971,19 +2306,19 @@ impl TaskManager {
             })
         };
 
+        let identity = Arc::new(Mutex::new((default_uploader, utype.clone())));
         let saved_count = Arc::new(Mutex::new(0i64));
         let on_page: OnPageCallback = {
             let mgr = self.clone();
             let tsite = tsite.clone();
-            let default_uploader = default_uploader.clone();
-            let utype = utype.clone();
+            let identity = identity.clone();
             let dn_slot = display_name_slot.clone();
             let saved_count = saved_count.clone();
             Arc::new(move |page_videos: Vec<ListedVideo>| {
                 let mgr = mgr.clone();
                 let tsite = tsite.clone();
-                let default_uploader = default_uploader.clone();
-                let utype = utype.clone();
+                let (default_uploader, utype) =
+                    identity.lock().unwrap_or_else(|p| p.into_inner()).clone();
                 let dn_slot = dn_slot.clone();
                 let saved_count = saved_count.clone();
                 Box::pin(async move {
@@ -2004,20 +2339,21 @@ impl TaskManager {
                             ..VideoUpsert::default()
                         })
                         .collect();
-                    if let Ok(cnt) = mgr.repo().upsert_videos_batch(&records).await {
-                        let total = {
-                            let mut guard = saved_count.lock().unwrap_or_else(|p| p.into_inner());
-                            *guard += cnt as i64;
-                            *guard
-                        };
-                        let mut fields = Map::new();
-                        fields.insert("total_items".to_owned(), Value::from(total));
-                        fields.insert("done_items".to_owned(), Value::from(total));
-                        if let Ok(Some(updated)) = mgr.repo().update_job(job_id, &fields).await {
-                            mgr.events()
-                                .broadcast("job_updated", Value::Object(updated));
-                        }
+                    let count = mgr.repo().save_baseline_page(records).await?;
+                    let total = {
+                        let mut guard = saved_count.lock().unwrap_or_else(|p| p.into_inner());
+                        *guard += count as i64;
+                        *guard
+                    };
+                    let fields = Map::from_iter([
+                        ("total_items".to_owned(), json!(total)),
+                        ("done_items".to_owned(), json!(total)),
+                    ]);
+                    if let Some(updated) = mgr.repo().update_job(job_id, &fields).await? {
+                        mgr.events()
+                            .broadcast("job_updated", Value::Object(updated));
                     }
+                    Ok(())
                 })
             })
         };
@@ -2033,13 +2369,17 @@ impl TaskManager {
             profile_username: (!is_self_col).then_some(uname.clone()),
             on_profile: Some(on_profile),
             on_page: Some(on_page),
+            on_page_progress: Some(self.scan_progress(job_id, &identity, None, 0)),
+            on_canonical_target: (!is_self_col)
+                .then(|| self.scan_canonical_target(&identity, Some(target_id), &page_errors)),
             on_error: Some(on_error),
             include_bound_user: true,
             include_shorts: true,
             ..ScanListOptions::default()
         };
 
-        let listed = scan_list_pages(&site_ctx, &list_url, &settings.selectors, scan_opts).await;
+        scan_list_pages(&site_ctx, &list_url, &settings.selectors, scan_opts).await;
+        self.events().clear_scan_status(job_id);
         if cancel.is_cancelled() {
             return Ok(());
         }
@@ -2056,26 +2396,25 @@ impl TaskManager {
                 errs.iter().take(3).cloned().collect::<Vec<_>>().join("；")
             )
         };
-        let _ = self
-            .repo()
+        self.repo()
             .mark_target_checked(target_id, 0, &err_msg, Some(&[]))
-            .await;
-
-        let total =
-            (*saved_count.lock().unwrap_or_else(|p| p.into_inner())).max(listed.len() as i64);
-        let mut fields = Map::new();
-        fields.insert("total_items".to_owned(), Value::from(total));
-        fields.insert("done_items".to_owned(), Value::from(total));
-        if !err_msg.is_empty() {
-            fields.insert("error_message".to_owned(), Value::String(err_msg));
-        }
-        if let Ok(Some(updated)) = self.repo().update_job(job_id, &fields).await {
+            .await?;
+        let total = *saved_count.lock().unwrap_or_else(|p| p.into_inner());
+        let fields = Map::from_iter([
+            ("total_items".to_owned(), json!(total)),
+            ("done_items".to_owned(), json!(total)),
+            ("error_message".to_owned(), json!(err_msg)),
+        ]);
+        if let Some(updated) = self.repo().update_job(job_id, &fields).await? {
             self.events()
                 .broadcast("job_updated", Value::Object(updated));
         }
         self.events().broadcast("history_changed", json!({}));
         self.events().broadcast("targets_changed", json!({}));
         self.events().broadcast("overview_changed", json!({}));
+        if !err_msg.is_empty() {
+            anyhow::bail!("{err_msg}");
+        }
         self.events().emit_log(
             "INFO",
             &format!("基线初始化完成：共记录 {total} 条视频。"),
@@ -2352,7 +2691,13 @@ impl TaskManager {
                             if csite == "xhamster" || is_hls_url(dl_url) {
                                 return (cand, detail, None, false, true, 0u16);
                             }
-                            let Ok(_permit) = sem_c.acquire_owned().await else {
+                            let permit = tokio::select! {
+                                _ = cancel_c.cancelled() => {
+                                    return (cand, detail, None, true, false, 0u16);
+                                }
+                                permit = sem_c.acquire_owned() => permit,
+                            };
+                            let Ok(_permit) = permit else {
                                 return (cand, detail, None, true, false, 0u16);
                             };
                             if cancel_c.is_cancelled() {
@@ -2497,8 +2842,9 @@ impl TaskManager {
     ) -> anyhow::Result<()> {
         let xh_ctx = self.current_xh_ctx();
         let pending = self.repo().list_job_items(job_id, Some("pending")).await?;
-        let (item_ids, parse_specs, item_qualities) =
-            self.prepare_resume_items(&pending, params, settings).await;
+        let (item_ids, parse_specs, item_qualities) = self
+            .prepare_resume_items(&pending, params, settings)
+            .await?;
         let parse_note = if parse_specs.is_empty() {
             String::new()
         } else {
@@ -2695,7 +3041,7 @@ impl TaskManager {
             .collect();
         let (mut item_ids, mut parse_specs, mut preferred_by_item) = self
             .prepare_resume_items(&historical_items, params, settings)
-            .await;
+            .await?;
 
         let mgr_c = self.clone();
         let mut temp_files = tokio::task::spawn_blocking(move || mgr_c.list_temp_files())
@@ -2709,6 +3055,7 @@ impl TaskManager {
 
         let auto_upload =
             effective_auto_upload(params, settings) && (rescan || settings.uploader_enabled);
+        let qualities = ResumeQualities::load(self, params, settings).await?;
         temp_files.sort_by_key(|tf| (!tf.verified_checkpoint, std::cmp::Reverse(tf.size_bytes)));
 
         for tf in temp_files {
@@ -2838,14 +3185,13 @@ impl TaskManager {
             if let Some(row) = rows.into_iter().next() {
                 let iid = json_i64(&row, "id");
                 item_ids.push(iid);
-                let wanted_q = normalized_quality(&quality);
-                let pref = if !wanted_q.is_empty() {
-                    let mut set = BTreeSet::new();
-                    set.insert(wanted_q);
-                    Some(set)
-                } else {
-                    quality_set(Some(&settings.preferred_quality))
-                };
+                let pref = qualities.resolve(
+                    &tf_site,
+                    &final_uploader,
+                    &final_type,
+                    &quality,
+                    tf.verified_checkpoint,
+                );
                 preferred_by_item.insert(iid, pref);
                 if dl_url.is_empty() && !page_url.is_empty() {
                     parse_specs.insert(
@@ -2905,5 +3251,104 @@ fn candidate_site(candidate: &Map<String, Value>) -> String {
         "xhamster".to_owned()
     } else {
         "pornhub".to_owned()
+    }
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+    use crate::config::EnvSettings;
+    use crate::db::repo::TargetUpsert;
+    use crate::parsers::client::{CancelFlag, SiteHttpError};
+    use crate::state::AppState;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn target_quality_is_site_scoped_and_explicit_job_quality_wins() {
+        let state = AppState::lightweight(EnvSettings::default());
+        state.db.connect().await.unwrap();
+        for (site, kind, quality) in [
+            ("pornhub", "model", "720p"),
+            ("xhamster", "creator", "480p"),
+        ] {
+            let target = TargetUpsert::new("user")
+                .with_site(site)
+                .with_target_type(kind)
+                .with_preferred_quality(quality);
+            state.repo.upsert_target(&target).await.unwrap();
+        }
+        let settings = RuntimeSettings {
+            preferred_quality: "1080p".to_owned(),
+            ..RuntimeSettings::default()
+        };
+        let items = [
+            json!({
+                "id": 1, "status": "pending", "viewkey": "vk111",
+                "uploader": "User", "target_type": "model",
+            }),
+            json!({
+                "id": 2, "status": "pending", "viewkey": "xhTest1",
+                "site": "xhamster", "uploader": "User", "target_type": "creator",
+            }),
+        ]
+        .map(|value| value.as_object().unwrap().clone());
+        let mut params = Map::new();
+        let (_, _, qualities) = state
+            .tasks
+            .prepare_resume_items(&items, &params, &settings)
+            .await
+            .unwrap();
+        assert_eq!(qualities[&1], quality_set(Some("720p")));
+        assert_eq!(qualities[&2], quality_set(Some("480p")));
+        params.insert("quality".to_owned(), json!("360p"));
+        let (_, _, qualities) = state
+            .tasks
+            .prepare_resume_items(&items, &params, &settings)
+            .await
+            .unwrap();
+        assert_eq!(qualities[&1], quality_set(Some("360p")));
+        assert_eq!(qualities[&2], quality_set(Some("360p")));
+        let rules = ResumeQualities::load(&state.tasks, &params, &settings)
+            .await
+            .unwrap();
+        assert_eq!(
+            rules.resolve("pornhub", "user", "model", "2160p", true),
+            quality_set(Some("2160p"))
+        );
+        state.db.close().await.unwrap();
+    }
+
+    #[test]
+    fn check_notifications_do_not_treat_scan_errors_as_no_updates() {
+        assert!(check_notification(&[], 2, 1, true).is_none());
+        assert!(check_notification(&[], 0, 0, true).is_none());
+        assert!(check_notification(&[], 2, 0, false).is_none());
+        assert!(check_notification(&[], 2, 0, true).is_some());
+        let notes = ["one".to_owned(), "two".to_owned()];
+        let (title, body) = check_notification(&notes, 3, 1, false).unwrap();
+        assert_eq!(title, "PH-DL 更新检查汇总");
+        assert_eq!(body, "one\n\n---\n\ntwo");
+    }
+
+    #[tokio::test]
+    async fn zero_retries_makes_one_transport_attempt() {
+        let state = AppState::lightweight(EnvSettings::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        state.tasks.set_parser_transport(Some(Arc::new(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err(SiteHttpError::Request("test".to_owned())) })
+        })));
+        let settings = RuntimeSettings {
+            max_retries_page_fetch: 0,
+            retry_delay_base: 0.0,
+            ..RuntimeSettings::default()
+        };
+        let ctx = state
+            .tasks
+            .build_http_ctx(&settings, CancelFlag::new(), 1, "pornhub")
+            .unwrap();
+        assert!(ctx.get("https://www.pornhub.com/").await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

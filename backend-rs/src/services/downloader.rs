@@ -34,6 +34,7 @@ use crate::urlsplit::urlsplit;
 const MIB: u64 = 1024 * 1024;
 pub const RANGE_BYTES: u64 = 4 * MIB;
 pub const RANGE_READ_BYTES: usize = 512 * 1024;
+const STREAM_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_CHECKPOINT_BYTES: usize = 16_384;
 const MAX_CHECKPOINT_RANGES: usize = 128;
 const MAX_FILE_BYTES: u64 = (1 << 63) - 1;
@@ -214,15 +215,6 @@ impl DownloadDiskBudget {
         self.usage_fn.clone()
     }
 
-    fn add_reserved(&self, amount: u64) {
-        let mut reserved = self
-            .inner
-            .reserved
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *reserved = reserved.saturating_add(amount);
-    }
-
     fn release(&self, amount: u64) {
         if amount == 0 {
             return;
@@ -298,7 +290,7 @@ impl DiskReservationGuard {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let reserved = self
+        let mut reserved = self
             .core
             .budget
             .inner
@@ -312,11 +304,13 @@ impl DiskReservationGuard {
         let projected_floor =
             keep as i128 + others as i128 + DownloadDiskBudget::STRICT_NEAR_FLOOR_BYTES as i128;
         let total_others = keep.saturating_add(others).saturating_add(size);
-        if state.written_since_check.saturating_add(size)
-            >= DownloadDiskBudget::CHECK_INTERVAL_BYTES
+        // Unknown-length writes consume new budget. Sample and charge while holding
+        // the same lock as reserve(), even far away from the free-space floor.
+        if size > state.remaining
+            || state.written_since_check.saturating_add(size)
+                >= DownloadDiskBudget::CHECK_INTERVAL_BYTES
             || projected_free < projected_floor
         {
-            drop(reserved);
             let last_free = self.core.budget.free_bytes();
             state.last_free = last_free;
             state.written_since_check = 0;
@@ -327,17 +321,12 @@ impl DiskReservationGuard {
                     true,
                 ));
             }
-        } else {
-            drop(reserved);
         }
         state.written_since_check = state.written_since_check.saturating_add(size);
         let reserved_for_write = size.min(state.remaining);
         state.remaining = state.remaining.saturating_sub(reserved_for_write);
         let extra = size.saturating_sub(reserved_for_write);
-        drop(state);
-        if extra > 0 {
-            self.core.budget.add_reserved(extra);
-        }
+        *reserved = reserved.saturating_add(extra);
         Ok(DiskWriteTicket {
             budget: Some(self.core.budget.clone()),
             size,
@@ -902,15 +891,6 @@ where
     }
 }
 
-async fn wait_cancelled(flag: &CancelFlag) {
-    loop {
-        if flag.is_cancelled() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
 async fn cancellable_future<T>(
     flag: &CancelFlag,
     future: impl std::future::Future<Output = T>,
@@ -921,7 +901,7 @@ async fn cancellable_future<T>(
     tokio::pin!(future);
     tokio::select! {
         result = &mut future => Some(result),
-        _ = wait_cancelled(flag) => None,
+        _ = flag.cancelled() => None,
     }
 }
 
@@ -934,7 +914,7 @@ async fn cancellable_sleep(flag: &CancelFlag, seconds: f64) -> bool {
     }
     tokio::select! {
         _ = tokio::time::sleep(Duration::from_secs_f64(seconds)) => true,
-        _ = wait_cancelled(flag) => false,
+        _ = flag.cancelled() => false,
     }
 }
 
@@ -1100,6 +1080,7 @@ struct Mp4DownloadContext {
     last_progress: Arc<Mutex<LastProgress>>,
 }
 
+#[derive(Clone)]
 struct RangeRequestConfig {
     client: wreq::Client,
     url: String,
@@ -1112,7 +1093,23 @@ struct RangeRequestConfig {
     checkpoint: DownloadCheckpoint,
     guard: DiskReservationGuard,
     tracker: ProgressTracker,
-    checkpoint_write_interval: f64,
+    semaphore: Option<Arc<Semaphore>>,
+}
+
+async fn acquire_range_slot(
+    semaphore: Option<&Arc<Semaphore>>,
+    stop: &CancelFlag,
+) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, DownloadError> {
+    let Some(semaphore) = semaphore else {
+        return Ok(None);
+    };
+    tokio::select! {
+        biased;
+        _ = stop.cancelled() => Err(DownloadError::Cancelled),
+        permit = semaphore.clone().acquire_owned() => {
+            permit.map(Some).map_err(|_| DownloadError::Cancelled)
+        }
+    }
 }
 
 async fn open_sink(
@@ -1144,21 +1141,25 @@ async fn seek_sink(sink: &Arc<Mutex<FileSink>>, position: u64) -> std::io::Resul
     .await
 }
 
-async fn write_sink_chunk(
+async fn write_sink_chunk<B>(
     sink: &Arc<Mutex<FileSink>>,
     guard: &DiskReservationGuard,
-    data: Vec<u8>,
-) -> Result<(), WriteError> {
+    data: B,
+) -> Result<B, WriteError>
+where
+    B: AsRef<[u8]> + Send + 'static,
+{
     let sink = sink.clone();
     let guard = guard.clone();
-    match tokio::task::spawn_blocking(move || -> Result<(), WriteError> {
+    match tokio::task::spawn_blocking(move || -> Result<B, WriteError> {
         let mut sink_guard = sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let length = data.len() as u64;
+        let slice = data.as_ref();
+        let length = slice.len() as u64;
         let ticket = guard.write_guard(length).map_err(WriteError::Disk)?;
-        sink_guard.file.write_all(&data).map_err(WriteError::Io)?;
+        sink_guard.file.write_all(slice).map_err(WriteError::Io)?;
         drop(ticket);
         sink_guard.position = sink_guard.position.saturating_add(length);
-        Ok(())
+        Ok(data)
     })
     .await
     {
@@ -1166,6 +1167,29 @@ async fn write_sink_chunk(
         Err(error) => Err(WriteError::Io(std::io::Error::other(format!(
             "write task failed: {error}"
         )))),
+    }
+}
+
+async fn flush_mp4_pending(
+    sink: &Arc<Mutex<FileSink>>,
+    guard: &DiskReservationGuard,
+    tracker: &ProgressTracker,
+    pending: &mut Vec<u8>,
+) -> Result<bool, DownloadError> {
+    if pending.is_empty() {
+        return Ok(false);
+    }
+    let length = pending.len() as u64;
+    let buf = std::mem::take(pending);
+    match write_sink_chunk(sink, guard, buf).await {
+        Ok(mut returned) => {
+            returned.clear();
+            *pending = returned;
+            tracker.advance(length);
+            Ok(true)
+        }
+        Err(WriteError::Disk(err)) => Err(DownloadError::Disk(err)),
+        Err(WriteError::Io(err)) => Err(DownloadError::Io(err)),
     }
 }
 
@@ -1182,31 +1206,55 @@ async fn stream_mp4_body(
     tracker: ProgressTracker,
     stop: CancelFlag,
     chunk_size: usize,
+    idle_timeout: Duration,
     mut initial_checkpoint: Option<(PathBuf, DownloadCheckpoint)>,
 ) -> Result<u64, DownloadError> {
     let mut received = 0u64;
     let mut stream = response.bytes_stream();
-    let cancel = wait_cancelled(&stop);
-    tokio::pin!(cancel);
+    let mut idle_deadline = tokio::time::Instant::now() + idle_timeout;
     let chunk_limit = chunk_size.max(1);
+    let flush_threshold = expected
+        .map(|value| value.min(chunk_limit as u64) as usize)
+        .unwrap_or(chunk_limit)
+        .max(1);
+    let mut pending: Vec<u8> = Vec::new();
+    let mut wrote_any = false;
+    let mut last_flush = Instant::now();
     loop {
+        // Flushing a short batch must not restart the upstream idle timeout.
+        let flush_at = tokio::time::Instant::from_std(last_flush + STREAM_FLUSH_INTERVAL);
         let next = tokio::select! {
+            biased;
+            _ = stop.cancelled() => {
+                flush_mp4_pending(&sink, &guard, &tracker, &mut pending).await?;
+                return Err(DownloadError::Cancelled);
+            }
+            _ = tokio::time::sleep_until(idle_deadline) => {
+                flush_mp4_pending(&sink, &guard, &tracker, &mut pending).await?;
+                return Err(DownloadError::Transport("TimeoutError"));
+            }
+            _ = tokio::time::sleep_until(flush_at), if !pending.is_empty() => {
+                flush_mp4_pending(&sink, &guard, &tracker, &mut pending).await?;
+                last_flush = Instant::now();
+                continue;
+            }
             item = stream.next() => item,
-            _ = &mut cancel => return Err(DownloadError::Cancelled),
         };
         let Some(item) = next else {
             break;
         };
-        if stop.is_cancelled() {
-            return Err(DownloadError::Cancelled);
-        }
         let bytes = match item {
             Ok(bytes) => bytes,
-            Err(_) => return Err(DownloadError::Transport("ClientError")),
+            Err(_) => {
+                // Flush already-received buffered bytes so single-stream resume preserves progress.
+                flush_mp4_pending(&sink, &guard, &tracker, &mut pending).await?;
+                return Err(DownloadError::Transport("ClientError"));
+            }
         };
         if bytes.is_empty() {
             continue;
         }
+        idle_deadline = tokio::time::Instant::now() + idle_timeout;
         if let Some((path, checkpoint)) = initial_checkpoint.take() {
             save_checkpoint(path, checkpoint).await?;
         }
@@ -1219,18 +1267,64 @@ async fn stream_mp4_body(
             ));
         }
         received = received.saturating_add(chunk_len);
-        for slice in bytes.chunks(chunk_limit) {
-            if stop.is_cancelled() {
-                return Err(DownloadError::Cancelled);
+
+        if (!wrote_any || bytes.len() >= flush_threshold) && pending.is_empty() {
+            let mut offset = 0usize;
+            while offset < bytes.len() {
+                if stop.is_cancelled() {
+                    return Err(DownloadError::Cancelled);
+                }
+                let end = offset.saturating_add(chunk_limit).min(bytes.len());
+                let slice = bytes.slice(offset..end);
+                let slice_len = slice.len() as u64;
+                match write_sink_chunk(&sink, &guard, slice).await {
+                    Ok(_) => {}
+                    Err(WriteError::Disk(err)) => return Err(DownloadError::Disk(err)),
+                    Err(WriteError::Io(err)) => return Err(DownloadError::Io(err)),
+                }
+                tracker.advance(slice_len);
+                wrote_any = true;
+                last_flush = Instant::now();
+                offset = end;
             }
-            match write_sink_chunk(&sink, &guard, slice.to_vec()).await {
-                Ok(()) => {}
-                Err(WriteError::Disk(err)) => return Err(DownloadError::Disk(err)),
-                Err(WriteError::Io(err)) => return Err(DownloadError::Io(err)),
+            continue;
+        }
+
+        if pending.capacity() < flush_threshold {
+            pending.reserve_exact(flush_threshold.saturating_sub(pending.len()));
+        }
+        let mut offset = 0usize;
+        while offset < bytes.len() {
+            let remaining = bytes.len() - offset;
+            if pending.is_empty() && remaining >= flush_threshold {
+                if stop.is_cancelled() {
+                    return Err(DownloadError::Cancelled);
+                }
+                let end = offset.saturating_add(chunk_limit).min(bytes.len());
+                let slice = bytes.slice(offset..end);
+                let slice_len = slice.len() as u64;
+                match write_sink_chunk(&sink, &guard, slice).await {
+                    Ok(_) => {}
+                    Err(WriteError::Disk(err)) => return Err(DownloadError::Disk(err)),
+                    Err(WriteError::Io(err)) => return Err(DownloadError::Io(err)),
+                }
+                tracker.advance(slice_len);
+                wrote_any = true;
+                last_flush = Instant::now();
+                offset = end;
+                continue;
             }
-            tracker.advance(slice.len() as u64);
+            let take = flush_threshold.saturating_sub(pending.len()).min(remaining);
+            pending.extend_from_slice(&bytes[offset..offset + take]);
+            offset += take;
+            if pending.len() >= flush_threshold {
+                flush_mp4_pending(&sink, &guard, &tracker, &mut pending).await?;
+                wrote_any = true;
+                last_flush = Instant::now();
+            }
         }
     }
+    flush_mp4_pending(&sink, &guard, &tracker, &mut pending).await?;
     if let Some(expected) = expected
         && received != expected
     {
@@ -1590,7 +1684,8 @@ impl Mp4DownloadContext {
         }
         let requests = missing_ranges(checkpoint.total, &completed);
         let queue = Arc::new(tokio::sync::Mutex::new(VecDeque::from(requests)));
-        let completed_shared = Arc::new(Mutex::new(completed.clone()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let workers_stop = CancelFlag::new();
         let timeout =
             Duration::from_secs_f64(self.options.request_timeout.unwrap_or(300.0).max(1.0));
         let config = RangeRequestConfig {
@@ -1600,73 +1695,81 @@ impl Mp4DownloadContext {
             cookie_str: self.options.cookie_str.clone(),
             site: self.site.clone(),
             timeout,
-            stop: self.stop.clone(),
+            stop: workers_stop.clone(),
             part: self.part.clone(),
             checkpoint: checkpoint.clone(),
             guard,
             tracker,
-            checkpoint_write_interval: self.options.checkpoint_write_interval,
+            semaphore: self.options.range_semaphore.clone(),
         };
         let mut join_set = tokio::task::JoinSet::new();
         for _ in 0..self.connections.max(1) {
-            let config = RangeRequestConfig {
-                client: config.client.clone(),
-                url: config.url.clone(),
-                referer: config.referer.clone(),
-                cookie_str: config.cookie_str.clone(),
-                site: config.site.clone(),
-                timeout: config.timeout,
-                stop: config.stop.clone(),
-                part: config.part.clone(),
-                checkpoint: config.checkpoint.clone(),
-                guard: config.guard.clone(),
-                tracker: config.tracker.clone(),
-                checkpoint_write_interval: config.checkpoint_write_interval,
-            };
-            let queue = queue.clone();
-            let completed_shared = completed_shared.clone();
-            let checkpoint_for_task = checkpoint.clone();
-            join_set.spawn(async move {
-                let result = range_worker_with_completed(config, queue, completed_shared).await;
-                let _ = checkpoint_for_task;
-                result
-            });
+            join_set.spawn(range_worker_with_completed(
+                config.clone(),
+                queue.clone(),
+                tx.clone(),
+            ));
         }
-        let mut first_error: Option<DownloadError> = None;
-        while let Some(result) = join_set.join_next().await {
-            match result {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
+        drop(tx);
+
+        // Only the coordinator writes checkpoints. Never abort a worker in the
+        // middle of spawn_blocking: drain writes before retrying the same file.
+        let mut snapshot = checkpoint;
+        let mut final_completed = completed;
+        let mut first_error = None;
+        let interval = Duration::try_from_secs_f64(self.options.checkpoint_write_interval)
+            .unwrap_or(Duration::ZERO)
+            .min(Duration::from_secs(86400));
+        let mut next_write = tokio::time::Instant::now() + interval;
+        let mut version = 0u64;
+        let mut saved_version = 0u64;
+        let mut receiving = true;
+        while receiving || !join_set.is_empty() {
+            tokio::select! {
+                _ = self.stop.cancelled(), if first_error.is_none() => {
+                    first_error = Some(DownloadError::Cancelled);
+                }
+                update = rx.recv(), if receiving => {
+                    if let Some((start, end)) = update {
+                        add_completed_range(&mut final_completed, start, end);
+                        version += 1;
+                    } else {
+                        receiving = false;
+                    }
+                }
+                result = join_set.join_next(), if !join_set.is_empty() => {
+                    let error = match result {
+                        Some(Ok(Err(error))) => Some(error),
+                        Some(Err(error)) => Some(DownloadError::Io(std::io::Error::other(error))),
+                        _ => None,
+                    };
                     if first_error.is_none() {
-                        first_error = Some(error);
-                        join_set.abort_all();
+                        first_error = error;
                     }
                 }
-                Err(error) => {
-                    if !error.is_cancelled() && first_error.is_none() {
-                        first_error = Some(DownloadError::Io(std::io::Error::other(format!(
-                            "range worker failed: {error}"
-                        ))));
-                        join_set.abort_all();
+                _ = tokio::time::sleep_until(next_write),
+                    if version != saved_version && first_error.is_none() => {
+                    snapshot.completed_ranges = Some(final_completed.clone());
+                    if let Err(error) = save_checkpoint(self.part.clone(), snapshot.clone()).await {
+                        first_error = Some(DownloadError::Io(error));
+                    } else {
+                        saved_version = version;
+                        next_write = tokio::time::Instant::now() + interval;
                     }
                 }
+            }
+            if first_error.is_some() {
+                workers_stop.cancel();
             }
         }
-        let final_completed = completed_shared
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        let mut snapshot = checkpoint.clone();
-        snapshot.completed_ranges = Some(final_completed.clone());
-        if let Err(error) = save_checkpoint(self.part.clone(), snapshot).await {
-            if first_error.is_none() {
-                return Err(DownloadError::Io(error));
-            }
+        if version != saved_version {
+            snapshot.completed_ranges = Some(final_completed.clone());
+            save_checkpoint(self.part.clone(), snapshot.clone()).await?;
         }
         if let Some(error) = first_error {
             return Err(error);
         }
-        if final_completed != vec![[0, checkpoint.total]] {
+        if final_completed != vec![[0, snapshot.total]] {
             return Err(DownloadError::Transport("ClientPayloadError"));
         }
         Ok(())
@@ -1758,11 +1861,8 @@ impl Mp4DownloadContext {
             .as_ref()
             .map(|cp| cp.etag.clone())
             .unwrap_or_default();
-        let semaphore_permit = if bounded {
-            match self.options.range_semaphore.as_ref() {
-                Some(semaphore) => semaphore.clone().acquire_owned().await.ok(),
-                None => None,
-            }
+        let semaphore_permit = if start.is_some() {
+            acquire_range_slot(self.options.range_semaphore.as_ref(), &self.stop).await?
         } else {
             None
         };
@@ -1770,14 +1870,13 @@ impl Mp4DownloadContext {
             let _permit = semaphore_permit;
             let mut ranged_checkpoint: Option<DownloadCheckpoint> = None;
             let total: u64;
-            let media = match self
-                .media_request(start, end, &etag_for_request)
-                .await
-                .map_err(map_media_error)
-            {
-                Ok(media) => media,
-                Err(error) => return Err(error),
-            };
+            let media = cancellable_future(
+                &self.stop,
+                self.media_request(start, end, &etag_for_request),
+            )
+            .await
+            .ok_or(DownloadError::Cancelled)?
+            .map_err(map_media_error)?;
             let response = media.response;
             let response_url = media.final_url;
             let status = response.status().as_u16();
@@ -1932,6 +2031,7 @@ impl Mp4DownloadContext {
                 tracker_result.clone(),
                 self.stop.clone(),
                 RANGE_READ_BYTES,
+                Duration::from_secs_f64(self.options.request_timeout.unwrap_or(300.0).max(1.0)),
                 initial_checkpoint,
             )
             .await;
@@ -2020,9 +2120,8 @@ enum ReceiveStep {
 async fn range_worker_with_completed(
     config: RangeRequestConfig,
     requests: Arc<tokio::sync::Mutex<VecDeque<(u64, u64)>>>,
-    completed: Arc<Mutex<Vec<[u64; 2]>>>,
+    completed: tokio::sync::mpsc::UnboundedSender<(u64, u64)>,
 ) -> Result<(), DownloadError> {
-    let _ = config.checkpoint_write_interval;
     let sink = open_sink(config.part.clone(), 0, false)
         .await
         .map_err(DownloadError::Io)?;
@@ -2034,7 +2133,8 @@ async fn range_worker_with_completed(
         let Some((start, end)) = next_range else {
             break;
         };
-        let media = media_request(
+        let permit = acquire_range_slot(config.semaphore.as_ref(), &config.stop).await?;
+        let request = media_request(
             &config.client,
             &config.url,
             &config.referer,
@@ -2044,9 +2144,11 @@ async fn range_worker_with_completed(
             Some(start),
             Some(end),
             &config.checkpoint.etag,
-        )
-        .await
-        .map_err(map_media_error)?;
+        );
+        let media = cancellable_future(&config.stop, request)
+            .await
+            .ok_or(DownloadError::Cancelled)?
+            .map_err(map_media_error)?;
         let response = media.response;
         let response_url = media.final_url;
         let status = response.status().as_u16();
@@ -2080,6 +2182,7 @@ async fn range_worker_with_completed(
             config.tracker.clone(),
             config.stop.clone(),
             RANGE_READ_BYTES,
+            config.timeout,
             None,
         )
         .await
@@ -2090,16 +2193,10 @@ async fn range_worker_with_completed(
             }
             Err(error) => return Err(error),
         }
-        let snapshot = {
-            let mut ranges = completed
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            add_completed_range(&mut ranges, start, end);
-            let mut snapshot = config.checkpoint.clone();
-            snapshot.completed_ranges = Some(ranges.clone());
-            snapshot
-        };
-        save_checkpoint(config.part.clone(), snapshot).await?;
+        drop(permit);
+        completed
+            .send((start, end))
+            .map_err(|_| DownloadError::Cancelled)?;
     }
     Ok(())
 }

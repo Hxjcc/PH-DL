@@ -1684,6 +1684,7 @@ async fn pornhub_scan_prefetches_pages_concurrently_and_streams_in_order() {
         Box::pin(async move {
             callback.lock().unwrap().push(items[0].page_num);
             tokio::task::yield_now().await;
+            Ok(())
         })
     }));
     let listed = scan_list_pages(

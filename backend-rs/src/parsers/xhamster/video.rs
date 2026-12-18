@@ -223,7 +223,7 @@ impl Iterator for Prng {
 /// Decode a full hex-obfuscated xHamster string (legacy `oY`).
 pub fn decode_xhamster_hex(encoded: &str) -> Option<String> {
     let length = encoded.len();
-    if length < 12 || length % 2 != 0 || !XH_HEX_RE.is_match(encoded) {
+    if length < 12 || !length.is_multiple_of(2) || !XH_HEX_RE.is_match(encoded) {
         return None;
     }
     let raw = hex::decode(encoded).ok()?;
@@ -443,10 +443,10 @@ pub fn extract_xhamster_v2_config_from_js(js_text: &str) -> Option<XhCipherConfi
     let mut seen_tokens: HashSet<String> = HashSet::new();
     for region in regions {
         for raw_match in XH_RAW_CFG_JSON_RE.find_iter(region) {
-            if let Ok(parsed) = serde_json::from_str::<Value>(raw_match.as_str()) {
-                if let Some(cfg) = parse_xh_v2_config_dict(&parsed) {
-                    return Some(cfg);
-                }
+            if let Ok(parsed) = serde_json::from_str::<Value>(raw_match.as_str())
+                && let Some(cfg) = parse_xh_v2_config_dict(&parsed)
+            {
+                return Some(cfg);
             }
         }
         for capture in XH_QUOTED_B64_RE.captures_iter(region) {
@@ -462,7 +462,7 @@ pub fn extract_xhamster_v2_config_from_js(js_text: &str) -> Option<XhCipherConfi
             let padded_len = token.len() + ((4 - token.len() % 4) % 4);
             let mut padded = String::with_capacity(padded_len + 4);
             padded.push_str(token);
-            while padded.len() % 4 != 0 {
+            while !padded.len().is_multiple_of(4) {
                 padded.push('=');
             }
             let cleaned: String = padded
@@ -471,21 +471,20 @@ pub fn extract_xhamster_v2_config_from_js(js_text: &str) -> Option<XhCipherConfi
                 .collect();
             if let Ok(decoded_bytes) =
                 base64::engine::general_purpose::STANDARD.decode(cleaned.as_bytes())
+                && let Ok(std_dec) = String::from_utf8(decoded_bytes)
+                && !std_dec.is_empty()
+                && swapped.as_deref() != Some(std_dec.as_str())
             {
-                if let Ok(std_dec) = String::from_utf8(decoded_bytes) {
-                    if !std_dec.is_empty() && swapped.as_deref() != Some(std_dec.as_str()) {
-                        candidates.push(std_dec);
-                    }
-                }
+                candidates.push(std_dec);
             }
             for decoded in candidates {
                 if !decoded.starts_with('{') || !decoded.contains("\"table\"") {
                     continue;
                 }
-                if let Ok(parsed) = serde_json::from_str::<Value>(&decoded) {
-                    if let Some(cfg) = parse_xh_v2_config_dict(&parsed) {
-                        return Some(cfg);
-                    }
+                if let Ok(parsed) = serde_json::from_str::<Value>(&decoded)
+                    && let Some(cfg) = parse_xh_v2_config_dict(&parsed)
+                {
+                    return Some(cfg);
                 }
             }
         }
@@ -762,28 +761,28 @@ pub fn decode_xhamster_url(value: &str, v2_config: Option<&XhCipherConfig>) -> S
         Some(pos) => work[pos + 3..].find('/').map(|idx| idx + pos + 3),
         None => work.find('/'),
     };
-    if let Some(slash_pos) = slash_pos {
-        if slash_pos + 1 < work.len() {
-            let start = slash_pos + 1;
-            let next_slash = work[start..].find('/').map(|idx| idx + start);
-            let next_comma = work[start..].find(',').map(|idx| idx + start);
-            let end = match (next_slash, next_comma) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
-            };
-            if let Some(end) = end {
-                if end > start {
-                    let segment = &work[start..end];
-                    let mut decoded_seg = decode_xhamster_v2(segment, v2_config);
-                    if decoded_seg.is_none() {
-                        decoded_seg = decode_xhamster_hex(segment);
-                    }
-                    if let Some(decoded_seg) = decoded_seg {
-                        return format!("{}{}{}", &work[..start], decoded_seg, &work[end..]);
-                    }
-                }
+    if let Some(slash_pos) = slash_pos
+        && slash_pos + 1 < work.len()
+    {
+        let start = slash_pos + 1;
+        let next_slash = work[start..].find('/').map(|idx| idx + start);
+        let next_comma = work[start..].find(',').map(|idx| idx + start);
+        let end = match (next_slash, next_comma) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let Some(end) = end
+            && end > start
+        {
+            let segment = &work[start..end];
+            let mut decoded_seg = decode_xhamster_v2(segment, v2_config);
+            if decoded_seg.is_none() {
+                decoded_seg = decode_xhamster_hex(segment);
+            }
+            if let Some(decoded_seg) = decoded_seg {
+                return format!("{}{}{}", &work[..start], decoded_seg, &work[end..]);
             }
         }
     }
@@ -936,10 +935,10 @@ pub fn extract_xhamster_initials(html: &str) -> Option<Map<String, Value>> {
     }
     let capture = XH_INITIALS_RE.find(html)?;
     let brace_start = capture.end() - 1;
-    if let Some(end) = extract_json_object_end(html, brace_start) {
-        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&html[brace_start..end]) {
-            return Some(map);
-        }
+    if let Some(end) = extract_json_object_end(html, brace_start)
+        && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&html[brace_start..end])
+    {
+        return Some(map);
     }
     let segment = extract_balanced_brace(html, brace_start)?;
     match serde_json::from_str::<Value>(&segment) {
@@ -981,10 +980,11 @@ pub fn timestamp_to_ymd(raw: Option<&Value>) -> String {
         }
         Value::String(text) => {
             let trimmed = text.trim();
-            if trimmed.bytes().all(|b| b.is_ascii_digit()) && trimmed.len() >= 9 {
-                if let Ok(ts) = trimmed.parse::<i64>() {
-                    return timestamp_to_ymd(Some(&Value::Number(ts.into())));
-                }
+            if trimmed.bytes().all(|b| b.is_ascii_digit())
+                && trimmed.len() >= 9
+                && let Ok(ts) = trimmed.parse::<i64>()
+            {
+                return timestamp_to_ymd(Some(&Value::Number(ts.into())));
             }
             normalize_published_date(Some(trimmed))
         }
@@ -1267,14 +1267,12 @@ pub fn parse_hls_master_variants(m3u8_text: &str, base_url: &str) -> Vec<HlsVari
         let attrs = hls_attributes(line.split_once(':').map(|(_, rest)| rest).unwrap_or(""));
         let group = attrs.get("GROUP-ID");
         let uri = attrs.get("URI");
-        if attrs.get("TYPE").map(String::as_str) == Some("AUDIO") {
-            if let (Some(group), Some(uri)) = (group, uri) {
-                if !audio_groups.contains_key(group)
-                    || attrs.get("DEFAULT").map(String::as_str) == Some("YES")
-                {
-                    audio_groups.insert(group.clone(), urljoin(base_url, uri));
-                }
-            }
+        if attrs.get("TYPE").map(String::as_str) == Some("AUDIO")
+            && let (Some(group), Some(uri)) = (group, uri)
+            && (!audio_groups.contains_key(group)
+                || attrs.get("DEFAULT").map(String::as_str) == Some("YES"))
+        {
+            audio_groups.insert(group.clone(), urljoin(base_url, uri));
         }
     }
     let mut variants = Vec::new();
@@ -1304,10 +1302,10 @@ pub fn parse_hls_master_variants(m3u8_text: &str, base_url: &str) -> Vec<HlsVari
                 j += 1;
             }
             if !uri.is_empty() {
-                if height <= 0 {
-                    if let Some(quality_height) = extract_quality_in_uri(&uri) {
-                        height = quality_height.parse::<i64>().unwrap_or(0);
-                    }
+                if height <= 0
+                    && let Some(quality_height) = extract_quality_in_uri(&uri)
+                {
+                    height = quality_height.parse::<i64>().unwrap_or(0);
                 }
                 let full_uri = urljoin(base_url, &uri);
                 let audio_key = hls_attributes(attrs_str)
@@ -1477,10 +1475,10 @@ pub fn extract_xhamster_uploader(
     video_model: &Map<String, Value>,
     uploader_hint: Option<&(String, String)>,
 ) -> (String, String) {
-    if let Some((name, target_type)) = uploader_hint {
-        if !name.is_empty() {
-            return (name.clone(), target_type.clone());
-        }
+    if let Some((name, target_type)) = uploader_hint
+        && !name.is_empty()
+    {
+        return (name.clone(), target_type.clone());
     }
     let mut landing_user_fallback: Option<(String, String)> = None;
     if let Some(landing) = video_model.get("landing").and_then(Value::as_object) {
@@ -1495,13 +1493,13 @@ pub fn extract_xhamster_uploader(
             landing_user_fallback = Some((slug, target_type));
         }
     }
-    if let Some(channel_model) = video_model.get("channelModel").and_then(Value::as_object) {
-        if let Some((target_type, slug)) = parse_xhamster_target_from_url(&first_truthy_string(
+    if let Some(channel_model) = video_model.get("channelModel").and_then(Value::as_object)
+        && let Some((target_type, slug)) = parse_xhamster_target_from_url(&first_truthy_string(
             channel_model,
             &["channelURL", "pageURL", "url"],
-        )) {
-            return (slug, target_type);
-        }
+        ))
+    {
+        return (slug, target_type);
     }
     if let Some(fallback) = landing_user_fallback {
         return fallback;
@@ -1519,14 +1517,12 @@ pub fn extract_xhamster_uploader(
             }
         }
     }
-    if let Some(channels) = video_model.get("channels").and_then(Value::as_array) {
-        if let Some(first) = channels.first().and_then(Value::as_object) {
-            if let Some((target_type, slug)) =
-                parse_xhamster_target_from_url(&first_truthy_string(first, &["pageURL"]))
-            {
-                return (slug, target_type);
-            }
-        }
+    if let Some(channels) = video_model.get("channels").and_then(Value::as_array)
+        && let Some(first) = channels.first().and_then(Value::as_object)
+        && let Some((target_type, slug)) =
+            parse_xhamster_target_from_url(&first_truthy_string(first, &["pageURL"]))
+    {
+        return (slug, target_type);
     }
     (String::new(), "creator".to_owned())
 }
@@ -1802,23 +1798,22 @@ pub async fn fetch_xhamster_video_detail(
 
     if vkey.is_empty() {
         vkey = simple_string(meta_model, "idHashSlug");
-        if vkey.is_empty() {
-            if let Some(page) = meta_model.get("pageURL").and_then(Value::as_str) {
-                vkey = extract_xhamster_viewkey(Some(page)).unwrap_or_default();
-            }
+        if vkey.is_empty()
+            && let Some(page) = meta_model.get("pageURL").and_then(Value::as_str)
+        {
+            vkey = extract_xhamster_viewkey(Some(page)).unwrap_or_default();
         }
         if vkey.is_empty() {
             vkey = extract_xhamster_viewkey(Some(&final_url)).unwrap_or_default();
         }
-        if vkey.is_empty() {
-            if let Some(id) = meta_model.get("id") {
-                if crate::parsers::pornhub::video::value_is_truthy(Some(id)) {
-                    vkey = format!(
-                        "xh_{}",
-                        crate::parsers::pornhub::video::truthy_value_string(Some(id))
-                    );
-                }
-            }
+        if vkey.is_empty()
+            && let Some(id) = meta_model.get("id")
+            && crate::parsers::pornhub::video::value_is_truthy(Some(id))
+        {
+            vkey = format!(
+                "xh_{}",
+                crate::parsers::pornhub::video::truthy_value_string(Some(id))
+            );
         }
     }
 
@@ -1892,11 +1887,11 @@ pub async fn fetch_xhamster_video_detail(
         .cloned()
         .unwrap_or_default();
     let mut sources_from_moment = false;
-    if !has_any_raw_source_url(&Value::Object(raw_sources.clone())) {
-        if let Some(moment_sources) = moment_props.get("sources").and_then(Value::as_object) {
-            raw_sources = moment_sources.clone();
-            sources_from_moment = true;
-        }
+    if !has_any_raw_source_url(&Value::Object(raw_sources.clone()))
+        && let Some(moment_sources) = moment_props.get("sources").and_then(Value::as_object)
+    {
+        raw_sources = moment_sources.clone();
+        sources_from_moment = true;
     }
     let raw_rev = initials.get("xplayerRev").cloned().unwrap_or(Value::Null);
     let had_raw_sources = has_any_raw_source_url(&Value::Object(raw_sources.clone()));
@@ -1930,22 +1925,22 @@ pub async fn fetch_xhamster_video_detail(
         extract_hls_master_candidates(&map, pref_codec)
     };
 
-    if had_raw_sources && hls_candidates.is_empty() && mp4_options.is_empty() {
-        if let Some(refreshed_cfg) =
+    if had_raw_sources
+        && hls_candidates.is_empty()
+        && mp4_options.is_empty()
+        && let Some(refreshed_cfg) =
             refresh_xhamster_v2_config_from_html(ctx, &response.text, &final_url, req_timeout).await
-        {
-            if refreshed_cfg != active_cfg {
-                rev_map = decode_xhamster_rev(&raw_rev, Some(&refreshed_cfg));
-                decoded_sources = decode_xhamster_sources(
-                    &Value::Object(raw_sources.clone()),
-                    Some(&rev_map),
-                    Some(&refreshed_cfg),
-                );
-                let map = decoded_sources.as_object().cloned().unwrap_or_default();
-                mp4_options = extract_standard_mp4_options(&map);
-                hls_candidates = extract_hls_master_candidates(&map, pref_codec);
-            }
-        }
+        && refreshed_cfg != active_cfg
+    {
+        rev_map = decode_xhamster_rev(&raw_rev, Some(&refreshed_cfg));
+        decoded_sources = decode_xhamster_sources(
+            &Value::Object(raw_sources.clone()),
+            Some(&rev_map),
+            Some(&refreshed_cfg),
+        );
+        let map = decoded_sources.as_object().cloned().unwrap_or_default();
+        mp4_options = extract_standard_mp4_options(&map);
+        hls_candidates = extract_hls_master_candidates(&map, pref_codec);
     }
 
     if hls_candidates.is_empty()
@@ -2107,13 +2102,12 @@ pub async fn fetch_xhamster_video_detail(
             .iter()
             .find(|variant| !variant.has_separate_audio())
             .cloned();
-        if let Some(lower_muxed) = lower_muxed {
-            if fallback_muxed
+        if let Some(lower_muxed) = lower_muxed
+            && fallback_muxed
                 .as_ref()
                 .is_none_or(|(current, _)| lower_muxed.height > current.height)
-            {
-                fallback_muxed = Some((lower_muxed, effective_master_url.clone()));
-            }
+        {
+            fallback_muxed = Some((lower_muxed, effective_master_url.clone()));
         }
         if fallback_separate.is_none() {
             fallback_separate = Some((candidate, effective_master_url.clone()));
@@ -2142,11 +2136,9 @@ pub async fn fetch_xhamster_video_detail(
                 selected_variant = Some(variant);
                 selected_master_url = master;
             }
-        } else if !mp4_ok {
-            if let Some((variant, master)) = fallback_separate.clone() {
-                selected_variant = Some(variant);
-                selected_master_url = master;
-            }
+        } else if !mp4_ok && let Some((variant, master)) = fallback_separate.clone() {
+            selected_variant = Some(variant);
+            selected_master_url = master;
         }
     }
 

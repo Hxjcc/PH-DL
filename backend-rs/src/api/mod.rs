@@ -158,8 +158,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/settings/rclone/test", post(settings::test_rclone))
         .route(
             "/api/settings/avatar",
-            get(settings::get_account_avatar)
-                .post(settings::upload_account_avatar)
+            post(settings::upload_account_avatar)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    settings::MAX_AVATAR_JSON_BYTES,
+                ))
+                .get(settings::get_account_avatar)
                 .delete(settings::delete_account_avatar),
         )
         .route(

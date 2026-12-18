@@ -168,11 +168,11 @@ impl Drop for HlsReservation {
     }
 }
 
-#[derive(Debug, Clone)]
 struct HlsSegment {
     size: usize,
     data: Option<Vec<u8>>,
     spill: Option<PathBuf>,
+    _reservation: HlsReservation,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -224,16 +224,16 @@ pub fn parse_hls_media_playlist(m3u8_text: &str, base_url: &str) -> HlsMediaPlay
         }
         if let Some(attrs) = line.strip_prefix("#EXT-X-MAP:") {
             has_map_byterange |= MAP_RANGE_RE.is_match(attrs);
-            if let Some(captures) = MAP_URI_RE.captures(attrs) {
-                if let Some(uri) = captures.get(1) {
-                    let next_init = urljoin(base_url, uri.as_str().trim());
-                    if let Some(existing) = init_url.as_ref()
-                        && existing != &next_init
-                    {
-                        has_multiple_maps = true;
-                    }
-                    init_url = Some(next_init);
+            if let Some(captures) = MAP_URI_RE.captures(attrs)
+                && let Some(uri) = captures.get(1)
+            {
+                let next_init = urljoin(base_url, uri.as_str().trim());
+                if let Some(existing) = init_url.as_ref()
+                    && existing != &next_init
+                {
+                    has_multiple_maps = true;
                 }
+                init_url = Some(next_init);
             }
             continue;
         }
@@ -242,25 +242,24 @@ pub fn parse_hls_media_playlist(m3u8_text: &str, base_url: &str) -> HlsMediaPlay
             continue;
         }
         if line.starts_with("#EXT-X-KEY:") {
-            if let Some(captures) = KEY_METHOD_RE.captures(line) {
-                if let Some(method) = captures.get(1) {
-                    let method = method.as_str().trim().to_ascii_uppercase();
-                    if !method.is_empty() && method != "NONE" {
-                        encrypted_method = method;
-                    }
+            if let Some(captures) = KEY_METHOD_RE.captures(line)
+                && let Some(method) = captures.get(1)
+            {
+                let method = method.as_str().trim().to_ascii_uppercase();
+                if !method.is_empty() && method != "NONE" {
+                    encrypted_method = method;
                 }
             }
             continue;
         }
         if line.starts_with("#EXTINF:") {
-            if let Some(captures) = EXTINF_RE.captures(line) {
-                if let Some(raw) = captures.get(1) {
-                    if let Ok(value) = raw.as_str().parse::<f64>() {
-                        let dur = value.max(0.0);
-                        pending_duration = Some(dur);
-                        total_duration += dur;
-                    }
-                }
+            if let Some(captures) = EXTINF_RE.captures(line)
+                && let Some(raw) = captures.get(1)
+                && let Ok(value) = raw.as_str().parse::<f64>()
+            {
+                let dur = value.max(0.0);
+                pending_duration = Some(dur);
+                total_duration += dur;
             }
             continue;
         }
@@ -805,16 +804,7 @@ async fn cancellable_future<T>(
     tokio::pin!(future);
     tokio::select! {
         result = &mut future => Some(result),
-        _ = wait_cancelled_only(stop) => None,
-    }
-}
-
-async fn wait_cancelled_only(stop: &CancelFlag) {
-    loop {
-        if stop.is_cancelled() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        _ = stop.cancelled() => None,
     }
 }
 
@@ -827,7 +817,7 @@ async fn cancellable_sleep(stop: &CancelFlag, seconds: f64) -> bool {
     }
     tokio::select! {
         _ = tokio::time::sleep(Duration::from_secs_f64(seconds)) => true,
-        _ = wait_cancelled_only(stop) => false,
+        _ = stop.cancelled() => false,
     }
 }
 
@@ -981,21 +971,25 @@ enum HlsWriteError {
     Io(std::io::Error),
 }
 
-async fn write_spill_chunk(
+async fn write_spill_chunk<B>(
     file: &Arc<Mutex<File>>,
     guard: &DiskReservationGuard,
-    data: Vec<u8>,
-) -> Result<(), HlsWriteError> {
+    data: B,
+) -> Result<B, HlsWriteError>
+where
+    B: AsRef<[u8]> + Send + 'static,
+{
     let file = file.clone();
     let guard = guard.clone();
-    match tokio::task::spawn_blocking(move || -> Result<(), HlsWriteError> {
+    match tokio::task::spawn_blocking(move || -> Result<B, HlsWriteError> {
         let mut file_guard = file.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let slice = data.as_ref();
         let ticket = guard
-            .write_guard(data.len() as u64)
+            .write_guard(slice.len() as u64)
             .map_err(HlsWriteError::Disk)?;
-        file_guard.write_all(&data).map_err(HlsWriteError::Io)?;
+        file_guard.write_all(slice).map_err(HlsWriteError::Io)?;
         drop(ticket);
-        Ok(())
+        Ok(data)
     })
     .await
     {
@@ -1006,6 +1000,21 @@ async fn write_spill_chunk(
     }
 }
 
+async fn flush_hls_spill(
+    file: &Arc<Mutex<File>>,
+    guard: &DiskReservationGuard,
+    pending: &mut Vec<u8>,
+) -> Result<bool, HlsWriteError> {
+    if pending.is_empty() {
+        return Ok(false);
+    }
+    let buf = std::mem::take(pending);
+    let mut returned = write_spill_chunk(file, guard, buf).await?;
+    returned.clear();
+    *pending = returned;
+    Ok(true)
+}
+
 fn write_hls_segments_blocking(
     file: &Arc<Mutex<File>>,
     segments: Vec<HlsSegment>,
@@ -1013,29 +1022,28 @@ fn write_hls_segments_blocking(
     flush: bool,
 ) -> Result<(), HlsWriteError> {
     let mut file_guard = file.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut blocks: Vec<Vec<u8>> = Vec::new();
-    let write_blocks =
-        |file: &mut File, blocks: &mut Vec<Vec<u8>>, guard: &DiskReservationGuard| {
-            let total: u64 = blocks.iter().map(|block| block.len() as u64).sum();
-            let ticket = guard.write_guard(total).map_err(HlsWriteError::Disk)?;
-            for block in blocks.drain(..) {
-                file.write_all(&block).map_err(HlsWriteError::Io)?;
-            }
-            drop(ticket);
-            Ok::<(), HlsWriteError>(())
-        };
-    for segment in segments {
-        if let Some(data) = segment.data {
+    let mut blocks: Vec<&[u8]> = Vec::new();
+    let write_blocks = |file: &mut File, blocks: &mut Vec<&[u8]>, guard: &DiskReservationGuard| {
+        let total: u64 = blocks.iter().map(|block| block.len() as u64).sum();
+        let ticket = guard.write_guard(total).map_err(HlsWriteError::Disk)?;
+        for block in blocks.drain(..) {
+            file.write_all(block).map_err(HlsWriteError::Io)?;
+        }
+        drop(ticket);
+        Ok::<(), HlsWriteError>(())
+    };
+    for segment in &segments {
+        if let Some(data) = segment.data.as_deref() {
             blocks.push(data);
             continue;
         }
         if !blocks.is_empty() {
             write_blocks(&mut file_guard, &mut blocks, guard)?;
         }
-        let Some(spill) = segment.spill else {
+        let Some(spill) = segment.spill.as_ref() else {
             continue;
         };
-        let mut source = File::open(&spill).map_err(HlsWriteError::Io)?;
+        let mut source = File::open(spill).map_err(HlsWriteError::Io)?;
         let mut copied = 0u64;
         let mut buffer = vec![0u8; HLS_SPILL_COPY_BYTES];
         loop {
@@ -1060,13 +1068,13 @@ fn write_hls_segments_blocking(
                 "HLS 临时分片大小已变化",
             )));
         }
-        let _ = std::fs::remove_file(&spill);
+        let _ = std::fs::remove_file(spill);
     }
     if !blocks.is_empty() {
         let total: u64 = blocks.iter().map(|block| block.len() as u64).sum();
         let ticket = guard.write_guard(total).map_err(HlsWriteError::Disk)?;
         for block in blocks.drain(..) {
-            file_guard.write_all(&block).map_err(HlsWriteError::Io)?;
+            file_guard.write_all(block).map_err(HlsWriteError::Io)?;
         }
         drop(ticket);
         if flush {
@@ -1173,16 +1181,21 @@ async fn attempt_fetch_segment(
         tokio::pin!(acquire);
         tokio::select! {
             result = &mut acquire => {
-                if let Ok(acquired) = result {
-                    permit = Some(acquired);
-                }
+                let Ok(acquired) = result else {
+                    return SegmentAttempt::Stopped;
+                };
+                permit = Some(acquired);
             }
             _ = wait_stop_or_abort(stop, shared) => return SegmentAttempt::Stopped,
         }
     }
     let _permit = permit;
-    let media = match media_http::open_media_response(client, seg_url, headers, site, timeout).await
-    {
+    let request = media_http::open_media_response(client, seg_url, headers, site, timeout);
+    let result = tokio::select! {
+        _ = wait_stop_or_abort(stop, shared) => return SegmentAttempt::Stopped,
+        result = request => result,
+    };
+    let media = match result {
         Ok(media) => media,
         Err(error) => {
             return SegmentAttempt::Error(match error {
@@ -1258,11 +1271,24 @@ async fn attempt_fetch_segment(
     let mut stream = response.bytes_stream();
     let mut aborted_chunk = false;
     let mut last_err: Option<String> = None;
+    let spill_flush_threshold = expected
+        .map(|value| value.min(AIOHTTP_CHUNK_BYTES as u64) as usize)
+        .unwrap_or(AIOHTTP_CHUNK_BYTES)
+        .max(1);
+    let mut spill_pending: Vec<u8> = Vec::new();
+    let mut spill_wrote_any = false;
     let stop_or_abort = wait_stop_or_abort(stop, shared);
     tokio::pin!(stop_or_abort);
     loop {
         let next = tokio::select! {
-            item = stream.next() => item,
+            item = tokio::time::timeout(timeout, stream.next()) => match item {
+                Ok(item) => item,
+                Err(_) => {
+                    last_err = Some("HLS 分片读取超时".to_owned());
+                    aborted_chunk = true;
+                    break;
+                }
+            },
             _ = &mut stop_or_abort => {
                 drop(spill_file.take());
                 if let Some(path) = spill_path.take() {
@@ -1282,6 +1308,9 @@ async fn attempt_fetch_segment(
                 break;
             }
         };
+        if bytes.is_empty() {
+            continue;
+        }
         let n = bytes.len() as u64;
         let upper_limit = expected.unwrap_or(AIOHTTP_MAX_SEGMENT_BYTES);
         if received.saturating_add(n) > upper_limit {
@@ -1290,7 +1319,47 @@ async fn attempt_fetch_segment(
             break;
         }
         if let Some(file) = spill_file.as_ref() {
-            match write_spill_chunk(file, guard, bytes.to_vec()).await {
+            let write_res: Result<(), HlsWriteError> = async {
+                if (!spill_wrote_any || bytes.len() >= spill_flush_threshold)
+                    && spill_pending.is_empty()
+                {
+                    let mut offset = 0usize;
+                    while offset < bytes.len() {
+                        let end = offset.saturating_add(AIOHTTP_CHUNK_BYTES).min(bytes.len());
+                        write_spill_chunk(file, guard, bytes.slice(offset..end)).await?;
+                        spill_wrote_any = true;
+                        offset = end;
+                    }
+                    return Ok(());
+                }
+                if spill_pending.capacity() < spill_flush_threshold {
+                    spill_pending
+                        .reserve_exact(spill_flush_threshold.saturating_sub(spill_pending.len()));
+                }
+                let mut offset = 0usize;
+                while offset < bytes.len() {
+                    let remaining = bytes.len() - offset;
+                    if spill_pending.is_empty() && remaining >= spill_flush_threshold {
+                        let end = offset.saturating_add(AIOHTTP_CHUNK_BYTES).min(bytes.len());
+                        write_spill_chunk(file, guard, bytes.slice(offset..end)).await?;
+                        spill_wrote_any = true;
+                        offset = end;
+                        continue;
+                    }
+                    let take = spill_flush_threshold
+                        .saturating_sub(spill_pending.len())
+                        .min(remaining);
+                    spill_pending.extend_from_slice(&bytes[offset..offset + take]);
+                    offset += take;
+                    if spill_pending.len() >= spill_flush_threshold {
+                        flush_hls_spill(file, guard, &mut spill_pending).await?;
+                        spill_wrote_any = true;
+                    }
+                }
+                Ok(())
+            }
+            .await;
+            match write_res {
                 Ok(()) => {}
                 Err(HlsWriteError::Disk(error)) => {
                     drop(spill_file.take());
@@ -1372,13 +1441,34 @@ async fn attempt_fetch_segment(
             expected.unwrap_or(0)
         ));
     }
+    if let Some(file) = spill_file.as_ref()
+        && !spill_pending.is_empty()
+    {
+        match flush_hls_spill(file, guard, &mut spill_pending).await {
+            Ok(_) => {}
+            Err(HlsWriteError::Disk(error)) => {
+                drop(spill_file.take());
+                if let Some(path) = spill_path.take() {
+                    let _ = spawn_io(move || std::fs::remove_file(&path).or(Ok(()))).await;
+                }
+                return SegmentAttempt::Disk(error);
+            }
+            Err(HlsWriteError::Io(error)) => {
+                drop(spill_file.take());
+                if let Some(path) = spill_path.take() {
+                    let _ = spawn_io(move || std::fs::remove_file(&path).or(Ok(()))).await;
+                }
+                return SegmentAttempt::Error(error.to_string());
+            }
+        }
+    }
     drop(spill_file.take());
     in_flight.disarm();
-    reservation.size = 0;
     SegmentAttempt::Segment(HlsSegment {
         size: received as usize,
         data: if spill_path.is_none() { buffer } else { None },
         spill: spill_path,
+        _reservation: reservation,
     })
 }
 
@@ -1624,15 +1714,6 @@ struct WriterConfig {
     meta: Arc<HlsProgressMeta>,
     total_segments: usize,
     duration_of: Vec<f64>,
-    budget: Option<HlsMemoryBudget>,
-}
-
-fn release_segment_budget(budget: Option<&HlsMemoryBudget>, segment: &HlsSegment) {
-    if let Some(budget) = budget
-        && segment.data.is_some()
-    {
-        budget.release(segment.size);
-    }
 }
 
 async fn run_writer(config: WriterConfig) {
@@ -1698,10 +1779,6 @@ async fn run_writer(config: WriterConfig) {
             >= AIOHTTP_MANIFEST_FLUSH_SEGMENTS
             || now.duration_since(last_manifest_at).as_secs_f64() >= AIOHTTP_MANIFEST_FLUSH_SECONDS
             || next_write_idx >= config.total_segments;
-        let segment_sizes: Vec<(usize, bool)> = segments
-            .iter()
-            .map(|segment| (segment.size, segment.data.is_some()))
-            .collect();
         let file = config.file.clone();
         let guard = config.guard.clone();
         let write_result = match tokio::task::spawn_blocking(move || {
@@ -1714,13 +1791,6 @@ async fn run_writer(config: WriterConfig) {
                 "writer task failed: {error}"
             )))),
         };
-        if let Some(budget) = config.budget.as_ref() {
-            for (size, is_memory) in &segment_sizes {
-                if *is_memory {
-                    budget.release(*size);
-                }
-            }
-        }
         match write_result {
             Ok(()) => {}
             Err(HlsWriteError::Disk(error)) => {
@@ -1823,7 +1893,7 @@ async fn download_hls_aiohttp(
         };
     }
     let _ = proxy_url;
-    let req_timeout = request_timeout.max(10.0);
+    let req_timeout = request_timeout.max(1.0);
     let playlist_timeout = Duration::from_secs_f64(req_timeout);
     let seg_timeout = Duration::from_secs_f64(req_timeout);
 
@@ -1870,7 +1940,13 @@ async fn download_hls_aiohttp(
     let mut playlist: Option<HlsMediaPlaylist> = None;
     let mut playlist_id = String::new();
     for hop in 0..2 {
-        let result = match cancellable_future(stop, fetch_m3u8(active_playlist_url.clone())).await {
+        let request = fetch_m3u8(active_playlist_url.clone());
+        let bounded = async {
+            tokio::time::timeout(playlist_timeout, request)
+                .await
+                .map_err(|_| MediaHttpError::Request("HLS 清单读取超时".to_owned()))?
+        };
+        let result = match cancellable_future(stop, bounded).await {
             None => {
                 return HlsAioOutcome {
                     cancelled: true,
@@ -2225,7 +2301,7 @@ async fn download_hls_aiohttp(
             }
             Ok((Some(segment), _, _)) => {
                 if stop.is_cancelled() {
-                    release_segment_budget(budget.as_ref(), &segment);
+                    drop(segment);
                     let _ = spawn_io({
                         let dir = hls_dir.to_path_buf();
                         move || {
@@ -2252,9 +2328,6 @@ async fn download_hls_aiohttp(
                         "init write task failed: {error}"
                     )))),
                 };
-                if let Some(budget) = budget.as_ref() {
-                    budget.release(init_size as usize);
-                }
                 if let Err(error) = write_result {
                     let _ = spawn_io({
                         let dir = hls_dir.to_path_buf();
@@ -2335,7 +2408,6 @@ async fn download_hls_aiohttp(
             meta: meta.clone(),
             total_segments,
             duration_of: playlist.segment_durations.clone(),
-            budget: budget.clone(),
         };
         let writer_handle = tokio::spawn(run_writer(writer_config));
         let _ = writer_handle.await;
@@ -2371,7 +2443,7 @@ async fn download_hls_aiohttp(
             )
         };
         if cancelled_now {
-            cleanup_ready_segments(&shared, budget.as_ref());
+            cleanup_ready_segments(&shared);
             let _ = spawn_io({
                 let dir = hls_dir.to_path_buf();
                 move || {
@@ -2386,7 +2458,7 @@ async fn download_hls_aiohttp(
             };
         }
         if let Some(fatal) = fatal_outcome {
-            cleanup_ready_segments(&shared, budget.as_ref());
+            cleanup_ready_segments(&shared);
             let _ = spawn_io({
                 let dir = hls_dir.to_path_buf();
                 move || {
@@ -2398,7 +2470,7 @@ async fn download_hls_aiohttp(
             return fatal;
         }
         if completed_now < total_segments {
-            cleanup_ready_segments(&shared, budget.as_ref());
+            cleanup_ready_segments(&shared);
             let _ = spawn_io({
                 let dir = hls_dir.to_path_buf();
                 move || {
@@ -2421,7 +2493,7 @@ async fn download_hls_aiohttp(
         .await;
         let _ = save_manifest(&manifest, &shared).await;
     }
-    cleanup_ready_segments(&shared, budget.as_ref());
+    cleanup_ready_segments(&shared);
     drop(stream_file);
     let _ = spawn_io({
         let dir = hls_dir.to_path_buf();
@@ -2452,21 +2524,12 @@ async fn download_hls_aiohttp(
     }
 }
 
-fn cleanup_ready_segments(shared: &Arc<Mutex<HlsShared>>, budget: Option<&HlsMemoryBudget>) {
-    let mut state = shared
+fn cleanup_ready_segments(shared: &Arc<Mutex<HlsShared>>) {
+    shared
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let segments: Vec<HlsSegment> = state
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
         .ready_buffers
-        .drain()
-        .map(|(_, segment)| segment)
-        .collect();
-    drop(state);
-    if let Some(budget) = budget {
-        for segment in segments {
-            release_segment_budget(Some(budget), &segment);
-        }
-    }
+        .clear();
 }
 
 fn parse_python_int(value: &Value) -> u64 {
@@ -2748,7 +2811,7 @@ pub async fn download_hls_to_mp4(options: HlsDownloadOptions) -> DownloadOutcome
         .disk_budget
         .clone()
         .unwrap_or_else(|| DownloadDiskBudget::new(options.temp_dir.clone(), 0));
-    let req_timeout = options.request_timeout.unwrap_or(30.0).max(10.0);
+    let req_timeout = options.request_timeout.unwrap_or(30.0).max(1.0);
     let stop = options.cancel_event.clone().unwrap_or_else(|| {
         options
             .parse_ctx
@@ -2997,9 +3060,196 @@ pub async fn download_hls_to_mp4(options: HlsDownloadOptions) -> DownloadOutcome
                 should_retry = true;
             }
         }
-        if !should_retry {
-            if let Some(raw) = raw_stream.clone() {
+        if !should_retry && let Some(raw) = raw_stream.clone() {
+            if stop.is_cancelled() {
+                return hls_incomplete(
+                    &hls_dir,
+                    "已取消".to_owned(),
+                    true,
+                    0,
+                    false,
+                    true,
+                    &current_quality,
+                    &url,
+                )
+                .await;
+            }
+            let raw_for_size = raw.clone();
+            let raw_size =
+                match spawn_io(move || std::fs::metadata(&raw_for_size).map(|meta| meta.len()))
+                    .await
+                {
+                    Ok(size) => size,
+                    Err(error) => {
+                        return hls_incomplete(
+                            &hls_dir,
+                            format!("文件读写失败: {error}"),
+                            false,
+                            0,
+                            false,
+                            true,
+                            &current_quality,
+                            &url,
+                        )
+                        .await;
+                    }
+                };
+            {
+                let mut guard = reporter
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.emit(raw_size, raw_size, 0.0, "remuxing");
+            }
+            let remuxed_mp4 = hls_dir.join("remuxed.mp4");
+            {
+                let path = remuxed_mp4.clone();
+                let _ = spawn_io(move || {
+                    let _ = std::fs::remove_file(&path);
+                    Ok(())
+                })
+                .await;
+            }
+            let remux_result: Result<(PathBuf, u64), RemuxError> = async {
+                let _reservation = disk.reserve(raw_size).map_err(RemuxError::Disk)?;
+                let raw_for_ts = raw.clone();
+                let is_ts = spawn_io(move || Ok(looks_like_ts(&raw_for_ts)))
+                    .await
+                    .map_err(|error| RemuxError::Io(error.to_string()))?;
+                let (ok_remux, remux_err) =
+                    remux_stream_to_mp4(&ffmpeg_bin, &raw, &remuxed_mp4, is_ts, &stop).await;
                 if stop.is_cancelled() {
+                    return Err(RemuxError::Cancelled);
+                }
+                if !ok_remux {
+                    last_error = format!("HLS 封装失败: {remux_err}");
+                    if corrupt_input(&remux_err) {
+                        if retried_corrupt_stream {
+                            let raw_path = raw.clone();
+                            let manifest_path = hls_dir.join("manifest.json");
+                            let tmp_manifest = hls_dir.join("manifest.json.tmp");
+                            let _ = spawn_io(move || {
+                                let _ = std::fs::remove_file(&raw_path);
+                                let _ = std::fs::remove_file(&manifest_path);
+                                let _ = std::fs::remove_file(&tmp_manifest);
+                                Ok(())
+                            })
+                            .await;
+                            return Err(RemuxError::NonRetryable(last_error.clone()));
+                        }
+                        let bad = hls_dir.join(BAD_STREAM);
+                        let raw_path = raw.clone();
+                        let bad_path = bad.clone();
+                        let _ = spawn_io(move || std::fs::rename(&raw_path, &bad_path)).await;
+                        retried_corrupt_stream = true;
+                        if let Some(callback) = options.on_log.as_ref() {
+                            callback(
+                                "WARNING",
+                                &format!("{}: 已隔离损坏的 HLS 输入流", options.title),
+                            );
+                        }
+                    }
+                    return Err(RemuxError::Retry);
+                }
+                let final_size = {
+                    let path = remuxed_mp4.clone();
+                    spawn_io(move || {
+                        Ok(std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0))
+                    })
+                    .await
+                    .map_err(|error| RemuxError::Io(error.to_string()))?
+                };
+                let remuxed_path = remuxed_mp4.clone();
+                let min_size = options.min_file_size_bytes;
+                let valid = spawn_io(move || {
+                    Ok(is_valid_video_file(
+                        &remuxed_path,
+                        min_size,
+                        Some(final_size),
+                    ))
+                })
+                .await
+                .map_err(|error| RemuxError::Io(error.to_string()))?;
+                if !valid {
+                    last_error = "封装后的 MP4 未通过完整性校验".to_owned();
+                    return Err(RemuxError::Retry);
+                }
+                if stop.is_cancelled() {
+                    return Err(RemuxError::Cancelled);
+                }
+                let download_dir = options.download_dir.clone();
+                let base_name = base_name.clone();
+                let quality = current_quality.clone();
+                let replace_existing = options.replace_existing;
+                let remuxed_for_move = remuxed_mp4.clone();
+                let final_path = spawn_io(move || {
+                    let mut final_path = download_dir.join(format!("{base_name}.mp4"));
+                    if final_path.exists() && !replace_existing {
+                        let tag = normalized_quality(&quality);
+                        let stem = if tag.is_empty() {
+                            format!("{base_name}.download")
+                        } else {
+                            format!("{base_name}.{tag}p")
+                        };
+                        final_path = download_dir.join(format!("{stem}.mp4"));
+                        let mut suffix = 2u64;
+                        while final_path.exists() {
+                            final_path = download_dir.join(format!("{stem}.{suffix}.mp4"));
+                            suffix = suffix.saturating_add(1);
+                            if suffix == u64::MAX {
+                                break;
+                            }
+                        }
+                    }
+                    std::fs::rename(&remuxed_for_move, &final_path)?;
+                    Ok(final_path)
+                })
+                .await
+                .map_err(|error| RemuxError::Io(error.to_string()))?;
+                Ok((final_path, final_size))
+            }
+            .await;
+            {
+                let path = remuxed_mp4.clone();
+                let _ = spawn_io(move || {
+                    let _ = std::fs::remove_file(&path);
+                    Ok(())
+                })
+                .await;
+            }
+            match remux_result {
+                Ok((final_path, final_size)) => {
+                    let dir = hls_dir.clone();
+                    let _ = spawn_io(move || {
+                        let _ = std::fs::remove_dir_all(&dir);
+                        Ok(())
+                    })
+                    .await;
+                    if let Some(callback) = options.on_log.as_ref() {
+                        callback("INFO", "HLS 下载完成");
+                    }
+                    return DownloadOutcome {
+                        success: true,
+                        local_path: Some(final_path),
+                        file_size: final_size,
+                        quality: current_quality,
+                        download_url: url,
+                        ..DownloadOutcome::default()
+                    };
+                }
+                Err(RemuxError::Disk(error)) => {
+                    return hls_incomplete(
+                        &hls_dir,
+                        error.message,
+                        false,
+                        error.required_bytes,
+                        true,
+                        true,
+                        &current_quality,
+                        &url,
+                    )
+                    .await;
+                }
+                Err(RemuxError::Cancelled) => {
                     return hls_incomplete(
                         &hls_dir,
                         "已取消".to_owned(),
@@ -3012,223 +3262,34 @@ pub async fn download_hls_to_mp4(options: HlsDownloadOptions) -> DownloadOutcome
                     )
                     .await;
                 }
-                let raw_for_size = raw.clone();
-                let raw_size =
-                    match spawn_io(move || std::fs::metadata(&raw_for_size).map(|meta| meta.len()))
-                        .await
-                    {
-                        Ok(size) => size,
-                        Err(error) => {
-                            return hls_incomplete(
-                                &hls_dir,
-                                format!("文件读写失败: {error}"),
-                                false,
-                                0,
-                                false,
-                                true,
-                                &current_quality,
-                                &url,
-                            )
-                            .await;
-                        }
-                    };
-                {
-                    let mut guard = reporter
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    guard.emit(raw_size, raw_size, 0.0, "remuxing");
-                }
-                let remuxed_mp4 = hls_dir.join("remuxed.mp4");
-                {
-                    let path = remuxed_mp4.clone();
-                    let _ = spawn_io(move || {
-                        let _ = std::fs::remove_file(&path);
-                        Ok(())
-                    })
+                Err(RemuxError::NonRetryable(message)) => {
+                    return hls_incomplete(
+                        &hls_dir,
+                        message,
+                        false,
+                        0,
+                        false,
+                        false,
+                        &current_quality,
+                        &url,
+                    )
                     .await;
                 }
-                let remux_result: Result<(PathBuf, u64), RemuxError> = async {
-                    let _reservation = disk.reserve(raw_size).map_err(RemuxError::Disk)?;
-                    let raw_for_ts = raw.clone();
-                    let is_ts = spawn_io(move || Ok(looks_like_ts(&raw_for_ts)))
-                        .await
-                        .map_err(|error| RemuxError::Io(error.to_string()))?;
-                    let (ok_remux, remux_err) =
-                        remux_stream_to_mp4(&ffmpeg_bin, &raw, &remuxed_mp4, is_ts, &stop).await;
-                    if stop.is_cancelled() {
-                        return Err(RemuxError::Cancelled);
-                    }
-                    if !ok_remux {
-                        last_error = format!("HLS 封装失败: {remux_err}");
-                        if corrupt_input(&remux_err) {
-                            if retried_corrupt_stream {
-                                let raw_path = raw.clone();
-                                let manifest_path = hls_dir.join("manifest.json");
-                                let tmp_manifest = hls_dir.join("manifest.json.tmp");
-                                let _ = spawn_io(move || {
-                                    let _ = std::fs::remove_file(&raw_path);
-                                    let _ = std::fs::remove_file(&manifest_path);
-                                    let _ = std::fs::remove_file(&tmp_manifest);
-                                    Ok(())
-                                })
-                                .await;
-                                return Err(RemuxError::NonRetryable(last_error.clone()));
-                            }
-                            let bad = hls_dir.join(BAD_STREAM);
-                            let raw_path = raw.clone();
-                            let bad_path = bad.clone();
-                            let _ = spawn_io(move || std::fs::rename(&raw_path, &bad_path)).await;
-                            retried_corrupt_stream = true;
-                            if let Some(callback) = options.on_log.as_ref() {
-                                callback(
-                                    "WARNING",
-                                    &format!("{}: 已隔离损坏的 HLS 输入流", options.title),
-                                );
-                            }
-                        }
-                        return Err(RemuxError::Retry);
-                    }
-                    let final_size = {
-                        let path = remuxed_mp4.clone();
-                        spawn_io(move || {
-                            Ok(std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0))
-                        })
-                        .await
-                        .map_err(|error| RemuxError::Io(error.to_string()))?
-                    };
-                    let remuxed_path = remuxed_mp4.clone();
-                    let min_size = options.min_file_size_bytes;
-                    let valid = spawn_io(move || {
-                        Ok(is_valid_video_file(
-                            &remuxed_path,
-                            min_size,
-                            Some(final_size),
-                        ))
-                    })
-                    .await
-                    .map_err(|error| RemuxError::Io(error.to_string()))?;
-                    if !valid {
-                        last_error = "封装后的 MP4 未通过完整性校验".to_owned();
-                        return Err(RemuxError::Retry);
-                    }
-                    if stop.is_cancelled() {
-                        return Err(RemuxError::Cancelled);
-                    }
-                    let download_dir = options.download_dir.clone();
-                    let base_name = base_name.clone();
-                    let quality = current_quality.clone();
-                    let replace_existing = options.replace_existing;
-                    let remuxed_for_move = remuxed_mp4.clone();
-                    let final_path = spawn_io(move || {
-                        let mut final_path = download_dir.join(format!("{base_name}.mp4"));
-                        if final_path.exists() && !replace_existing {
-                            let tag = normalized_quality(&quality);
-                            let stem = if tag.is_empty() {
-                                format!("{base_name}.download")
-                            } else {
-                                format!("{base_name}.{tag}p")
-                            };
-                            final_path = download_dir.join(format!("{stem}.mp4"));
-                            let mut suffix = 2u64;
-                            while final_path.exists() {
-                                final_path = download_dir.join(format!("{stem}.{suffix}.mp4"));
-                                suffix = suffix.saturating_add(1);
-                                if suffix == u64::MAX {
-                                    break;
-                                }
-                            }
-                        }
-                        std::fs::rename(&remuxed_for_move, &final_path)?;
-                        Ok(final_path)
-                    })
-                    .await
-                    .map_err(|error| RemuxError::Io(error.to_string()))?;
-                    Ok((final_path, final_size))
-                }
-                .await;
-                {
-                    let path = remuxed_mp4.clone();
-                    let _ = spawn_io(move || {
-                        let _ = std::fs::remove_file(&path);
-                        Ok(())
-                    })
+                Err(RemuxError::Io(message)) => {
+                    return hls_incomplete(
+                        &hls_dir,
+                        format!("文件读写失败: {message}"),
+                        false,
+                        0,
+                        false,
+                        true,
+                        &current_quality,
+                        &url,
+                    )
                     .await;
                 }
-                match remux_result {
-                    Ok((final_path, final_size)) => {
-                        let dir = hls_dir.clone();
-                        let _ = spawn_io(move || {
-                            let _ = std::fs::remove_dir_all(&dir);
-                            Ok(())
-                        })
-                        .await;
-                        if let Some(callback) = options.on_log.as_ref() {
-                            callback("INFO", "HLS 下载完成");
-                        }
-                        return DownloadOutcome {
-                            success: true,
-                            local_path: Some(final_path),
-                            file_size: final_size,
-                            quality: current_quality,
-                            download_url: url,
-                            ..DownloadOutcome::default()
-                        };
-                    }
-                    Err(RemuxError::Disk(error)) => {
-                        return hls_incomplete(
-                            &hls_dir,
-                            error.message,
-                            false,
-                            error.required_bytes,
-                            true,
-                            true,
-                            &current_quality,
-                            &url,
-                        )
-                        .await;
-                    }
-                    Err(RemuxError::Cancelled) => {
-                        return hls_incomplete(
-                            &hls_dir,
-                            "已取消".to_owned(),
-                            true,
-                            0,
-                            false,
-                            true,
-                            &current_quality,
-                            &url,
-                        )
-                        .await;
-                    }
-                    Err(RemuxError::NonRetryable(message)) => {
-                        return hls_incomplete(
-                            &hls_dir,
-                            message,
-                            false,
-                            0,
-                            false,
-                            false,
-                            &current_quality,
-                            &url,
-                        )
-                        .await;
-                    }
-                    Err(RemuxError::Io(message)) => {
-                        return hls_incomplete(
-                            &hls_dir,
-                            format!("文件读写失败: {message}"),
-                            false,
-                            0,
-                            false,
-                            true,
-                            &current_quality,
-                            &url,
-                        )
-                        .await;
-                    }
-                    Err(RemuxError::Retry) => {
-                        should_retry = true;
-                    }
+                Err(RemuxError::Retry) => {
+                    should_retry = true;
                 }
             }
         }

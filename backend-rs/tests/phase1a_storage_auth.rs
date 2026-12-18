@@ -1736,6 +1736,23 @@ async fn videos_repository_query_filters_facets_stats_and_upsert_guards() {
     .await
     .unwrap();
 
+    let empty = VideoQuery {
+        search: "missing-search-result".to_owned(),
+        ..VideoQuery::default()
+    };
+    assert!(repo.query_videos(&empty).await.unwrap().0.is_empty());
+    let named = VideoQuery {
+        uploader: "alice".to_owned(),
+        site: "pornhub".to_owned(),
+        ..VideoQuery::default()
+    };
+    let (rows, _) = repo.query_videos(&named).await.unwrap();
+    assert!(!rows.is_empty());
+    assert!(
+        rows.iter()
+            .all(|row| row["uploader_display_name"] == "Alice Official")
+    );
+
     // Basic filters, site scoping, display-name mapping, and sort order.
     let query = VideoQuery {
         site: "pornhub".to_owned(),

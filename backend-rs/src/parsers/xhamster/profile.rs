@@ -226,30 +226,31 @@ pub async fn resolve_xhamster_target_with_profile(
         let initials = extract_xhamster_initials(&response.text).unwrap_or_default();
         let (avatar_url, display_name) =
             extract_profile_meta_from_initials(&initials, Some(&det_type));
-        if det_type == "users" {
-            if let Some(linked) =
+        if det_type == "users"
+            && let Some(linked) =
                 resolve_xhamster_linked_creator_with_profile(ctx, &det_user, timeout).await
-            {
-                let final_display = if linked.3.is_empty() {
-                    display_name
-                } else {
-                    linked.3
-                };
-                let final_avatar = if linked.4.is_empty() {
-                    avatar_url
-                } else {
-                    linked.4
-                };
-                return Some((linked.0, linked.1, final_display, final_avatar));
-            }
+        {
+            let final_display = if linked.3.is_empty() {
+                display_name
+            } else {
+                linked.3
+            };
+            let final_avatar = if linked.4.is_empty() {
+                avatar_url
+            } else {
+                linked.4
+            };
+            return Some((linked.0, linked.1, final_display, final_avatar));
         }
-        if let Some(first_pages) = first_pages {
-            if det_type == candidate && det_user == norm_user && !initials.is_empty() {
-                let (thumbs, _) =
-                    extract_video_thumb_list_from_initials(&initials, Some(&det_type), false);
-                if !thumbs.is_empty() {
-                    first_pages.remember(&url, response.clone());
-                }
+        if let Some(first_pages) = first_pages
+            && det_type == candidate
+            && det_user == norm_user
+            && !initials.is_empty()
+        {
+            let (thumbs, _) =
+                extract_video_thumb_list_from_initials(&initials, Some(&det_type), false);
+            if !thumbs.is_empty() {
+                first_pages.remember(&url, response.clone());
             }
         }
         return Some((det_type, det_user, display_name, avatar_url));

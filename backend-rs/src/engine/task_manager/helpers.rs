@@ -385,28 +385,68 @@ pub fn existing_temp_size(temp_path: &str, temp_root: &Path) -> u64 {
     0
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalFileError {
+    Missing,
+    Inaccessible,
+    SizeMismatch,
+    TooSmall,
+    Invalid,
+}
+
+pub fn expected_file_size(
+    item: Option<&Map<String, Value>>,
+    ledger: Option<&Map<String, Value>>,
+) -> Option<u64> {
+    item.map(|row| json_i64(row, "bytes_total"))
+        .filter(|n| *n > 0)
+        .or_else(|| {
+            ledger
+                .map(|row| json_i64(row, "file_size"))
+                .filter(|n| *n > 0)
+        })
+        .map(|n| n as u64)
+}
+
 pub fn existing_local_file(
     local_path: &str,
     downloads_root: &Path,
     min_size_bytes: u64,
-) -> Option<(PathBuf, u64)> {
-    let raw = local_path.trim();
-    if raw.is_empty() {
-        return None;
+    expected_size: Option<u64>,
+) -> Result<(PathBuf, u64), LocalFileError> {
+    let path = PathBuf::from(local_path.trim());
+    if path.as_os_str().is_empty() {
+        return Err(LocalFileError::Inaccessible);
     }
-    let path = PathBuf::from(raw);
-    let meta = std::fs::symlink_metadata(&path).ok()?;
-    if meta.file_type().is_symlink()
-        || !meta.is_file()
-        || !is_within_directory(&path, downloads_root)
-    {
-        return None;
+    let meta = std::fs::symlink_metadata(&path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound
+            && path.starts_with(downloads_root)
+            && downloads_root.is_dir()
+        {
+            LocalFileError::Missing
+        } else {
+            LocalFileError::Inaccessible
+        }
+    })?;
+    if !meta.is_file() || !is_within_directory(&path, downloads_root) {
+        return Err(LocalFileError::Inaccessible);
     }
     let size = meta.len();
-    if !is_valid_video_file(&path, min_size_bytes, Some(size)) {
-        return None;
+    if expected_size.is_some_and(|expected| size != expected) {
+        return Err(LocalFileError::SizeMismatch);
     }
-    Some((path, size))
+    if size < min_size_bytes.max(1) {
+        return Err(LocalFileError::TooSmall);
+    }
+    let before =
+        crate::services::file_ops::file_snapshot(&path).ok_or(LocalFileError::Inaccessible)?;
+    if before.st_size != size || !is_valid_video_file(&path, min_size_bytes, expected_size) {
+        return Err(LocalFileError::Invalid);
+    }
+    if crate::services::file_ops::file_snapshot(&path) != Some(before) {
+        return Err(LocalFileError::Inaccessible);
+    }
+    Ok((path, size))
 }
 
 pub fn list_temp_files_in(temp_root: &Path) -> Vec<TempFileEntry> {
@@ -633,12 +673,11 @@ pub fn retry_checkpoint(
         if size == 0 {
             return (String::new(), 0, String::new(), false);
         }
-        let mut cp = read_download_checkpoint(&path);
-        if cp
-            .as_ref()
-            .is_some_and(|c| !viewkey.is_empty() && c.viewkey != viewkey)
+        let cp = read_download_checkpoint(&path);
+        if let Some(c) = &cp
+            && ((!viewkey.is_empty() && c.viewkey != viewkey) || size > c.total)
         {
-            cp = None;
+            return (String::new(), 0, String::new(), false);
         }
         let mut saved = size;
         if let Some(c) = cp.as_ref()
@@ -649,7 +688,10 @@ pub fn retry_checkpoint(
                 return (String::new(), 0, String::new(), false);
             }
         }
-        let quality = cp.map(|c| c.quality).unwrap_or_default();
+        let quality = cp
+            .filter(|c| !c.etag.is_empty())
+            .map(|c| c.quality)
+            .unwrap_or_default();
         return (raw.to_owned(), saved as i64, quality, false);
     }
     (String::new(), 0, String::new(), false)
@@ -767,5 +809,9 @@ pub fn format_export_lines(urls: &[String]) -> String {
             out.push(clean.to_owned());
         }
     }
-    out.join("\n")
+    if out.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", out.join("\n"))
+    }
 }

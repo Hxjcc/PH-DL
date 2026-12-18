@@ -175,17 +175,17 @@ pub async fn perform_subscribe(
     label: &str,
     timeout: f64,
 ) -> SubscribeResult {
-    if let Some(action) = action {
-        if action.site == "xhamster" {
-            return crate::parsers::xhamster::subscriptions::subscribe_xhamster_from_action(
-                ctx,
-                Some(action),
-                referer_url,
-                label,
-                timeout,
-            )
-            .await;
-        }
+    if let Some(action) = action
+        && action.site == "xhamster"
+    {
+        return crate::parsers::xhamster::subscriptions::subscribe_xhamster_from_action(
+            ctx,
+            Some(action),
+            referer_url,
+            label,
+            timeout,
+        )
+        .await;
     }
     let Some(action) = action else {
         return SubscribeResult::new(false, "not_found", "页面未找到订阅按钮");
@@ -396,10 +396,10 @@ pub async fn resolve_target_type(
         if response.status_code >= 400 {
             continue;
         }
-        if let Some(detected) = parse_target_type_from_url(&response.final_url) {
-            if matches!(detected.as_str(), "model" | "pornstar" | "channel") {
-                return Some(detected);
-            }
+        if let Some(detected) = parse_target_type_from_url(&response.final_url)
+            && matches!(detected.as_str(), "model" | "pornstar" | "channel")
+        {
+            return Some(detected);
         }
     }
     None
@@ -411,10 +411,10 @@ fn subscription_url_parts(href: &str) -> Vec<String> {
 
 fn resolve_avatar_url(base_url: &str, raw: &str) -> String {
     let joined = urljoin(base_url, raw.trim());
-    if let Ok(parsed) = url::Url::parse(&joined) {
-        if matches!(parsed.scheme(), "http" | "https") {
-            return joined;
-        }
+    if let Ok(parsed) = url::Url::parse(&joined)
+        && matches!(parsed.scheme(), "http" | "https")
+    {
+        return joined;
     }
     String::new()
 }

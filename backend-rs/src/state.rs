@@ -20,7 +20,7 @@ use crate::engine::task_manager::TaskManager;
 use crate::error::AppResult;
 use crate::events::EventBus;
 use crate::loop_monitor::EventLoopMonitor;
-use crate::parsers::client::TaskTransportFn;
+use crate::parsers::client::{CancelFlag, TaskTransportFn};
 use crate::services::avatar_cache::AvatarCacheService;
 use crate::services::captcha::CaptchaPoster;
 use crate::services::cookie_ops::CookieOpsDeps;
@@ -220,6 +220,7 @@ pub struct AppStateInner {
     pub avatars: AvatarCacheService,
     pub runtime: RuntimeStatus,
     pub tasks: TaskManager,
+    pub shutdown: CancelFlag,
     pub scheduler: Arc<UpdateScheduler>,
     pub playback: PlaybackService,
     pub logins: LoginOperationManager,
@@ -263,7 +264,9 @@ impl AppState {
             events.clone(),
             Arc::new(move |date: String| {
                 let tasks = tasks_sched.clone();
-                Box::pin(async move { tasks.enqueue_scheduled_job(&date).await.ok().flatten() })
+                Box::pin(
+                    async move { tasks.enqueue_scheduled_job(&date).await.map_err(Into::into) },
+                )
             }),
         ));
         let tasks_enqueue = tasks.clone();
@@ -289,6 +292,7 @@ impl AppState {
                 avatars,
                 runtime,
                 tasks,
+                shutdown: CancelFlag::new(),
                 scheduler,
                 playback: PlaybackService::new(),
                 logins: LoginOperationManager::new(),

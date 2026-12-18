@@ -450,7 +450,7 @@ impl<T: Clone + Send + 'static> SingleFlight<T> {
                 Some(flag) => {
                     tokio::select! {
                         _ = &mut notified => {},
-                        _ = wait_cancelled_flag(flag) => {},
+                        _ = flag.cancelled() => {},
                     }
                 }
             }
@@ -764,15 +764,6 @@ impl Drop for WaiterCleanup {
     }
 }
 
-async fn wait_cancelled_flag(flag: &CancelFlag) {
-    loop {
-        if flag.is_cancelled() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
 impl UploadBudget {
     pub fn new(transfers: usize, max_bytes: u64) -> Self {
         Self {
@@ -872,7 +863,7 @@ impl UploadBudget {
                 Some(flag) => {
                     tokio::select! {
                         _ = &mut notified => {},
-                        _ = wait_cancelled_flag(flag) => {},
+                        _ = flag.cancelled() => {},
                     }
                 }
             }
@@ -1457,11 +1448,11 @@ pub fn copy_budget_request(
             if is_rclone_value_flag(name) {
                 flags.insert(name.to_owned(), value.to_owned());
             }
-        } else if is_rclone_value_flag(token) {
-            if let Some(value) = cmd.get(index + 1) {
-                flags.insert(token.clone(), value.clone());
-                index += 1;
-            }
+        } else if is_rclone_value_flag(token)
+            && let Some(value) = cmd.get(index + 1)
+        {
+            flags.insert(token.clone(), value.clone());
+            index += 1;
         }
         index += 1;
     }
@@ -1717,7 +1708,7 @@ impl PrehashTask {
                     }
                     tokio::select! {
                         _ = &mut notified => {},
-                        _ = wait_cancelled_flag(flag) => return None,
+                        _ = flag.cancelled() => return None,
                     }
                 }
                 None => {
@@ -1869,11 +1860,13 @@ impl PrehashManager {
 }
 
 async fn wait_any_cancel(local: &CancelFlag, outer: Option<&CancelFlag>) {
-    loop {
-        if local.is_cancelled() || outer.is_some_and(|flag| flag.is_cancelled()) {
-            return;
+    if let Some(outer) = outer {
+        tokio::select! {
+            _ = local.cancelled() => {}
+            _ = outer.cancelled() => {}
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    } else {
+        local.cancelled().await;
     }
 }
 
@@ -2488,6 +2481,7 @@ struct UploadEntry {
 
 #[derive(Clone)]
 pub struct UploadBatchOptions {
+    pub expected_sizes: HashMap<String, u64>,
     pub session_cache: Option<UploadSessionCache>,
     pub on_progress: Option<UploadProgressCallback>,
     pub on_file_verified: Option<UploadVerifiedCallback>,
@@ -2498,6 +2492,7 @@ pub struct UploadBatchOptions {
 impl Default for UploadBatchOptions {
     fn default() -> Self {
         Self {
+            expected_sizes: HashMap::new(),
             session_cache: None,
             on_progress: None,
             on_file_verified: None,
@@ -2768,155 +2763,155 @@ impl BatchStderrHandler {
                 push_error(&self.inner.errors, &err_field);
             }
         }
-        if self.inner.on_progress.is_some() {
-            if let Some(stats) = parsed.get("stats").and_then(Value::as_object) {
-                let transferring = stats.get("transferring");
-                let transferring_list: &[Value] = match transferring {
-                    Some(Value::Array(items)) => items.as_slice(),
-                    _ => &[],
-                };
-                if !transferring_list.is_empty() {
-                    let fallback_speed = positive_float(stats.get("speed"));
-                    let per_item_fallback = fallback_speed / transferring_list.len().max(1) as f64;
-                    let mut seen_vks: HashSet<String> = HashSet::new();
-                    let mut state = self
+        if self.inner.on_progress.is_some()
+            && let Some(stats) = parsed.get("stats").and_then(Value::as_object)
+        {
+            let transferring = stats.get("transferring");
+            let transferring_list: &[Value] = match transferring {
+                Some(Value::Array(items)) => items.as_slice(),
+                _ => &[],
+            };
+            if !transferring_list.is_empty() {
+                let fallback_speed = positive_float(stats.get("speed"));
+                let per_item_fallback = fallback_speed / transferring_list.len().max(1) as f64;
+                let mut seen_vks: HashSet<String> = HashSet::new();
+                let mut state = self
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let transferred = self
+                    .inner
+                    .transferred
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
+                for item in transferring_list {
+                    let Some(item_obj) = item.as_object() else {
+                        continue;
+                    };
+                    let name = item_obj
+                        .get("name")
+                        .map(|value| match value {
+                            Value::String(text) => text.trim().to_owned(),
+                            Value::Null => String::new(),
+                            other => other.to_string(),
+                        })
+                        .unwrap_or_default();
+                    let base_name = Path::new(&name)
+                        .file_name()
+                        .map(|value| value.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| name.clone());
+                    let matched = self
                         .inner
-                        .state
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let transferred = self
-                        .inner
-                        .transferred
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .clone();
-                    for item in transferring_list {
-                        let Some(item_obj) = item.as_object() else {
-                            continue;
-                        };
-                        let name = item_obj
-                            .get("name")
-                            .map(|value| match value {
-                                Value::String(text) => text.trim().to_owned(),
-                                Value::Null => String::new(),
-                                other => other.to_string(),
-                            })
-                            .unwrap_or_default();
-                        let base_name = Path::new(&name)
-                            .file_name()
-                            .map(|value| value.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| name.clone());
-                        let matched = self
-                            .inner
-                            .by_relative
-                            .get(&name)
-                            .or_else(|| self.inner.by_name.get(&base_name))
-                            .cloned()
-                            .or_else(|| self.inner.sole_entry.clone());
-                        let Some((vk_m, local_total)) = matched else {
-                            continue;
-                        };
-                        if transferred.contains(&vk_m) {
-                            continue;
-                        }
-                        seen_vks.insert(vk_m.clone());
-                        let raw_total = item_obj.get("size");
-                        let total = raw_total
-                            .and_then(|value| value_as_f64(Some(value)))
-                            .filter(|value| *value > 0.0)
-                            .map(|value| value as u64)
-                            .unwrap_or(local_total);
-                        let raw_bytes = item_obj.get("bytes");
-                        let mut sent = raw_bytes
-                            .and_then(|value| value_as_f64(Some(value)))
-                            .filter(|value| *value >= 0.0)
-                            .map(|value| value as u64)
-                            .unwrap_or(0);
-                        if total > 0 {
-                            sent = sent.min(total);
-                        }
-                        let speed = self.smoothed_speed(
-                            &mut state,
-                            &vk_m,
-                            sent,
-                            item_obj
-                                .get("speed")
-                                .and_then(|value| value_as_f64(Some(value))),
-                            item_obj
-                                .get("speedAvg")
-                                .and_then(|value| value_as_f64(Some(value))),
-                            per_item_fallback,
-                        );
-                        state.active_progress.insert(vk_m.clone(), (sent, total));
-                        events.push((vk_m, sent, total, speed, "uploading"));
-                    }
-                    let finished: Vec<String> = state
-                        .active_progress
-                        .keys()
-                        .filter(|key| !seen_vks.contains(*key))
+                        .by_relative
+                        .get(&name)
+                        .or_else(|| self.inner.by_name.get(&base_name))
                         .cloned()
-                        .collect();
-                    for finished_vk in finished {
-                        if let Some((_, done_total)) = state.active_progress.remove(&finished_vk) {
-                            state.speed_windows.remove(&finished_vk);
-                            state.last_speeds.remove(&finished_vk);
-                            events.push((finished_vk, done_total, done_total, 0.0, "uploading"));
-                        }
+                        .or_else(|| self.inner.sole_entry.clone());
+                    let Some((vk_m, local_total)) = matched else {
+                        continue;
+                    };
+                    if transferred.contains(&vk_m) {
+                        continue;
                     }
-                } else if let Some((vk_m, local_total)) = self.inner.sole_entry.clone() {
-                    if self
-                        .inner
-                        .transferred
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .contains(&vk_m)
-                    {
-                        // Mirror Python's early return after Copied confirmation.
-                        return;
+                    seen_vks.insert(vk_m.clone());
+                    let raw_total = item_obj.get("size");
+                    let total = raw_total
+                        .and_then(|value| value_as_f64(Some(value)))
+                        .filter(|value| *value > 0.0)
+                        .map(|value| value as u64)
+                        .unwrap_or(local_total);
+                    let raw_bytes = item_obj.get("bytes");
+                    let mut sent = raw_bytes
+                        .and_then(|value| value_as_f64(Some(value)))
+                        .filter(|value| *value >= 0.0)
+                        .map(|value| value as u64)
+                        .unwrap_or(0);
+                    if total > 0 {
+                        sent = sent.min(total);
                     }
-                    let raw_bytes = stats.get("bytes");
-                    if let Some(bytes_value) = raw_bytes.and_then(|value| value_as_f64(Some(value)))
-                        && bytes_value > 0.0
-                    {
-                        let mut state = self
-                            .inner
-                            .state
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        let bytes = bytes_value as u64;
-                        let sent = if local_total > 0 {
-                            bytes.min(local_total)
-                        } else {
-                            bytes
-                        };
-                        let speed = self.smoothed_speed(
-                            &mut state,
-                            &vk_m,
-                            sent,
-                            stats
-                                .get("speed")
-                                .and_then(|value| value_as_f64(Some(value))),
-                            None,
-                            0.0,
-                        );
-                        state
-                            .active_progress
-                            .insert(vk_m.clone(), (sent, local_total));
-                        events.push((vk_m, sent, local_total, speed, "uploading"));
+                    let speed = self.smoothed_speed(
+                        &mut state,
+                        &vk_m,
+                        sent,
+                        item_obj
+                            .get("speed")
+                            .and_then(|value| value_as_f64(Some(value))),
+                        item_obj
+                            .get("speedAvg")
+                            .and_then(|value| value_as_f64(Some(value))),
+                        per_item_fallback,
+                    );
+                    state.active_progress.insert(vk_m.clone(), (sent, total));
+                    events.push((vk_m, sent, total, speed, "uploading"));
+                }
+                let finished: Vec<String> = state
+                    .active_progress
+                    .keys()
+                    .filter(|key| !seen_vks.contains(*key))
+                    .cloned()
+                    .collect();
+                for finished_vk in finished {
+                    if let Some((_, done_total)) = state.active_progress.remove(&finished_vk) {
+                        state.speed_windows.remove(&finished_vk);
+                        state.last_speeds.remove(&finished_vk);
+                        events.push((finished_vk, done_total, done_total, 0.0, "uploading"));
                     }
-                } else {
+                }
+            } else if let Some((vk_m, local_total)) = self.inner.sole_entry.clone() {
+                if self
+                    .inner
+                    .transferred
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .contains(&vk_m)
+                {
+                    // Mirror Python's early return after Copied confirmation.
+                    return;
+                }
+                let raw_bytes = stats.get("bytes");
+                if let Some(bytes_value) = raw_bytes.and_then(|value| value_as_f64(Some(value)))
+                    && bytes_value > 0.0
+                {
                     let mut state = self
                         .inner
                         .state
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let finished: Vec<String> = state.active_progress.keys().cloned().collect();
-                    for finished_vk in finished {
-                        if let Some((_, done_total)) = state.active_progress.remove(&finished_vk) {
-                            state.speed_windows.remove(&finished_vk);
-                            state.last_speeds.remove(&finished_vk);
-                            events.push((finished_vk, done_total, done_total, 0.0, "uploading"));
-                        }
+                    let bytes = bytes_value as u64;
+                    let sent = if local_total > 0 {
+                        bytes.min(local_total)
+                    } else {
+                        bytes
+                    };
+                    let speed = self.smoothed_speed(
+                        &mut state,
+                        &vk_m,
+                        sent,
+                        stats
+                            .get("speed")
+                            .and_then(|value| value_as_f64(Some(value))),
+                        None,
+                        0.0,
+                    );
+                    state
+                        .active_progress
+                        .insert(vk_m.clone(), (sent, local_total));
+                    events.push((vk_m, sent, local_total, speed, "uploading"));
+                }
+            } else {
+                let mut state = self
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let finished: Vec<String> = state.active_progress.keys().cloned().collect();
+                for finished_vk in finished {
+                    if let Some((_, done_total)) = state.active_progress.remove(&finished_vk) {
+                        state.speed_windows.remove(&finished_vk);
+                        state.last_speeds.remove(&finished_vk);
+                        events.push((finished_vk, done_total, done_total, 0.0, "uploading"));
                     }
                 }
             }
@@ -3236,7 +3231,9 @@ async fn verify_entry(
             .flatten()
     } == Some(entry.snapshot)
     {
-        let _permit = transfer_sem.acquire().await.ok();
+        let Some(_permit) = upload_permit(transfer_sem, cancel_event).await else {
+            return (false, String::new(), "上传已取消".to_owned(), String::new());
+        };
         let forced_opts =
             build_rclone_copy_opts(settings, remote_type, on_progress.is_some(), true);
         let cmd = copyto_cmd(rclone, entry, remote_dir, &forced_opts);
@@ -3326,6 +3323,20 @@ fn copyto_cmd(
     cmd
 }
 
+async fn upload_permit<'a>(
+    semaphore: &'a Semaphore,
+    cancel: Option<&CancelFlag>,
+) -> Option<tokio::sync::SemaphorePermit<'a>> {
+    let Some(cancel) = cancel else {
+        return semaphore.acquire().await.ok();
+    };
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        permit = semaphore.acquire() => permit.ok(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn verify_and_notify(
     entry: &UploadEntry,
@@ -3348,7 +3359,9 @@ async fn verify_and_notify(
     inline_ok: bool,
     partial_same_name: bool,
 ) -> (bool, String, String, String) {
-    let permit = verify_sem.acquire().await.ok();
+    let Some(permit) = upload_permit(verify_sem, cancel_event).await else {
+        return (false, String::new(), "校验已取消".to_owned(), String::new());
+    };
     let (ok, remote_path, reason, fatal_err) = verify_entry(
         entry,
         rclone,
@@ -3419,6 +3432,7 @@ pub async fn upload_file_batch(
         let path_clone = path.clone();
         let root_clone = root.clone();
         let min_size = settings.min_file_size_bytes.max(0) as u64;
+        let expected = options.expected_sizes.get(vk).copied();
         let resolved = tokio::task::spawn_blocking(move || -> Option<(String, FileSnapshot)> {
             let resolved = std::fs::canonicalize(&path_clone).ok()?;
             let relative_path = resolved.strip_prefix(&root_clone).ok()?;
@@ -3430,7 +3444,9 @@ pub async fn upload_file_batch(
             let snapshot = file_snapshot(&path_clone)?;
             if relative.contains('\n')
                 || relative.contains('\r')
-                || !is_valid_video_file(&path_clone, min_size, Some(snapshot.st_size))
+                || expected.is_some_and(|size| size != snapshot.st_size)
+                || !is_valid_video_file(&path_clone, min_size, expected)
+                || file_snapshot(&path_clone) != Some(snapshot)
             {
                 return None;
             }
@@ -3832,7 +3848,13 @@ pub async fn upload_file_batch(
                     );
                 }
                 let outcome = {
-                    let _permit = transfer_sem.acquire().await.ok();
+                    let Some(_permit) = upload_permit(&transfer_sem, cancel_event.as_ref()).await
+                    else {
+                        return (
+                            index,
+                            (false, String::new(), "上传已取消".to_owned(), String::new()),
+                        );
+                    };
                     let cmd = copyto_cmd(&rclone, &entry, &remote_dir, &copy_opts_for_task);
                     run_copy(
                         cmd,

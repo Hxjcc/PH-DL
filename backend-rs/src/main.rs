@@ -18,14 +18,36 @@ use tracing_subscriber::Layer as _;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
+#[cfg(all(test, unix))]
+mod shutdown_tests;
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const HEALTHCHECK_TIMEOUT: Duration = Duration::from_secs(3);
 
 fn usage() -> &'static str {
     "usage: phdl-server [server|healthcheck]"
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("failed to start runtime: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = runtime.block_on(run());
+    // A stalled blocking I/O call must not defeat the server shutdown deadline.
+    runtime.shutdown_timeout(Duration::from_millis(500));
+    result
+}
+
+async fn run() -> ExitCode {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("healthcheck") => {
@@ -164,25 +186,56 @@ async fn run_server() -> ExitCode {
         "PH-DL Rust backend started"
     );
 
-    let serve_result = axum::serve(
+    serve_until(listener, app, state, shutdown_signal()).await
+}
+
+async fn serve_until(
+    listener: tokio::net::TcpListener,
+    app: axum::Router,
+    state: AppState,
+    signal: impl Future<Output = ()>,
+) -> ExitCode {
+    let shutdown = state.shutdown.clone();
+    let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
-    .await;
+    .with_graceful_shutdown(async move { shutdown.cancelled().await })
+    .into_future();
+    tokio::pin!(server);
+    let early_result = tokio::select! {
+        () = signal => None,
+        result = &mut server => Some(result),
+    };
 
-    state.scheduler.stop().await;
-    state.tasks.stop().await;
-    state.logins.shutdown().await;
-    state.playback.close().await;
-    loop_monitor.stop().await;
-    if let Err(err) = db.close().await {
-        eprintln!("failed to close database: {err:#}");
-    }
-    match serve_result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            eprintln!("server error: {err}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    state.shutdown.cancel();
+    state.tasks.begin_shutdown();
+    state.playback.begin_shutdown();
+    let drain = async {
+        match early_result {
+            Some(result) => result,
+            None => server.await,
+        }
+    };
+    let stop = async {
+        let (result, ..) = tokio::join!(
+            drain,
+            state.scheduler.stop(),
+            state.tasks.stop(),
+            state.logins.shutdown(),
+            state.playback.close(),
+            state.loop_monitor.stop(),
+        );
+        result
+    };
+    // Reserve the final second for closing SQLite even if an HTTP peer never drains.
+    let result = tokio::time::timeout_at(deadline - Duration::from_secs(1), stop).await;
+    let closed = tokio::time::timeout_at(deadline, state.db.close()).await;
+    match (result, closed) {
+        (Ok(Ok(())), Ok(Ok(()))) => ExitCode::SUCCESS,
+        (server, db) => {
+            eprintln!("server shutdown incomplete: server={server:?}, db={db:?}");
             ExitCode::FAILURE
         }
     }

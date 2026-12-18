@@ -31,6 +31,7 @@ use crate::state::AppState;
 use super::{parse_bool_param, parse_query, query_get, query_validation_error};
 
 const MAX_AVATAR_BYTES: usize = 2 * 1024 * 1024;
+pub(super) const MAX_AVATAR_JSON_BYTES: usize = 4 * MAX_AVATAR_BYTES.div_ceil(3) + 1024;
 const ACCOUNT_AVATAR_EXTS: [(&str, &str); 4] = [
     (".png", "image/png"),
     (".jpg", "image/jpeg"),

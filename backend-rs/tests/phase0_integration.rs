@@ -508,11 +508,11 @@ async fn startup_password_guard_allows_default_password_when_explicitly_allowed(
     let url = format!("http://127.0.0.1:{port}/api/health");
     let mut healthy = false;
     for _ in 0..50 {
-        if let Ok(response) = client.get(&url).send().await {
-            if response.status().as_u16() == 200 {
-                healthy = true;
-                break;
-            }
+        if let Ok(response) = client.get(&url).send().await
+            && response.status().as_u16() == 200
+        {
+            healthy = true;
+            break;
         }
         if let Ok(Some(status)) = child.try_wait() {
             panic!("server exited early with status {status}");
@@ -527,4 +527,31 @@ async fn startup_password_guard_allows_default_password_when_explicitly_allowed(
         healthy,
         "server should start when insecure default password is explicitly allowed"
     );
+}
+
+#[tokio::test]
+async fn oversized_chunked_page_is_rejected_without_waiting_for_eof() {
+    use futures_util::StreamExt;
+
+    let app = Router::new().route(
+        "/oversized",
+        get(|| async {
+            let chunks = futures_util::stream::iter(0..129)
+                .map(|_| Ok::<_, std::io::Error>(vec![b'x'; 65536]))
+                .chain(futures_util::stream::pending());
+            axum::body::Body::from_stream(chunks)
+        }),
+    );
+    let server = TestServer::start(app).await;
+    let client = SiteHttpClient::new(
+        SiteHttpClientConfig::new("pornhub")
+            .timeout(Duration::from_secs(15))
+            .max_retries(0),
+    )
+    .unwrap();
+    let url = format!("{}/oversized", server.base_url);
+    let result = tokio::time::timeout(Duration::from_secs(5), client.get_text(&url))
+        .await
+        .expect("receiver waited for EOF instead of stopping at the limit");
+    assert!(matches!(result, Err(SiteHttpError::PageTooLarge)));
 }

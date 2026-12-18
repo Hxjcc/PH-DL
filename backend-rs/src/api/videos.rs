@@ -86,13 +86,8 @@ pub async fn list_videos(
             .ok_or_else(|| query_validation_error("include_meta 必须是布尔值"))?,
     };
 
-    let unfiltered = search.trim().is_empty()
-        && uploader.trim().is_empty()
-        && status.trim().is_empty()
-        && quality.trim().is_empty()
-        && time_range.trim().is_empty();
-    let mut filters = VideoQuery {
-        site: site.clone(),
+    let filters = VideoQuery {
+        site,
         search,
         uploader,
         status,
@@ -105,52 +100,14 @@ pub async fn list_videos(
         clamp_page: true,
     };
 
-    let repo = &state.repo;
-    let (items, total, facets, stats) = if include_meta {
-        let snapshot_version = state.db.video_meta_version();
-        let (mut stats, stats_cached) = repo.get_video_stats_with_cache_info(&site).await?;
-        if unfiltered {
-            filters.known_total = stats.get("total").and_then(Value::as_i64);
-        }
-        let (mut items, mut total) = repo.query_videos(&filters).await?;
-        if stats_cached && state.db.video_meta_version() != snapshot_version {
-            let fresh_stats = repo.get_video_stats(&site).await?;
-            if unfiltered {
-                let fresh_total = fresh_stats
-                    .get("total")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0);
-                if video_page_for_total(page, page_size, total)
-                    != video_page_for_total(page, page_size, fresh_total)
-                {
-                    filters.known_total = Some(fresh_total);
-                    let (fresh_items, _) = repo.query_videos(&filters).await?;
-                    items = fresh_items;
-                }
-                total = fresh_total;
-            }
-            stats = fresh_stats;
-        }
-        let facets = repo.get_video_filter_facets(&site).await?;
-        (
-            items,
-            total,
-            Some(Value::Object(facets)),
-            Some(Value::Object(stats)),
-        )
-    } else {
-        let (items, total) = repo.query_videos(&filters).await?;
-        (items, total, None, None)
-    };
-
-    let item_values: Vec<Value> = items.into_iter().map(Value::Object).collect();
+    let history = state.repo.history_page(filters, include_meta).await?;
     Ok(Json(json!({
-        "items": item_values,
-        "total": total,
-        "page": video_page_for_total(page, page_size, total),
+        "items": history.items,
+        "total": history.total,
+        "page": video_page_for_total(page, page_size, history.total),
         "page_size": page_size,
-        "facets": facets.unwrap_or(Value::Null),
-        "stats": stats.unwrap_or(Value::Null),
+        "facets": history.facets,
+        "stats": history.stats,
     })))
 }
 

@@ -666,6 +666,36 @@ async fn downloader_multi_range_parallel_and_single_stream_fallback() {
         );
     }
 
+    // Constrain *secondary* requests across two files, then cancel a third waiter.
+    peak.store(0, Ordering::SeqCst);
+    let slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let limited = |vk| {
+        let mut opts = mp4_options(&dir, vk, vk, &url, "1080p");
+        opts.range_connections = 4;
+        opts.min_multi_range_bytes = RANGE_BYTES;
+        opts.range_semaphore = Some(slots.clone());
+        opts
+    };
+    let (one, two) = tokio::join!(
+        download_mp4_with_resume(limited("vklimit1")),
+        download_mp4_with_resume(limited("vklimit2")),
+    );
+    assert!(one.success && two.success);
+    assert_eq!(peak.load(Ordering::SeqCst), 1);
+    let held = slots.acquire().await.unwrap();
+    let mut waiting = limited("vklimit3");
+    let cancel = CancelFlag::new();
+    waiting.cancel_event = Some(cancel.clone());
+    let task = tokio::spawn(download_mp4_with_resume(waiting));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    cancel.cancel();
+    let outcome = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("permit wait must observe cancellation")
+        .unwrap();
+    assert!(outcome.cancelled);
+    drop(held);
+
     // ETag mismatch on a secondary range degrades to a single full stream.
     let media2 = Arc::new(large_mp4(6 * 1024 * 1024 + 11));
     let requests2 = Arc::new(Mutex::new(Vec::new()));
@@ -1392,6 +1422,244 @@ async fn hls_corrupt_stream_quarantine_and_retry() {
     let quarantine_dir = temp_dir("hls-quarantine-size");
     std::fs::write(quarantine_dir.join("invalid-stream.mp4"), b"corrupt-data").unwrap();
     assert_eq!(media_dir_size(&quarantine_dir), 0);
+}
+
+#[tokio::test]
+async fn mp4_coalesced_small_chunks_and_midstream_resume() {
+    let media = Arc::new(large_mp4(1_300_000));
+    let media_for_full = media.clone();
+    let full_server = spawn_handler(move |_request| {
+        let media = media_for_full.clone();
+        Box::pin(async move {
+            let chunks: Vec<Result<Vec<u8>, std::io::Error>> = media
+                .chunks(16 * 1024)
+                .map(|chunk| Ok(chunk.to_vec()))
+                .collect();
+            let mut resp = Response::new(Body::from_stream(futures_util::stream::iter(chunks)));
+            *resp.status_mut() = StatusCode::OK;
+            resp.headers_mut().insert(
+                header::CONTENT_LENGTH,
+                HeaderValue::from_str(&media.len().to_string()).unwrap(),
+            );
+            resp.headers_mut()
+                .insert(header::ETAG, HeaderValue::from_static("\"coalesce-v1\""));
+            resp
+        })
+    })
+    .await;
+
+    let dir = temp_dir("dl-coalesce-full");
+    let url = format!("{}/video.mp4", full_server.base_url);
+    let progress_events = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let progress_clone = progress_events.clone();
+    let mut options = mp4_options(&dir, "vkcoal1", "CoalesceFull", &url, "1080p");
+    options.range_connections = 1;
+    options.on_progress = Some(Arc::new(move |downloaded, _total, _speed| {
+        progress_clone.lock().unwrap().push(downloaded);
+    }));
+    let outcome = download_mp4_with_resume(options).await;
+    assert!(outcome.success, "error={}", outcome.error);
+    assert_eq!(
+        std::fs::read(outcome.local_path.unwrap()).unwrap(),
+        media.as_slice()
+    );
+    let events = progress_events.lock().unwrap();
+    assert_eq!(events.last().copied(), Some(media.len() as u64));
+
+    // Mid-stream disconnect after 20 * 16 KiB (320 KiB < 512 KiB coalescing threshold)
+    // must flush the buffered bytes to disk so retry resumes from exact byte 327680.
+    let drop_after = 20usize * 16 * 1024;
+    let media_for_resume = media.clone();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let seen_ranges = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let attempts_clone = attempts.clone();
+    let seen_ranges_clone = seen_ranges.clone();
+    let resume_server = spawn_handler(move |request| {
+        let media = media_for_resume.clone();
+        let attempts = attempts_clone.clone();
+        let seen_ranges = seen_ranges_clone.clone();
+        Box::pin(async move {
+            let range = header_value(&request, "range");
+            seen_ranges.lock().unwrap().push(range.clone());
+            let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+            if attempt == 0 {
+                let prefix = media[..drop_after].to_vec();
+                let stream = futures_util::stream::unfold(0usize, move |offset| {
+                    let prefix = prefix.clone();
+                    async move {
+                        if offset < prefix.len() {
+                            let end = (offset + 16 * 1024).min(prefix.len());
+                            Some((
+                                Ok::<Vec<u8>, std::io::Error>(prefix[offset..end].to_vec()),
+                                end,
+                            ))
+                        } else if offset == prefix.len() {
+                            // Let hyper flush all prior 16 KiB frames onto the socket before resetting.
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                            Some((
+                                Err(std::io::Error::new(
+                                    std::io::ErrorKind::ConnectionReset,
+                                    "simulated mid-stream disconnect",
+                                )),
+                                offset + 1,
+                            ))
+                        } else {
+                            None
+                        }
+                    }
+                });
+                let mut resp = Response::new(Body::from_stream(stream));
+                *resp.status_mut() = StatusCode::OK;
+                resp.headers_mut().insert(
+                    header::CONTENT_LENGTH,
+                    HeaderValue::from_str(&media.len().to_string()).unwrap(),
+                );
+                resp.headers_mut()
+                    .insert(header::ETAG, HeaderValue::from_static("\"resume-v1\""));
+                return resp;
+            }
+            let (start, end) =
+                parse_range_bounds(range.as_deref().unwrap_or("bytes=0-"), media.len());
+            let chunks: Vec<Result<Vec<u8>, std::io::Error>> = media[start..end]
+                .chunks(16 * 1024)
+                .map(|chunk| Ok(chunk.to_vec()))
+                .collect();
+            let mut resp = Response::new(Body::from_stream(futures_util::stream::iter(chunks)));
+            *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+            resp.headers_mut().insert(
+                header::CONTENT_RANGE,
+                HeaderValue::from_str(&format!("bytes {start}-{}/{}", end - 1, media.len()))
+                    .unwrap(),
+            );
+            resp.headers_mut().insert(
+                header::CONTENT_LENGTH,
+                HeaderValue::from_str(&(end - start).to_string()).unwrap(),
+            );
+            resp.headers_mut()
+                .insert(header::ETAG, HeaderValue::from_static("\"resume-v1\""));
+            resp
+        })
+    })
+    .await;
+
+    let dir2 = temp_dir("dl-coalesce-resume");
+    let url2 = format!("{}/video.mp4", resume_server.base_url);
+    let mut options2 = mp4_options(&dir2, "vkcoal2", "CoalesceResume", &url2, "1080p");
+    options2.range_connections = 1;
+    options2.max_attempts = 2;
+    options2.retry_delay_base = 0.0;
+    let outcome2 = download_mp4_with_resume(options2).await;
+    assert!(outcome2.success, "error={}", outcome2.error);
+    assert_eq!(
+        std::fs::read(outcome2.local_path.unwrap()).unwrap(),
+        media.as_slice()
+    );
+    let ranges = seen_ranges.lock().unwrap();
+    assert_eq!(ranges.len(), 2);
+    assert_eq!(ranges[0], None);
+    assert_eq!(ranges[1].as_deref(), Some("bytes=327680-"));
+}
+
+#[tokio::test]
+async fn hls_spill_coalesced_small_chunks_preserves_exact_bytes() {
+    let media_dir = temp_dir("hls-spill-coalesce-media");
+    let good_mp4 = media_dir.join("good.mp4");
+    let good_bytes = mp4_payload(0xef);
+    std::fs::write(&good_mp4, &good_bytes).unwrap();
+    let captured_stream = media_dir.join("captured-stream.bin");
+    let script_path = media_dir.join("mock-ffmpeg-capture.sh");
+    let script = format!(
+        r#"#!/bin/sh
+input=""
+out=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "-i" ]; then
+    input="$arg"
+  fi
+  prev="$arg"
+  out="$arg"
+done
+cp "$input" "{captured}"
+cp "{good}" "$out"
+exit 0
+"#,
+        captured = captured_stream.display(),
+        good = good_mp4.display(),
+    );
+    std::fs::write(&script_path, script).unwrap();
+    let mut permissions = std::fs::metadata(&script_path).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&script_path, permissions).unwrap();
+
+    // Two >256 KiB TS segments with deterministic non-repeating bytes, streamed in 16 KiB frames.
+    let seg_len = 300 * 1024 + 37;
+    let mut seg0 = vec![0u8; seg_len];
+    let mut seg1 = vec![0u8; seg_len];
+    for (idx, byte) in seg0.iter_mut().enumerate() {
+        *byte = if idx.is_multiple_of(188) {
+            0x47
+        } else {
+            ((idx * 7 + 3) % 251) as u8
+        };
+    }
+    for (idx, byte) in seg1.iter_mut().enumerate() {
+        *byte = if idx.is_multiple_of(188) {
+            0x47
+        } else {
+            ((idx * 13 + 11) % 251) as u8
+        };
+    }
+    let expected_stream: Vec<u8> = [seg0.as_slice(), seg1.as_slice()].concat();
+    let seg0_arc = Arc::new(seg0);
+    let seg1_arc = Arc::new(seg1);
+    let playlist = "#EXTM3U\n#EXTINF:2,\nseg0.ts\n#EXTINF:2,\nseg1.ts\n#EXT-X-ENDLIST\n";
+    let server = spawn_handler(move |request| {
+        let seg0 = seg0_arc.clone();
+        let seg1 = seg1_arc.clone();
+        Box::pin(async move {
+            let path = request.uri().path().to_owned();
+            if path.ends_with(".m3u8") {
+                return response(200, &[], playlist.as_bytes().to_vec());
+            }
+            let payload = if path.ends_with("seg0.ts") {
+                seg0
+            } else {
+                seg1
+            };
+            let chunks: Vec<Result<Vec<u8>, std::io::Error>> = payload
+                .chunks(16 * 1024)
+                .map(|chunk| Ok(chunk.to_vec()))
+                .collect();
+            let mut resp = Response::new(Body::from_stream(futures_util::stream::iter(chunks)));
+            *resp.status_mut() = StatusCode::OK;
+            resp.headers_mut().insert(
+                header::CONTENT_LENGTH,
+                HeaderValue::from_str(&payload.len().to_string()).unwrap(),
+            );
+            resp
+        })
+    })
+    .await;
+
+    let dir = temp_dir("hls-spill-coalesce");
+    let budget = HlsMemoryBudget::new(1024 * 1024, 4, 1);
+    assert_eq!(budget.payload_limit(), 0);
+    let mut options = hls_options(
+        &dir,
+        "xhSpillCoal",
+        "SpillCoalesce",
+        &format!("{}/video/index.m3u8", server.base_url),
+        "720p",
+        &script_path,
+    );
+    options.memory_budget = Some(budget.clone());
+    options.spill_to_disk = true;
+    options.segment_concurrency = 2;
+    let outcome = download_hls_to_mp4(options).await;
+    assert!(outcome.success, "error={}", outcome.error);
+    assert_eq!(budget.used_bytes(), 0);
+    assert_eq!(std::fs::read(&captured_stream).unwrap(), expected_stream);
 }
 
 // ---------------------------------------------------------------------------
@@ -2282,9 +2550,13 @@ async fn update_scheduler_next_run_and_daily_trigger() {
     let trigger = Arc::new(move |date: String| {
         let triggered = triggered_clone.clone();
         Box::pin(async move {
-            triggered.lock().unwrap().push(date);
-            Some(42i64)
-        }) as Pin<Box<dyn Future<Output = Option<i64>> + Send>>
+            let mut attempts = triggered.lock().unwrap();
+            attempts.push(date);
+            if attempts.len() == 1 {
+                anyhow::bail!("injected storage failure");
+            }
+            Ok(Some(42i64))
+        }) as phdl_backend::engine::scheduler::AutoUpdateTriggerFuture
     });
     let scheduler = UpdateScheduler::new(repo.clone(), events.clone(), trigger)
         .with_poll_interval(Duration::from_millis(20));
@@ -2295,13 +2567,14 @@ async fn update_scheduler_next_run_and_daily_trigger() {
 
     scheduler.start();
     let deadline = Instant::now() + Duration::from_secs(2);
-    while triggered.lock().unwrap().is_empty() && Instant::now() < deadline {
+    while triggered.lock().unwrap().len() < 2 && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     tokio::time::sleep(Duration::from_millis(120)).await;
     scheduler.stop().await;
     let dates = triggered.lock().unwrap().clone();
-    assert_eq!(dates.len(), 1, "trigger should fire once per calendar day");
+    assert_eq!(dates.len(), 2, "retry the failed enqueue exactly once");
+    assert_eq!(dates[0], dates[1]);
     assert_eq!(dates[0], today.format("%Y-%m-%d").to_string());
     let logs = events.recent_logs(10);
     assert!(
@@ -2318,7 +2591,7 @@ async fn update_scheduler_next_run_and_daily_trigger() {
     let scheduler2 = UpdateScheduler::new(
         repo.clone(),
         events.clone(),
-        Arc::new(|_| Box::pin(async { None })),
+        Arc::new(|_| Box::pin(async { Ok(None) })),
     );
     let following = scheduler2.next_run_iso().await.expect("tomorrow");
     let parsed = chrono::DateTime::parse_from_rfc3339(&following).expect("iso");
@@ -2391,4 +2664,337 @@ async fn uploader_unit_helpers_and_downloader_checkpoint_helpers() {
     let _ = Response::new(Body::empty());
     let _ = internal_error("unused helper");
     let _ = SocketAddr::from(([127, 0, 0, 1], 0));
+}
+
+#[tokio::test]
+async fn stalled_body_flushes_before_timeout_then_resumes_exactly() {
+    use futures_util::StreamExt;
+
+    let media = Arc::new(large_mp4(1024 * 1024));
+    let bytes = media.clone();
+    let prefix = 256 * 1024;
+    let offset = Arc::new(AtomicUsize::new(0));
+    let resumed = offset.clone();
+    let server = spawn_handler(move |req| {
+        let bytes = bytes.clone();
+        let resumed = resumed.clone();
+        Box::pin(async move {
+            if let Some(range) = header_value(&req, "range") {
+                let (start, end) = parse_range_bounds(&range, bytes.len());
+                resumed.store(start, Ordering::SeqCst);
+                return response(
+                    206,
+                    &[
+                        ("ETag", "\"idle\"".to_owned()),
+                        (
+                            "Content-Range",
+                            format!("bytes {start}-{}/{}", end - 1, bytes.len()),
+                        ),
+                    ],
+                    bytes[start..end].to_vec(),
+                );
+            }
+            let chunks = bytes[..prefix]
+                .chunks(8192)
+                .map(|b| Ok::<_, std::io::Error>(b.to_vec()))
+                .collect::<Vec<_>>();
+            let stream = futures_util::stream::iter(chunks).chain(futures_util::stream::pending());
+            axum::http::Response::builder()
+                .header(header::CONTENT_LENGTH, bytes.len().to_string())
+                .header(header::ETAG, "\"idle\"")
+                .body(Body::from_stream(stream))
+                .unwrap()
+        })
+    })
+    .await;
+    let dir = temp_dir("idle-timeout");
+    let url = format!("{}/stall.mp4", server.base_url);
+    let mut opts = mp4_options(&dir, "vkidle", "Idle", &url, "720p");
+    opts.max_attempts = 2;
+    opts.range_connections = 1;
+    opts.request_timeout = Some(2.0);
+    let task = tokio::spawn(download_mp4_with_resume(opts));
+    tokio::time::timeout(Duration::from_millis(1500), async {
+        loop {
+            let flushed = std::fs::read_dir(dir.join("temp")).is_ok_and(|entries| {
+                entries.flatten().any(|entry| {
+                    entry
+                        .metadata()
+                        .is_ok_and(|meta| meta.len() == prefix as u64)
+                })
+            });
+            if flushed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the short batch must reach disk while the connection is idle");
+    assert_eq!(offset.load(Ordering::SeqCst), 0);
+    let result = tokio::time::timeout(Duration::from_secs(6), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.success, "{}", result.error);
+    assert_eq!(offset.load(Ordering::SeqCst), prefix);
+    assert_eq!(std::fs::read(result.local_path.unwrap()).unwrap(), *media);
+}
+
+#[tokio::test]
+async fn hls_spilled_init_does_not_release_another_downloads_memory() {
+    use futures_util::StreamExt;
+
+    let dir = temp_dir("shared-hls");
+    let good = dir.join("good.mp4");
+    std::fs::write(&good, mp4_payload(0xab)).unwrap();
+    let ffmpeg = write_mock_ffmpeg(&dir, &good, &dir.join("bad"), &dir.join("log"));
+    let server = spawn_handler(|req| {
+        Box::pin(async move {
+            match req.uri().path() {
+                "/a.m3u8" => response(
+                    200,
+                    &[],
+                    b"#EXTM3U\n#EXTINF:2,\nhold.ts\n#EXT-X-ENDLIST\n".to_vec(),
+                ),
+                "/hold.ts" => {
+                    let stream = futures_util::stream::once(async {
+                        Ok::<_, std::io::Error>(vec![0x47u8; 188])
+                    })
+                    .chain(futures_util::stream::pending());
+                    axum::http::Response::builder()
+                        .header(header::CONTENT_LENGTH, "376")
+                        .body(Body::from_stream(stream))
+                        .unwrap()
+                }
+                "/b.m3u8" => response(
+                    200,
+                    &[],
+                    b"#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2,\nseg.m4s\n#EXT-X-ENDLIST\n"
+                        .to_vec(),
+                ),
+                "/init.mp4" => response(200, &[], vec![1; 32]),
+                _ => response(200, &[], vec![2; 256]),
+            }
+        })
+    })
+    .await;
+    let budget = HlsMemoryBudget::with_limit(376);
+    let options = |key: &str, name: &str| {
+        let url = format!("{}/{name}.m3u8", server.base_url);
+        let mut options = hls_options(&dir, key, name, &url, "720p", &ffmpeg);
+        options.memory_budget = Some(budget.clone());
+        options.spill_to_disk = true;
+        options
+    };
+    let stop = CancelFlag::new();
+    let mut first = options("xhHold1", "a");
+    first.cancel_event = Some(stop.clone());
+    let task = tokio::spawn(download_hls_to_mp4(first));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while budget.used_bytes() != 376 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let other = download_hls_to_mp4(options("xhSpill2", "b")).await;
+    assert!(other.success, "{}", other.error);
+    assert_eq!(budget.used_bytes(), 376);
+    stop.cancel();
+    let cancelled = tokio::time::timeout(Duration::from_secs(3), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(cancelled.cancelled);
+    assert_eq!(budget.used_bytes(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn competing_writers_and_pending_uploads_respect_the_last_slot() {
+    let dir = temp_dir("capacity-race");
+    let budget = DownloadDiskBudget::with_disk_usage_fn(
+        &dir,
+        900,
+        Arc::new(|_| {
+            std::thread::sleep(Duration::from_millis(5));
+            (1000, 0)
+        }),
+    );
+    let gate = Arc::new(std::sync::Barrier::new(2));
+    let mut writers = Vec::new();
+    for _ in 0..2 {
+        let gate = gate.clone();
+        let guard = budget.reserve(0).unwrap();
+        writers.push(std::thread::spawn(move || {
+            gate.wait();
+            guard.write_guard(75).ok()
+        }));
+    }
+    let tickets: Vec<_> = writers
+        .into_iter()
+        .filter_map(|t| t.join().unwrap())
+        .collect();
+    assert_eq!(tickets.len(), 1);
+    assert_eq!(budget.reserved_bytes(), 75);
+    drop(tickets);
+    assert_eq!(budget.reserved_bytes(), 0);
+
+    let scheduler = AdaptiveDiskScheduler::new(
+        &dir,
+        budget,
+        AdaptiveDiskSchedulerOptions {
+            max_pending_upload_files: 1,
+            ..AdaptiveDiskSchedulerOptions::default()
+        },
+    );
+    let cancel = CancelFlag::new();
+    let gate = Arc::new(tokio::sync::Barrier::new(32));
+    let mut contenders = tokio::task::JoinSet::new();
+    for _ in 0..32 {
+        let gate = gate.clone();
+        let scheduler = scheduler.clone();
+        let cancel = cancel.clone();
+        contenders.spawn(async move {
+            gate.wait().await;
+            scheduler.acquire_pending_capacity(&cancel, None, 99).await
+        });
+    }
+    let winner = tokio::time::timeout(Duration::from_secs(2), contenders.join_next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(winner);
+    cancel.cancel();
+    while let Some(result) = contenders.join_next().await {
+        assert!(!result.unwrap(), "more than one upload acquired capacity");
+    }
+    let snapshot = scheduler.snapshot();
+    assert_eq!(snapshot["pending_uploads"], 1);
+    assert_eq!(snapshot["pending_upload_bytes"], 99);
+    scheduler.on_upload_item_released(99).await;
+    assert_eq!(scheduler.snapshot()["pending_uploads"], 0);
+}
+
+#[tokio::test]
+async fn range_checkpoint_coalesces_and_flushes_dirty_ranges_on_cancel() {
+    let pending = Arc::new(AtomicUsize::new(0));
+    let waiting = pending.clone();
+    let server = spawn_handler(move |req| {
+        let waiting = waiting.clone();
+        Box::pin(async move {
+            let total = 5 * RANGE_BYTES as usize;
+            let range = header_value(&req, "range").unwrap();
+            let (start, end) = parse_range_bounds(&range, total);
+            if start >= 3 * RANGE_BYTES as usize {
+                waiting.fetch_add(1, Ordering::SeqCst);
+                return std::future::pending().await;
+            }
+            if start == RANGE_BYTES as usize {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            response(
+                206,
+                &[
+                    ("ETag", "\"ranges\"".to_owned()),
+                    (
+                        "Content-Range",
+                        format!("bytes {start}-{}/{total}", end - 1),
+                    ),
+                ],
+                vec![0x66; end - start],
+            )
+        })
+    })
+    .await;
+    let dir = temp_dir("range-dirty");
+    let url = format!("{}/media.mp4", server.base_url);
+    let cancel = CancelFlag::new();
+    let mut opts = mp4_options(&dir, "vkdirty", "Dirty", &url, "1080p");
+    opts.min_multi_range_bytes = RANGE_BYTES;
+    opts.range_connections = 2;
+    opts.checkpoint_write_interval = 60.0;
+    opts.cancel_event = Some(cancel.clone());
+    let task = tokio::spawn(download_mp4_with_resume(opts));
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while pending.load(Ordering::SeqCst) != 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("both workers should have completed one range each");
+    let part = std::fs::read_dir(dir.join("temp"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.to_string_lossy().ends_with(".mp4.tmp"))
+        .unwrap();
+    assert_eq!(
+        read_download_checkpoint(&part).unwrap().completed_ranges,
+        Some(vec![[0, RANGE_BYTES]])
+    );
+    cancel.cancel();
+    let outcome = tokio::time::timeout(Duration::from_secs(3), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(outcome.cancelled);
+    assert_eq!(outcome.file_size, 3 * RANGE_BYTES);
+    assert_eq!(
+        read_download_checkpoint(&part).unwrap().completed_ranges,
+        Some(vec![[0, 3 * RANGE_BYTES]])
+    );
+}
+
+#[tokio::test]
+async fn hls_playlist_deadline_and_segment_read_timeout_release_resources() {
+    use futures_util::StreamExt;
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let count = attempts.clone();
+    let server = spawn_handler(move |req| {
+        let count = count.clone();
+        Box::pin(async move {
+            if req.uri().path() == "/ok.m3u8" {
+                return response(
+                    200,
+                    &[],
+                    b"#EXTM3U\n#EXTINF:2,\nseg.ts\n#EXT-X-ENDLIST\n".to_vec(),
+                );
+            }
+            if req.uri().path() == "/seg.ts" && count.fetch_add(1, Ordering::SeqCst) > 0 {
+                return response(200, &[], vec![0x47; 188 * 4]);
+            }
+            let stream =
+                futures_util::stream::once(async { Ok::<_, std::io::Error>(vec![0x47; 188]) })
+                    .chain(futures_util::stream::pending());
+            axum::http::Response::builder()
+                .header(header::CONTENT_LENGTH, "752")
+                .body(Body::from_stream(stream))
+                .unwrap()
+        })
+    })
+    .await;
+    let dir = temp_dir("hls-timeout");
+    let good = dir.join("ok.mp4");
+    std::fs::write(&good, mp4_payload(0xed)).unwrap();
+    let ffmpeg = write_mock_ffmpeg(&dir, &good, &dir.join("bad"), &dir.join("log"));
+    let slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let budget = HlsMemoryBudget::with_limit(1024);
+    for (key, path, success) in [("xhWait1", "stall", false), ("xhWait2", "ok", true)] {
+        let url = format!("{}/{path}.m3u8", server.base_url);
+        let mut opts = hls_options(&dir, key, path, &url, "720p", &ffmpeg);
+        opts.request_timeout = Some(1.0);
+        opts.segment_semaphore = Some(slots.clone());
+        opts.memory_budget = Some(budget.clone());
+        opts.spill_to_disk = true;
+        let outcome = tokio::time::timeout(Duration::from_secs(6), download_hls_to_mp4(opts))
+            .await
+            .expect("HLS body stalled indefinitely");
+        assert_eq!(outcome.success, success, "{}", outcome.error);
+        assert_eq!(slots.available_permits(), 1);
+        assert_eq!(budget.used_bytes(), 0);
+    }
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
 }

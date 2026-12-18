@@ -23,7 +23,7 @@ use wreq_util::{Emulation, Platform, Profile};
 use crate::config::RuntimeSettings;
 use crate::error::{AppError, AppResult};
 use crate::parsers::client::{
-    SiteHttpError, TaskHttpClientConfig, TaskHttpContext, TaskTransportFn,
+    CancelFlag, SiteHttpError, TaskHttpClientConfig, TaskHttpContext, TaskTransportFn,
 };
 use crate::parsers::pornhub::video::{
     DetailFetchOptions, MediaSource, fetch_single_video_detail, safe_video_page_url,
@@ -32,6 +32,8 @@ use crate::parsers::urls::{is_cookie_origin, is_media_url, is_site_url};
 use crate::parsers::util::{url_path, urljoin};
 use crate::parsers::xhamster::url::is_xhamster_url;
 
+const MAX_PLAYBACK_CLIENTS: usize = 4;
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(25);
 const REDIRECTS: [u16; 5] = [301, 302, 303, 307, 308];
 const MP4_TYPES: [&str; 4] = [
     "video/mp4",
@@ -232,10 +234,10 @@ impl PlaybackStore {
         if let Some(entry) = self.sessions.get_mut(ticket) {
             if let Some(urls) = entry.hls_asset_urls.get_mut(&index) {
                 while urls.len() > original_count {
-                    if let Some(removed) = urls.pop() {
-                        if let Some(index_map) = entry.hls_asset_index.get_mut(&index) {
-                            index_map.remove(&removed);
-                        }
+                    if let Some(removed) = urls.pop()
+                        && let Some(index_map) = entry.hls_asset_index.get_mut(&index)
+                    {
+                        index_map.remove(&removed);
                     }
                 }
             }
@@ -299,7 +301,8 @@ struct PlaybackInner {
     parser_transport: Mutex<Option<TaskTransportFn>>,
     resolve_slots: Arc<tokio::sync::Semaphore>,
     stream_slots: Arc<tokio::sync::Semaphore>,
-    clients: Mutex<HashMap<Option<String>, wreq::Client>>,
+    clients: Mutex<VecDeque<(Option<String>, wreq::Client)>>,
+    shutdown: CancelFlag,
     prune_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     prune_interval: Mutex<Duration>,
     resolve_timeout: Mutex<Duration>,
@@ -485,7 +488,8 @@ impl PlaybackService {
                 parser_transport: Mutex::new(None),
                 resolve_slots: Arc::new(tokio::sync::Semaphore::new(4)),
                 stream_slots: Arc::new(tokio::sync::Semaphore::new(12)),
-                clients: Mutex::new(HashMap::new()),
+                clients: Mutex::new(VecDeque::new()),
+                shutdown: CancelFlag::new(),
                 prune_task: Mutex::new(None),
                 prune_interval: Mutex::new(Duration::from_secs_f64(PLAYBACK_PRUNE_SECONDS)),
                 resolve_timeout: Mutex::new(Duration::from_secs(35)),
@@ -614,7 +618,14 @@ impl PlaybackService {
         *task = Some(handle);
     }
 
+    pub fn begin_shutdown(&self) {
+        self.inner.shutdown.cancel();
+        self.inner.stream_slots.close();
+        self.inner.resolve_slots.close();
+    }
+
     pub async fn close(&self) {
+        self.begin_shutdown();
         let handle = self
             .inner
             .prune_task
@@ -652,13 +663,16 @@ impl PlaybackService {
             .filter(|value| !value.is_empty())
             .map(str::to_owned);
         {
-            let clients = self
+            let mut clients = self
                 .inner
                 .clients
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(client) = clients.get(&cleaned_proxy) {
-                return Ok(client.clone());
+            if let Some(index) = clients.iter().position(|(key, _)| *key == cleaned_proxy)
+                && let Some((key, client)) = clients.remove(index)
+            {
+                clients.push_back((key, client.clone()));
+                return Ok(client);
             }
         }
         let emulation = Emulation::builder()
@@ -706,7 +720,14 @@ impl PlaybackService {
             .clients
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        clients.insert(cleaned_proxy, client.clone());
+        if self.inner.shutdown.is_cancelled() {
+            return Err(AppError::ServiceUnavailable("播放服务正在关闭".to_owned()));
+        }
+        clients.retain(|(key, _)| *key != cleaned_proxy);
+        if clients.len() >= MAX_PLAYBACK_CLIENTS {
+            clients.pop_front();
+        }
+        clients.push_back((cleaned_proxy, client.clone()));
         Ok(client)
     }
 
@@ -783,7 +804,13 @@ impl PlaybackService {
             let cookie = ctx.cookie_string(true);
             Ok::<_, AppError>((detail, cookie))
         };
-        let (detail, cookie) = match tokio::time::timeout(resolve_timeout, fetch_future).await {
+        let fetch = tokio::select! {
+            _ = self.inner.shutdown.cancelled() => {
+                return Err(AppError::ServiceUnavailable("播放服务正在关闭".to_owned()));
+            }
+            result = tokio::time::timeout(resolve_timeout, fetch_future) => result,
+        };
+        let (detail, cookie) = match fetch {
             Err(_) => {
                 return Err(AppError::GatewayTimeout(
                     "获取播放地址超时，请重试".to_owned(),
@@ -944,6 +971,18 @@ impl PlaybackService {
     }
 
     pub async fn playlist(&self, viewkey: &str, ticket: &str, index: usize) -> AppResult<Response> {
+        let request = self.load_playlist(viewkey, ticket, index);
+        tokio::time::timeout(Duration::from_secs(30), request)
+            .await
+            .map_err(|_| AppError::GatewayTimeout("播放列表读取超时".to_owned()))?
+    }
+
+    async fn load_playlist(
+        &self,
+        viewkey: &str,
+        ticket: &str,
+        index: usize,
+    ) -> AppResult<Response> {
         let snapshot = self.session_snapshot(viewkey, ticket)?;
         if snapshot.format != "hls" || index >= snapshot.sources.len() {
             return Err(AppError::NotFound("没有找到该画质".to_owned()));
@@ -1028,7 +1067,7 @@ impl PlaybackService {
         let url = assets[seg_id].clone();
         let is_playlist =
             !source.audio_url.is_empty() && (url == source.url || url == source.audio_url);
-        self.relay(
+        let relay = self.relay(
             &snapshot,
             &url,
             byte_range,
@@ -1036,8 +1075,11 @@ impl PlaybackService {
             None,
             Some(index),
             is_playlist,
-        )
-        .await
+        );
+        // Nested playlists are identified only after receiving upstream headers.
+        tokio::time::timeout(Duration::from_secs(30), relay)
+            .await
+            .map_err(|_| AppError::GatewayTimeout("播放分片读取超时".to_owned()))?
     }
 
     fn register_hls_asset(&self, ticket: &str, index: usize, url: &str) -> AppResult<usize> {
@@ -1177,8 +1219,13 @@ impl PlaybackService {
             if !snapshot.cookie.is_empty() && is_cookie_origin(&current_url, &snapshot.site) {
                 builder = builder.header("Cookie", snapshot.cookie.as_str());
             }
-            let response = match tokio::time::timeout(Duration::from_secs(25), builder.send()).await
-            {
+            let sent = tokio::select! {
+                _ = self.inner.shutdown.cancelled() => {
+                    return Err(AppError::ServiceUnavailable("播放服务正在关闭".to_owned()));
+                }
+                result = tokio::time::timeout(Duration::from_secs(25), builder.send()) => result,
+            };
+            let response = match sent {
                 Ok(Ok(response)) => response,
                 Ok(Err(_)) | Err(_) => {
                     return Err(AppError::BadGateway(
@@ -1361,15 +1408,25 @@ impl PlaybackService {
             resources,
             ..
         } = upstream;
-        let stream = {
-            let resources = resources;
-            upstream_response.bytes_stream().map(move |chunk| {
-                let _keep = &resources;
-                chunk
-                    .map(|bytes| bytes.to_vec())
-                    .map_err(|err| std::io::Error::other(err.without_uri().to_string()))
-            })
-        };
+        let shutdown = self.inner.shutdown.clone();
+        let state = (upstream_response.bytes_stream(), resources, shutdown);
+        let stream = futures_util::stream::try_unfold(
+            state,
+            |(mut upstream, resources, shutdown)| async move {
+                let next = tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => return Ok(None),
+                    result = tokio::time::timeout(STREAM_IDLE_TIMEOUT, upstream.next()) => {
+                        result.map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
+                    }
+                };
+                match next {
+                    Some(Ok(bytes)) => Ok(Some((bytes.to_vec(), (upstream, resources, shutdown)))),
+                    Some(Err(err)) => Err(std::io::Error::other(err.without_uri().to_string())),
+                    None => Ok(None),
+                }
+            },
+        );
         let mut response = Response::new(Body::from_stream(stream));
         *response.status_mut() = status_code;
         *response.headers_mut() = headers;
@@ -1408,7 +1465,13 @@ impl PlaybackService {
             }
             Ok::<Vec<u8>, AppError>(raw)
         };
-        let mut raw = match tokio::time::timeout(Duration::from_secs(30), read_future).await {
+        let read = tokio::select! {
+            _ = self.inner.shutdown.cancelled() => {
+                return Err(AppError::ServiceUnavailable("播放服务正在关闭".to_owned()));
+            }
+            result = tokio::time::timeout(Duration::from_secs(30), read_future) => result,
+        };
+        let mut raw = match read {
             Err(_) => {
                 return Err(AppError::BadGateway("无法完整读取播放列表".to_owned()));
             }
@@ -1513,5 +1576,36 @@ impl PlaybackService {
             "{}\n",
             rewritten_lines.join("\n")
         )))
+    }
+}
+
+#[cfg(test)]
+mod client_cache_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn proxy_clients_evict_the_least_recently_used_entry() {
+        let service = PlaybackService::new();
+        service.get_http_client(None).unwrap();
+        for port in 1..MAX_PLAYBACK_CLIENTS {
+            let proxy = format!("http://127.0.0.1:{port}");
+            service.get_http_client(Some(&proxy)).unwrap();
+        }
+        service.get_http_client(None).unwrap();
+        service
+            .get_http_client(Some("http://127.0.0.1:8080"))
+            .unwrap();
+        assert_eq!(service.pooled_client_count(), MAX_PLAYBACK_CLIENTS);
+        {
+            let clients = service.inner.clients.lock().unwrap();
+            assert!(clients.iter().any(|(key, _)| key.is_none()));
+            assert!(
+                !clients
+                    .iter()
+                    .any(|(key, _)| key.as_deref() == Some("http://127.0.0.1:1"))
+            );
+        }
+        service.close().await;
+        assert_eq!(service.pooled_client_count(), 0);
     }
 }
