@@ -1,0 +1,13 @@
+# 本地源码构建覆盖配置（仅用于本地开发调试，VPS 生产部署直接用 docker-compose.yml 拉取 GHCR 镜像即可）：
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build --wait
+
+services:
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile

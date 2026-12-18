@@ -1,6 +1,6 @@
 # PH-DL
 
-用于 VPS 的多站点视频追更与按需下载面板（支持 PornHub 与 xHamster），使用 FastAPI、SQLite 和 Vue 3。
+用于 VPS 的多站点视频追更与按需下载面板（支持 PornHub 与 xHamster），使用 Rust (Axum + Tokio)、SQLite 和 Vue 3。
 
 - **自动追更**：按计划检查订阅目标，下载新视频；启用自动上传时，通过 rclone
   上传并核验远端文件，再清理本地，并支持多网盘备用接力与限额冷却自动切换。关闭自动上传的文件不会被追更任务补传。
@@ -13,21 +13,27 @@
 ## 目录
 
 ```text
-backend/
-  app/              API、任务队列、下载、上传和持久化
-  tests/            后端测试和本地样例
-frontend/
-  src/              页面、组件和客户端逻辑
-  public/           静态资源
+backend/            Rust 后端（API、任务队列、解析、下载、上传与 SQLite 持久化）
+frontend/           Vue 3 前端页面、组件与客户端逻辑
 docs/               开发和部署指南
-scripts/            本地开发脚本
 data/               本地运行数据（不进入版本库）
-docker-compose.yml  Docker Compose 部署入口
+docker-compose.yml  Docker Compose 预构建双镜像部署入口（GHCR）
 ```
+
+## 快速部署（推荐：纯预构建镜像，VPS 零编译）
+
+在 VPS 上只需准备 `docker-compose.yml` 与 `.env`（填写 `PHDL_ADMIN_PASSWORD`，可选通过 `PHDL_VERSION=v2.0.0` 锁定版本）：
+
+```bash
+docker compose pull
+docker compose up -d --wait
+```
+
+> 旧版 Python 后端已归档至 `legacy/python` 分支与 `v1-python` 标签。
 
 ## 开始使用
 
 - [本地开发](docs/development.md)：安装依赖、启动服务、运行测试和构建前端。
 - [从 GitHub 拉取、Docker Compose 部署和 OpenResty 接入](docs/deployment.md)
 
-前后端各有自己的依赖清单。生产前端由 Nginx 托管并转发 API；Docker 后端镜像已内置 FFmpeg 与 rclone。PornHub MP4 下载与在线播放无需 FFmpeg，xHamster HLS 视频的无损 MP4 封装依赖 FFmpeg。
+生产镜像通过 GitHub Actions 自动构建并推送到 GHCR（`ghcr.io/hxjcc/phdl-backend` 与 `ghcr.io/hxjcc/phdl-frontend`）；后端镜像已内置 FFmpeg 与 rclone，空载内存约 25 MB。

@@ -2815,13 +2815,16 @@ async fn overview_shape_and_dynamic_fields() {
 
     let healthy = get(&client, &format!("{base}/api/health"), &[]).await;
     assert_eq!(healthy.status, 200);
-    assert_eq!(healthy.json(), json!({"status": "ok", "version": "1.0.0"}));
+    assert_eq!(
+        healthy.json(),
+        json!({"status": "ok", "version": phdl_backend::APP_VERSION})
+    );
     state.runtime.set_worker_healthy(false);
     let unhealthy = get(&client, &format!("{base}/api/health"), &[]).await;
     assert_eq!(unhealthy.status, 503);
     assert_eq!(
         unhealthy.json(),
-        json!({"status": "worker_unavailable", "version": "1.0.0"})
+        json!({"status": "worker_unavailable", "version": phdl_backend::APP_VERSION})
     );
     state.runtime.set_worker_healthy(true);
 

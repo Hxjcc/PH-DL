@@ -1,8 +1,6 @@
 services:
   backend:
-    build:
-      context: ./backend
-      dockerfile: Dockerfile
+    image: ${PHDL_BACKEND_IMAGE:-ghcr.io/hxjcc/phdl-backend}:${PHDL_VERSION:-latest}
     container_name: phdl-backend
     restart: unless-stopped
     stop_grace_period: 45s
@@ -22,15 +20,13 @@ services:
       - ./data:/data
       - "${RCLONE_CONFIG_PATH:-./data/rclone}:/root/.config/rclone"
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
+      test: ["CMD", "/usr/local/bin/phdl-server", "healthcheck"]
       interval: 30s
       timeout: 5s
       retries: 3
 
   frontend:
-    build:
-      context: ./frontend
-      dockerfile: Dockerfile
+    image: ${PHDL_FRONTEND_IMAGE:-ghcr.io/hxjcc/phdl-frontend}:${PHDL_VERSION:-latest}
     container_name: phdl-frontend
     restart: unless-stopped
     depends_on:

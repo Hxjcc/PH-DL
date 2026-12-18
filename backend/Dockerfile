@@ -1,18 +1,32 @@
+FROM lukemathwalker/cargo-chef:latest-rust-1-bookworm AS chef
+WORKDIR /app
+
+FROM chef AS planner
+COPY . .
+RUN cargo chef prepare --recipe-path recipe.json
+
+FROM chef AS builder
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        ca-certificates \
+        clang \
+        cmake \
+        libclang-dev \
+        perl \
+        pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=planner /app/recipe.json recipe.json
+COPY Cargo.lock ./
+RUN cargo chef cook --release --locked --recipe-path recipe.json
+COPY . .
+RUN cargo build --release --locked --bin phdl-server
+
 FROM rclone/rclone:1.76.0 AS rclone
 FROM mwader/static-ffmpeg:9.1 AS ffmpeg
 
-FROM python:3.12-slim
+FROM debian:bookworm-slim
 
-# Keep MALLOC_ARENA_MAX=2 to cap glibc arena RSS across worker threads, but do NOT
-# set MALLOC_TRIM_THRESHOLD_ (which disables glibc's dynamic mmap_threshold and pins it
-# at 128 KiB, causing massive mmap/munmap page-fault churn on 256-512 KiB TLS/HTTP buffers).
-# Idle heap memory is reclaimed after jobs via malloc_trim(0) in app/engine/memory.py.
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1 \
-    MALLOC_ARENA_MAX=2
-
-# Minimal certs & tzdata; copy static rclone and ffmpeg/ffprobe binaries (for HLS lossless remuxing)
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
         tzdata \
@@ -21,19 +35,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=rclone /usr/local/bin/rclone /usr/local/bin/rclone
 COPY --from=ffmpeg /ffmpeg /usr/local/bin/ffmpeg
 COPY --from=ffmpeg /ffprobe /usr/local/bin/ffprobe
+COPY --from=builder /app/target/release/phdl-server /usr/local/bin/phdl-server
 
 WORKDIR /app
 
-# Cache third-party Python dependencies in their own Docker layer
-COPY pyproject.toml /app/pyproject.toml
-RUN mkdir -p /app/app && touch /app/app/__init__.py \
-    && pip install --upgrade pip \
-    && pip install . \
-    && rm -rf /app/app
-
-COPY app /app/app
-RUN pip install --no-deps .
+ENV PHDL_HOST=0.0.0.0 \
+    PHDL_PORT=8000 \
+    PHDL_DATA_DIR=/data \
+    MIMALLOC_EAGER_COMMIT=0 \
+    MIMALLOC_ARENA_EAGER_COMMIT=0 \
+    MIMALLOC_PURGE_DELAY=10
 
 EXPOSE 8000
 
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-proxy-headers", "--no-access-log", "--timeout-graceful-shutdown", "25"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["/usr/local/bin/phdl-server", "healthcheck"]
+
+CMD ["/usr/local/bin/phdl-server"]

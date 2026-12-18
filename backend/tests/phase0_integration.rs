@@ -75,7 +75,7 @@ async fn health_endpoint_returns_ok_and_security_headers() {
     let payload: serde_json::Value = serde_json::from_str(&body).expect("parse health json");
     assert_eq!(
         payload,
-        serde_json::json!({"status": "ok", "version": "1.0.0"})
+        serde_json::json!({"status": "ok", "version": phdl_backend::APP_VERSION})
     );
     assert_eq!(
         headers

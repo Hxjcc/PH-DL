@@ -19,4 +19,4 @@ pub use config::EnvSettings;
 pub use state::AppState;
 
 /// API / application version reported by `/api/health`.
-pub const APP_VERSION: &str = "1.0.0";
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
