@@ -45,7 +45,7 @@ tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 wreq = { version = "6.0.0-rc.31", features = ["brotli", "deflate", "gzip", "socks", "stream", "zstd"] }
-wreq-util = "3.0.0-rc.14"
+wreq-util = { version = "3.0.0-rc.14", features = ["emulation", "emulation-compression"] }
 
 [dev-dependencies]
 tokio-tungstenite = "0.29"

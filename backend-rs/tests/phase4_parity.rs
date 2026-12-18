@@ -848,3 +848,147 @@ async fn python_sqlite_database_opens_losslessly_and_queries_cleanly() {
     assert_eq!(SESSION_COOKIE_NAME, "phdl_session");
     let _ = HeaderValue::from_static("ok");
 }
+
+#[tokio::test]
+async fn pornhub_client_uses_http1_and_chrome_navigation_headers_without_h2_priority() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use phdl_backend::parsers::client::{FetchOptions, TaskHttpClientConfig, TaskHttpContext};
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let mut buf = vec![0u8; 8192];
+        let n = stream.read(&mut buf).await.expect("read req");
+        let raw_req = String::from_utf8_lossy(&buf[..n]).into_owned();
+        let reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+        stream.write_all(reply.as_bytes()).await.expect("write");
+        raw_req
+    });
+
+    let url = format!("http://{addr}/model/demo/videos?page=1");
+    let referer = format!("http://{addr}/");
+    // Leaving `site` unset uses the same default HTTP/1.1 PornHub client builder without
+    // triggering HTTPS auto-upgrade on the plain loopback test socket.
+    let ctx = TaskHttpContext::new(
+        TaskHttpClientConfig::default()
+            .cookie_str("platform=pc; accessAgeDisclaimerPH=1")
+            .timeout_secs(5.0)
+            .max_retries(0),
+    )
+    .expect("build pornhub-mode ctx");
+
+    let res = ctx
+        .fetch_with_pow(&url, FetchOptions::get().referer(referer))
+        .await
+        .expect("fetch loopback");
+    assert_eq!(res.status_code, 200);
+    assert_eq!(res.text, "ok");
+
+    let raw_req = server.await.expect("server join");
+    let lower = raw_req.to_ascii_lowercase();
+    assert!(
+        raw_req.starts_with("GET /model/demo/videos?page=1 HTTP/1.1\r\n"),
+        "expected HTTP/1.1 request line, got:\n{raw_req}"
+    );
+    assert!(
+        lower.contains("accept-encoding: gzip, deflate, br"),
+        "missing Chrome Accept-Encoding header:\n{raw_req}"
+    );
+    assert!(
+        lower.contains("upgrade-insecure-requests: 1"),
+        "missing upgrade-insecure-requests:\n{raw_req}"
+    );
+    assert!(
+        lower.contains("sec-fetch-user: ?1"),
+        "missing sec-fetch-user:\n{raw_req}"
+    );
+    assert!(
+        lower.contains("sec-fetch-site: same-origin"),
+        "expected sec-fetch-site: same-origin for same-origin Referer:\n{raw_req}"
+    );
+    assert!(
+        !lower.contains("\r\npriority:"),
+        "HTTP/1.1 PornHub request must not send HTTP/2-only priority header:\n{raw_req}"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_stale_pow_challenge_with_expired_key_does_not_clobber_solved_key() {
+    use phdl_backend::parsers::client::{FetchOptions, TaskHttpClientConfig, TaskHttpContext};
+
+    const CHALLENGE_HTML: &str = r#"<html><body><script>
+var p=100;
+var s=5;
+if ((s>>0)&1) p+=2*3; else p-=1*1;
+if ((s>>1)&1) p+=10; else p-=4;
+p+=8; n=leastFactor(p);
+document.cookie="KEY="+n+"*"+(p/n)+":"+s+":424242:1";
+location.reload(true);
+</script></body></html>"#;
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(4));
+    let barrier_c = barrier.clone();
+    let ctx = Arc::new(
+        TaskHttpContext::new(
+            TaskHttpClientConfig::default()
+                .site("pornhub")
+                .retry_delay_base(0.0)
+                .min_request_interval(0.0)
+                .transport(Arc::new(move |req: RawHttpRequest| {
+                    let barrier_c = barrier_c.clone();
+                    Box::pin(async move {
+                        if req.cookies.get("KEY").map(String::as_str) == Some("2*55:5:424242:1")
+                            && req.cookies.get("htjschalref").map(String::as_str) == Some("ref123")
+                        {
+                            return Ok(RawHttpResponse {
+                                status_code: 200,
+                                final_url: req.url,
+                                text: "<html>ok</html>".to_owned(),
+                                set_cookies: Vec::new(),
+                                location: None,
+                            });
+                        }
+                        // Hold all 4 initial requests until all are in-flight simultaneously,
+                        // then return PoW challenge with an expired KEY Set-Cookie.
+                        barrier_c.wait().await;
+                        Ok(RawHttpResponse {
+                            status_code: 200,
+                            final_url: req.url,
+                            text: CHALLENGE_HTML.to_owned(),
+                            set_cookies: vec![
+                                "KEY=; Max-Age=0; Path=/".to_owned(),
+                                "htjschalref=ref123; Path=/".to_owned(),
+                            ],
+                            location: None,
+                        })
+                    })
+                })),
+        )
+        .expect("build ctx"),
+    );
+
+    let mut handles = Vec::new();
+    for page in 1..=4 {
+        let ctx = ctx.clone();
+        handles.push(tokio::spawn(async move {
+            let url = format!("https://www.pornhub.com/model/demo/videos?page={page}");
+            ctx.fetch_with_pow(&url, FetchOptions::get()).await
+        }));
+    }
+
+    for handle in handles {
+        let res = handle
+            .await
+            .expect("join")
+            .expect("pow fetch should succeed");
+        assert_eq!(res.status_code, 200);
+        assert_eq!(res.text, "<html>ok</html>");
+    }
+    assert_eq!(ctx.challenge_solve_count(), 1);
+    assert_eq!(ctx.challenge_reuse_count(), 3);
+}

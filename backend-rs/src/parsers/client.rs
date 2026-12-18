@@ -33,7 +33,101 @@ const DEFAULT_MAX_CONCURRENCY: usize = 5;
 const DEFAULT_MAX_REDIRECTS: usize = 10;
 const DEFAULT_RETRY_DELAY_BASE: Duration = Duration::from_millis(500);
 const DEFAULT_RETRY_DELAY_MAX: Duration = Duration::from_secs(5);
-const CHROME_PROFILE: Profile = Profile::Chrome136;
+const CHROME_PROFILES: [Profile; 6] = [
+    Profile::Chrome136,
+    Profile::Chrome131,
+    Profile::Chrome124,
+    Profile::Chrome123,
+    Profile::Chrome120,
+    Profile::Chrome119,
+];
+
+fn choose_chrome_profile() -> Profile {
+    let idx = rand::thread_rng().gen_range(0..CHROME_PROFILES.len());
+    CHROME_PROFILES[idx]
+}
+
+fn site_forces_http1(site: Option<&str>) -> bool {
+    !matches!(
+        site.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("xhamster" | "xh")
+    )
+}
+
+fn is_http2_protocol_error(err: &SiteHttpError) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("http/2")
+        || msg.contains("http2")
+        || msg.contains("h2")
+        || msg.contains("goaway")
+        || msg.contains("stream error")
+}
+
+fn build_chrome_emulation(profile: Profile, force_http1: bool) -> wreq::Emulation {
+    let mut emulation = wreq::IntoEmulation::into_emulation(
+        Emulation::builder()
+            .profile(profile)
+            .platform(Platform::Windows)
+            .http2(!force_http1)
+            .build(),
+    );
+    if force_http1 {
+        emulation.headers.remove("priority");
+        if let Some(tls) = emulation.tls_options.as_mut() {
+            tls.alps_protocols = None;
+        }
+    }
+    emulation
+        .headers
+        .entry("upgrade-insecure-requests")
+        .or_insert_with(|| HeaderValue::from_static("1"));
+    emulation
+        .headers
+        .entry("sec-fetch-user")
+        .or_insert_with(|| HeaderValue::from_static("?1"));
+    emulation
+}
+
+fn build_wreq_client(
+    profile: Profile,
+    force_http1: bool,
+    timeout: Duration,
+    pool_size: usize,
+    proxy_url: Option<&str>,
+) -> Result<wreq::Client, SiteHttpError> {
+    let emulation = build_chrome_emulation(profile, force_http1);
+    let mut builder = wreq::Client::builder()
+        .emulation(emulation)
+        .redirect(Policy::none())
+        .timeout(timeout)
+        .connect_timeout(timeout)
+        .pool_max_size(pool_size)
+        .pool_max_idle_per_host(pool_size);
+    if force_http1 {
+        builder = builder.http1_only();
+    }
+    builder = match proxy_url.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(proxy_url) => {
+            let parsed = Url::parse(proxy_url)
+                .map_err(|err| SiteHttpError::InvalidProxy(err.to_string()))?;
+            match parsed.scheme() {
+                "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h" => {}
+                scheme => {
+                    return Err(SiteHttpError::InvalidProxy(format!(
+                        "unsupported proxy scheme: {scheme}"
+                    )));
+                }
+            }
+            let proxy = wreq::Proxy::all(proxy_url)
+                .map_err(|err| SiteHttpError::InvalidProxy(err.without_uri().to_string()))?;
+            builder.proxy(proxy)
+        }
+        None => builder.no_proxy(),
+    };
+    builder
+        .build()
+        .map_err(|err| SiteHttpError::BuildClient(err.without_uri().to_string()))
+}
 
 pub type CookieOriginMatcher = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
@@ -207,44 +301,14 @@ impl SiteHttpClient {
         let retry_delay_base = config.retry_delay_base;
         let retry_delay_max = config.retry_delay_max;
 
-        let emulation = Emulation::builder()
-            .profile(CHROME_PROFILE)
-            .platform(Platform::Windows)
-            .build();
-        let mut builder = wreq::Client::builder()
-            .emulation(emulation)
-            .redirect(Policy::none())
-            .timeout(timeout)
-            .connect_timeout(timeout)
-            .pool_max_size(max_concurrency.saturating_add(2));
-
-        builder = match config
-            .proxy_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            Some(proxy_url) => {
-                let parsed = Url::parse(proxy_url)
-                    .map_err(|err| SiteHttpError::InvalidProxy(err.to_string()))?;
-                match parsed.scheme() {
-                    "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h" => {}
-                    scheme => {
-                        return Err(SiteHttpError::InvalidProxy(format!(
-                            "unsupported proxy scheme: {scheme}"
-                        )));
-                    }
-                }
-                let proxy = wreq::Proxy::all(proxy_url)
-                    .map_err(|err| SiteHttpError::InvalidProxy(err.without_uri().to_string()))?;
-                builder.proxy(proxy)
-            }
-            None => builder.no_proxy(),
-        };
-
-        let client = builder
-            .build()
-            .map_err(|err| SiteHttpError::BuildClient(err.without_uri().to_string()))?;
+        let force_http1 = site_forces_http1(Some(&config.site));
+        let client = build_wreq_client(
+            choose_chrome_profile(),
+            force_http1,
+            timeout,
+            max_concurrency.saturating_add(2),
+            config.proxy_url.as_deref(),
+        )?;
 
         let trimmed_cookie = config.cookie.trim();
         let cookie = if trimmed_cookie.is_empty() {
@@ -877,7 +941,10 @@ struct PacingState {
 }
 
 enum TaskTransport {
-    Wreq(wreq::Client),
+    Wreq {
+        primary: wreq::Client,
+        http1_fallback: Option<wreq::Client>,
+    },
     Custom(TaskTransportFn),
 }
 
@@ -960,39 +1027,24 @@ impl TaskHttpContext {
             TaskTransport::Custom(transport)
         } else {
             let pool_size = concurrency.saturating_add(2).clamp(4, 16);
-            let emulation = Emulation::builder()
-                .profile(CHROME_PROFILE)
-                .platform(Platform::Windows)
-                .build();
-            let mut builder = wreq::Client::builder()
-                .emulation(emulation)
-                .redirect(Policy::none())
-                .timeout(timeout)
-                .connect_timeout(timeout)
-                .pool_max_size(pool_size);
-            builder = match proxy_url.as_deref() {
-                Some(proxy_url) => {
-                    let parsed = Url::parse(proxy_url)
-                        .map_err(|err| SiteHttpError::InvalidProxy(err.to_string()))?;
-                    match parsed.scheme() {
-                        "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h" => {}
-                        scheme => {
-                            return Err(SiteHttpError::InvalidProxy(format!(
-                                "unsupported proxy scheme: {scheme}"
-                            )));
-                        }
-                    }
-                    let proxy = wreq::Proxy::all(proxy_url).map_err(|err| {
-                        SiteHttpError::InvalidProxy(err.without_uri().to_string())
-                    })?;
-                    builder.proxy(proxy)
-                }
-                None => builder.no_proxy(),
+            let profile = choose_chrome_profile();
+            let force_http1 = site_forces_http1(site.as_deref());
+            let primary = build_wreq_client(
+                profile,
+                force_http1,
+                timeout,
+                pool_size,
+                proxy_url.as_deref(),
+            )?;
+            let http1_fallback = if force_http1 {
+                None
+            } else {
+                build_wreq_client(profile, true, timeout, pool_size, proxy_url.as_deref()).ok()
             };
-            let client = builder
-                .build()
-                .map_err(|err| SiteHttpError::BuildClient(err.without_uri().to_string()))?;
-            TaskTransport::Wreq(client)
+            TaskTransport::Wreq {
+                primary,
+                http1_fallback,
+            }
         };
 
         let allow_url = match config.allow_url {
@@ -1240,10 +1292,16 @@ impl TaskHttpContext {
             }
             let remaining = {
                 let pacing = self.pacing.lock().unwrap_or_else(|e| e.into_inner());
-                pacing
+                let now = Instant::now();
+                let cooldown = pacing
                     .cooldown_until
-                    .map(|until| until.saturating_duration_since(Instant::now()))
-                    .unwrap_or_default()
+                    .map(|until| until.saturating_duration_since(now))
+                    .unwrap_or_default();
+                let pow_settle = pacing
+                    .pow_ready_at
+                    .map(|until| until.saturating_duration_since(now))
+                    .unwrap_or_default();
+                cooldown.max(pow_settle)
             };
             if !remaining.is_zero() {
                 let stagger = if self.retry_delay_base > 0.0 {
@@ -1263,7 +1321,9 @@ impl TaskHttpContext {
             let wait = {
                 let mut pacing = self.pacing.lock().unwrap_or_else(|e| e.into_inner());
                 let now = Instant::now();
-                if pacing.cooldown_until.is_some_and(|until| now < until) {
+                if pacing.cooldown_until.is_some_and(|until| now < until)
+                    || pacing.pow_ready_at.is_some_and(|until| now < until)
+                {
                     continue;
                 }
                 match pacing.next_dispatch_at {
@@ -1352,10 +1412,22 @@ impl TaskHttpContext {
         pacing.pow_ready_at = Some(Instant::now() + duration);
     }
 
-    async fn send_raw(&self, request: RawHttpRequest) -> Result<RawHttpResponse, SiteHttpError> {
+    async fn send_raw(
+        &self,
+        request: RawHttpRequest,
+        use_http1_fallback: bool,
+    ) -> Result<RawHttpResponse, SiteHttpError> {
         match &self.transport {
             TaskTransport::Custom(transport) => transport(request).await,
-            TaskTransport::Wreq(client) => {
+            TaskTransport::Wreq {
+                primary,
+                http1_fallback,
+            } => {
+                let client = if use_http1_fallback {
+                    http1_fallback.as_ref().unwrap_or(primary)
+                } else {
+                    primary
+                };
                 let method = if request.method.eq_ignore_ascii_case("POST") {
                     wreq::Method::POST
                 } else {
@@ -1420,12 +1492,28 @@ impl TaskHttpContext {
         timeout: Duration,
         data: Option<&[u8]>,
         follow_redirects: bool,
+        use_http1_fallback: bool,
     ) -> Result<RawHttpResponse, RawCallError> {
         let mut merged_headers: BTreeMap<String, String> = BTreeMap::new();
         merged_headers.insert("Referer".to_owned(), "https://www.pornhub.com/".to_owned());
         merged_headers.insert("Accept-Language".to_owned(), "en-US,en;q=0.9".to_owned());
         for (name, value) in headers {
             merged_headers.insert(name.clone(), value.clone());
+        }
+        let has_sec_fetch_site = merged_headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("sec-fetch-site"));
+        if !has_sec_fetch_site
+            && let Some(referer) = merged_headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
+                .map(|(_, v)| v.as_str())
+            && let (Ok(ref_url), Ok(req_url)) = (Url::parse(referer), Url::parse(url))
+            && ref_url.scheme() == req_url.scheme()
+            && ref_url.host_str() == req_url.host_str()
+            && ref_url.port_or_known_default() == req_url.port_or_known_default()
+        {
+            merged_headers.insert("sec-fetch-site".to_owned(), "same-origin".to_owned());
         }
         let mut verb = method.to_uppercase();
         let mut current_url = if self.allow_url.is_some() && url.starts_with("http://") {
@@ -1486,15 +1574,18 @@ impl TaskHttpContext {
                 body: body_owned.clone(),
                 timeout,
             };
-            let response = match self.send_raw(raw_request).await {
+            let response = match self.send_raw(raw_request, use_http1_fallback).await {
                 Ok(response) => response,
                 Err(err) => return Err(RawCallError::Transient(err)),
             };
             if response.text.len() > MAX_PAGE_BYTES {
                 return Err(RawCallError::value("页面响应体积超出限制"));
             }
+            let is_pow_challenge = challenge::is_challenge(&response.text);
             let set_cookies = if can_use_cookies {
-                self.absorb_set_cookies(&response.set_cookies);
+                if !is_pow_challenge {
+                    self.absorb_set_cookies(&response.set_cookies);
+                }
                 response.set_cookies.clone()
             } else {
                 Vec::new()
@@ -1563,6 +1654,7 @@ impl TaskHttpContext {
         let mut retries_left: i64 = i64::try_from(initial_retries).unwrap_or(i64::MAX);
         let mut challenge_solves = 0usize;
         let verb = opts.method.to_uppercase();
+        let mut use_http1_fallback = false;
 
         loop {
             if retries_left < 0 {
@@ -1592,6 +1684,7 @@ impl TaskHttpContext {
                     timeout,
                     opts.body.as_deref(),
                     follow_redirects,
+                    use_http1_fallback,
                 )
                 .await;
 
@@ -1608,6 +1701,9 @@ impl TaskHttpContext {
                             &format!("{}多次重试仍失败 ({err_summary}): {url}", opts.log_label),
                         );
                         return Err(TaskHttpError::Message(format!("网络错误 ({err_summary})")));
+                    }
+                    if !use_http1_fallback && is_http2_protocol_error(&err) {
+                        use_http1_fallback = true;
                     }
                     let retry_num = (initial_retries as i64 - retries_left).max(0) as usize;
                     let base = opts.retry_delay_base.unwrap_or(self.retry_delay_base);
@@ -1687,9 +1783,23 @@ impl TaskHttpContext {
                             }
                         };
                         let solve_elapsed = solve_started.elapsed().as_secs_f64();
+                        let parsed_cookies = parse_set_cookie_headers(&raw.set_cookies);
+                        // Absorb any non-PoW session cookies from the winning challenge response
+                        // without letting an expired `KEY` clear our fresh solution.
+                        let non_pow_headers: Vec<String> = raw
+                            .set_cookies
+                            .iter()
+                            .filter(|raw_hdr| {
+                                let name =
+                                    raw_hdr.split('=').next().map(str::trim).unwrap_or_default();
+                                !name.eq_ignore_ascii_case("key")
+                                    && !name.eq_ignore_ascii_case("htjschalref")
+                            })
+                            .cloned()
+                            .collect();
+                        self.absorb_set_cookies(&non_pow_headers);
                         self.discard_deleted_cookie("KEY");
                         self.set_pow_cookie("KEY", &solved_key);
-                        let parsed_cookies = parse_set_cookie_headers(&raw.set_cookies);
                         if let Some(Some(ht_val)) = parsed_cookies.get("htjschalref") {
                             if !ht_val.is_empty() {
                                 self.discard_deleted_cookie("htjschalref");
