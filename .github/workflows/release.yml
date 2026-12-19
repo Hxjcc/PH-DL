@@ -1,0 +1,206 @@
+name: Docker Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: Backend (Rust)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake clang libclang-dev pkg-config perl
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            backend/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('backend/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Check formatting
+        working-directory: backend
+        run: cargo fmt --check
+
+      - name: Run tests
+        working-directory: backend
+        env:
+          TZ: UTC
+        run: cargo test --locked
+
+      - name: Run clippy
+        working-directory: backend
+        run: cargo clippy --all-targets -- -D warnings
+
+  frontend:
+    name: Frontend (Vue)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci --no-audit --no-fund
+
+      - name: Run frontend unit tests, type check & production build
+        working-directory: frontend
+        run: |
+          npm test
+          npm run typecheck
+          npm run build
+
+  compose:
+    name: Docker Compose Smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    needs: [backend, frontend]
+    env:
+      PHDL_ADMIN_PASSWORD: local-compose-ci-password
+      PHDL_VERSION: ci
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build backend image (cached)
+        uses: docker/build-push-action@v6
+        with:
+          context: backend
+          file: backend/Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: ghcr.io/hxjcc/phdl-backend:ci
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,scope=backend,mode=max
+
+      - name: Build frontend image (cached)
+        uses: docker/build-push-action@v6
+        with:
+          context: frontend
+          file: frontend/Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: ghcr.io/hxjcc/phdl-frontend:ci
+          cache-from: type=gha,scope=frontend
+          cache-to: type=gha,scope=frontend,mode=max
+
+      - name: Start services and verify health
+        run: |
+          APP_VER=$(sed -n 's/^version = "\([^"]*\)"/\1/p' backend/Cargo.toml | head -n 1)
+          docker compose up -d --no-build --wait --wait-timeout 120
+          curl -fsS http://127.0.0.1:8080/ | grep -F 'id="app"'
+          curl -fsS http://127.0.0.1:8080/api/health | jq -e --arg v "$APP_VER" '.status == "ok" and .version == $v'
+
+      - name: Show logs on failure
+        if: failure()
+        run: docker compose logs --no-color
+
+      - name: Stop services
+        if: always()
+        run: docker compose down
+
+  publish:
+    name: Publish ${{ matrix.service }} Image
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    needs: [compose]
+    concurrency:
+      group: ghcr-publish-${{ matrix.service }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - service: backend
+            context: backend
+            dockerfile: backend/Dockerfile
+            image_suffix: phdl-backend
+          - service: frontend
+            context: frontend
+            dockerfile: frontend/Dockerfile
+            image_suffix: phdl-frontend
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Compute version and OCI tags
+        id: meta
+        run: |
+          OWNER=$(printf '%s' "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          IMAGE="ghcr.io/${OWNER}/${{ matrix.image_suffix }}"
+          SHORT_SHA=$(printf '%s' "${{ github.sha }}" | cut -c1-12)
+          APP_VER=$(sed -n 's/^version = "\([^"]*\)"/\1/p' backend/Cargo.toml | head -n 1)
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            RAW_VER="${GITHUB_REF_NAME#v}"
+          else
+            RAW_VER="$APP_VER"
+          fi
+          MAJOR=$(printf '%s' "$RAW_VER" | cut -d. -f1)
+          MINOR=$(printf '%s' "$RAW_VER" | cut -d. -f2)
+          {
+            echo "version=${RAW_VER}"
+            echo "tags<<EOF"
+            echo "${IMAGE}:sha-${SHORT_SHA}"
+            echo "${IMAGE}:latest"
+            echo "${IMAGE}:v${RAW_VER}"
+            echo "${IMAGE}:${MAJOR}.${MINOR}"
+            echo "${IMAGE}:${MAJOR}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push amd64 image
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,scope=${{ matrix.service }},mode=max

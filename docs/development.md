@@ -148,12 +148,10 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build -
 
 ## CI 与镜像发布流程
 
-[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 在每次推送到 `main`、打 `v*` 标签或提 PR 时自动执行：
+工作流拆分为两个独立文件，日常提交与版本发布解耦：
 
-1. **Backend (Rust)**：`cargo fmt --check` → `TZ=UTC cargo test --locked` → `cargo clippy --all-targets -- -D warnings`
-2. **Frontend (Vue)**：`npm test` → `npm run typecheck` → `npm run build`
-3. **Docker Compose Smoke**：构建双镜像、启动服务并校验首页与 `/api/health`（含版本号匹配）
-4. **Publish Image**（仅 `push` / 手动触发）：向 GHCR 推送 `linux/amd64` 镜像并打上 `latest`、`vX.Y.Z`、`X.Y`、`X` 与 `sha-<12位>` 标签
+1. **代码检查（[`.github/workflows/ci.yml`](../.github/workflows/ci.yml)）**：推送 `main` 或提 PR 时触发（纯文档改动通过 `paths-ignore` 自动跳过），仅执行 Rust 检查（`fmt` / `test` / `clippy`）与前端检查（`test` / `typecheck` / `build`），不构建 Docker 镜像。
+2. **镜像发布（[`.github/workflows/release.yml`](../.github/workflows/release.yml)）**：仅在推送 `v*` 版本标签（如 `v2.0.1`、或在 GitHub Releases 创建新版本）以及手动触发 `workflow_dispatch` 时运行，依次完成前后端测试 → Docker Compose 冒烟验证 → 向 GHCR 推送 `linux/amd64` 双镜像（打上 `latest`、`vX.Y.Z`、`X.Y`、`X`、`sha-<12位>` 标签）。
 
 ---
 
