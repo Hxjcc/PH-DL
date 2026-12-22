@@ -1392,13 +1392,30 @@ impl TaskHttpContext {
         pacing.current_interval = next;
     }
 
-    async fn wait_for_pacing_and_cooldown(&self) -> bool {
+    /// Acquire an in-flight site permit and claim the next pacing/cooldown slot.
+    ///
+    /// Acquiring the semaphore *before* inspecting cooldown and pacing ensures
+    /// requests that were queued behind `in_flight_sem` always observe any new
+    /// 429/403 cooldown or backoff interval triggered by earlier responses.
+    /// Whenever waiting is required, the permit is dropped before sleeping so
+    /// waiting requests never occupy concurrency slots.
+    async fn acquire_dispatch_permit(
+        &self,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, RawCallError> {
         loop {
             if self.is_cancelled() {
-                return false;
+                return Err(RawCallError::Cancelled);
             }
-            let remaining = {
-                let pacing = self.pacing.lock().unwrap_or_else(|e| e.into_inner());
+            let permit = tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return Err(RawCallError::Cancelled),
+                permit = self.in_flight_sem.clone().acquire_owned() => match permit {
+                    Ok(permit) => permit,
+                    Err(_) => return Err(RawCallError::value("HTTP 并发信号量已关闭")),
+                },
+            };
+            let wait_duration = {
+                let mut pacing = self.pacing.lock().unwrap_or_else(|e| e.into_inner());
                 let now = Instant::now();
                 let cooldown = pacing
                     .cooldown_until
@@ -1408,51 +1425,45 @@ impl TaskHttpContext {
                     .pow_ready_at
                     .map(|until| until.saturating_duration_since(now))
                     .unwrap_or_default();
-                cooldown.max(pow_settle)
-            };
-            if !remaining.is_zero() {
-                let stagger = if self.retry_delay_base > 0.0 {
-                    rand::thread_rng().gen_range(0.05..0.45)
+                let block = cooldown.max(pow_settle);
+                if !block.is_zero() {
+                    let stagger = if self.retry_delay_base > 0.0 {
+                        rand::thread_rng().gen_range(0.05..0.45)
+                    } else {
+                        0.0
+                    };
+                    Some(Duration::from_secs_f64(block.as_secs_f64() + stagger))
+                } else if !self.adaptive_pacing && self.min_request_interval <= 0.0 {
+                    None
                 } else {
-                    0.0
-                };
-                let wait = remaining.as_secs_f64() + stagger;
-                if !self.sleep_cancellable(Duration::from_secs_f64(wait)).await {
-                    return false;
-                }
-                continue;
-            }
-            if !self.adaptive_pacing && self.min_request_interval <= 0.0 {
-                return true;
-            }
-            let wait = {
-                let mut pacing = self.pacing.lock().unwrap_or_else(|e| e.into_inner());
-                let now = Instant::now();
-                if pacing.cooldown_until.is_some_and(|until| now < until)
-                    || pacing.pow_ready_at.is_some_and(|until| now < until)
-                {
-                    continue;
-                }
-                let interval = if self.adaptive_pacing {
-                    pacing.current_interval
-                } else {
-                    self.min_request_interval
-                };
-                if interval <= 0.0 {
-                    return true;
-                }
-                match pacing.next_dispatch_at {
-                    Some(next) if next > now => next.saturating_duration_since(now),
-                    _ => {
-                        let jitter = rand::thread_rng().gen_range(0.75..1.25);
-                        pacing.next_dispatch_at =
-                            Some(now + Duration::from_secs_f64(interval * jitter));
-                        return true;
+                    let interval = if self.adaptive_pacing {
+                        pacing.current_interval
+                    } else {
+                        self.min_request_interval
+                    };
+                    if interval <= 0.0 {
+                        None
+                    } else {
+                        match pacing.next_dispatch_at {
+                            Some(next) if next > now => Some(next.saturating_duration_since(now)),
+                            _ => {
+                                let jitter = rand::thread_rng().gen_range(0.75..1.25);
+                                pacing.next_dispatch_at =
+                                    Some(now + Duration::from_secs_f64(interval * jitter));
+                                None
+                            }
+                        }
                     }
                 }
             };
-            if !self.sleep_cancellable(wait).await {
-                return false;
+            match wait_duration {
+                None => return Ok(permit),
+                Some(wait) => {
+                    drop(permit);
+                    if !self.sleep_cancellable(wait).await {
+                        return Err(RawCallError::Cancelled);
+                    }
+                }
             }
         }
     }
@@ -1496,16 +1507,22 @@ impl TaskHttpContext {
                 (delay, streak)
             }
         };
-        let target = now + Duration::from_secs_f64(delay.max(0.0));
-        if pacing.cooldown_until.is_none_or(|current| target > current) {
-            pacing.cooldown_until = Some(target);
+        if kind != "5xx" {
+            let target = now + Duration::from_secs_f64(delay.max(0.0));
+            if pacing.cooldown_until.is_none_or(|current| target > current) {
+                pacing.cooldown_until = Some(target);
+            }
+            let wait_s = pacing
+                .cooldown_until
+                .map(|until| until.saturating_duration_since(now).as_secs_f64())
+                .unwrap_or(0.0)
+                .max(0.0);
+            (wait_s, streak)
+        } else {
+            // Single-URL 5xx backoff applies to the retrying request only so
+            // healthy concurrent requests can immediately reuse its permit.
+            (delay.max(0.0), streak)
         }
-        let wait_s = pacing
-            .cooldown_until
-            .map(|until| until.saturating_duration_since(now).as_secs_f64())
-            .unwrap_or(0.0)
-            .max(0.0);
-        (wait_s, streak)
     }
 
     fn mark_request_healthy(&self) {
@@ -1694,18 +1711,10 @@ impl TaskHttpContext {
                 body: body_owned.clone(),
                 timeout,
             };
-            // Site-level in-flight cap: acquire a permit right before the actual
-            // network send and release it as soon as the response is back. Retry
-            // backoff, cooldown waits and PoW solving all run outside this scope,
-            // so they never hold a permit and cannot starve healthy requests.
-            let permit = tokio::select! {
-                biased;
-                _ = self.cancel.cancelled() => return Err(RawCallError::Cancelled),
-                permit = self.in_flight_sem.clone().acquire_owned() => match permit {
-                    Ok(permit) => permit,
-                    Err(_) => return Err(RawCallError::value("HTTP 并发信号量已关闭")),
-                },
-            };
+            // Site-level in-flight cap + post-semaphore cooldown/pacing check:
+            // permit is held only across `send_raw` and dropped immediately on
+            // response, cancel, or cooldown wait.
+            let permit = self.acquire_dispatch_permit().await?;
             let result = tokio::select! {
                 _ = self.cancel.cancelled() => {
                     drop(permit);
@@ -1804,9 +1813,6 @@ impl TaskHttpContext {
                 return Err(TaskHttpError::Message("未知请求错误".to_owned()));
             }
             if self.is_cancelled() {
-                return Err(TaskHttpError::Cancelled);
-            }
-            if !self.wait_for_pacing_and_cooldown().await {
                 return Err(TaskHttpError::Cancelled);
             }
             let generation_before = self.challenge_generation.load(Ordering::SeqCst);

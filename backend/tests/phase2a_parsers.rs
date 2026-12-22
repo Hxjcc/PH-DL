@@ -4461,7 +4461,7 @@ async fn r3_task_http_context_releases_semaphore_permit_during_retry_backoff() {
                     return Ok(RawHttpResponse {
                         status_code: 503,
                         text: "unavailable".to_owned(),
-                        final_url: req.url,
+                        final_url: req.url.clone(),
                         location: None,
                         set_cookies: Vec::new(),
                     });
@@ -4821,4 +4821,153 @@ async fn pornhub_real_single_page_empty_showing_info_stops_in_one_request() {
     assert_eq!(listed.len(), 2);
     assert_eq!(fetched.lock().unwrap().len(), 1);
     assert_eq!(*discovered.lock().unwrap(), vec![1]);
+}
+
+#[tokio::test]
+async fn pornhub_middle_duplicate_page_continues_within_known_pages() {
+    let ctx = test_ctx(None, |req| {
+        let page: i64 = url::Url::parse(&req.url)
+            .ok()
+            .and_then(|u| {
+                u.query_pairs()
+                    .find(|(k, _)| k == "page")
+                    .and_then(|(_, v)| v.parse::<i64>().ok())
+            })
+            .unwrap_or(1);
+        let (vkey, title, next_li) = match page {
+            1 => (
+                "vkDupA",
+                "Video A",
+                r#"<li class="page_next"><a href="/model/dup/videos?page=2">Next</a></li>"#,
+            ),
+            2 => (
+                "vkDupA",
+                "Video A",
+                r#"<li class="page_next"><a href="/model/dup/videos?page=3">Next</a></li>"#,
+            ),
+            3 => (
+                "vkDupB",
+                "Video B",
+                r#"<li class="page_next disabled"><a href="">Next</a></li>"#,
+            ),
+            _ => {
+                return Ok(RawHttpResponse {
+                    status_code: 404,
+                    text: String::new(),
+                    final_url: req.url.clone(),
+                    location: None,
+                    set_cookies: Vec::new(),
+                });
+            }
+        };
+        let html = format!(
+            r#"<html><body>
+              <ul id="mostRecentVideosSection" class="videos">
+                <li class="videoBox" data-video-vkey="{vkey}"><a href="/view_video.php?viewkey={vkey}" title="{title}"></a></li>
+              </ul>
+              <div class="pagination3"><ul>
+                <li class="page_current"><span>{page}</span></li>
+                <li class="page_number"><a href="/model/dup/videos?page=3">3</a></li>
+                {next_li}
+              </ul></div>
+            </body></html>"#
+        );
+        Ok(ok_for(req, html))
+    });
+    let discovered = Arc::new(Mutex::new(Vec::<i64>::new()));
+    let disc_c = discovered.clone();
+    let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+    let errs_c = errors.clone();
+    let mut opts = ScanListOptions::default();
+    opts.page_concurrency = 4;
+    opts.delay_min = 0.0;
+    opts.delay_max = 0.0;
+    opts.on_pages_discovered = Some(Arc::new(move |pages| {
+        let out = disc_c.clone();
+        Box::pin(async move { out.lock().unwrap().push(pages) })
+    }));
+    opts.on_error = Some(Arc::new(move |err| {
+        errs_c.lock().unwrap().push(err);
+    }));
+
+    let listed = scan_list_pages(
+        &ctx,
+        "https://www.pornhub.com/model/dup/videos",
+        &SelectorSettings::default(),
+        opts,
+    )
+    .await;
+    let vkeys: Vec<String> = listed.into_iter().map(|v| v.viewkey).collect();
+    assert_eq!(vkeys, vec!["vkDupA".to_owned(), "vkDupB".to_owned()]);
+    assert!(
+        errors.lock().unwrap().is_empty(),
+        "errors={:?}",
+        *errors.lock().unwrap()
+    );
+    assert_eq!(*discovered.lock().unwrap(), vec![3]);
+}
+
+#[tokio::test]
+async fn http_429_cooldown_blocks_requests_already_waiting_on_semaphore() {
+    let t0 = tokio::time::Instant::now();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let dispatch_ms = Arc::new(Mutex::new(Vec::<(usize, u128)>::new()));
+    let calls_c = calls.clone();
+    let dispatch_c = dispatch_ms.clone();
+
+    let transport: TaskTransportFn = Arc::new(move |req| {
+        let idx = calls_c.fetch_add(1, Ordering::SeqCst);
+        let elapsed = t0.elapsed().as_millis();
+        dispatch_c.lock().unwrap().push((idx, elapsed));
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let status_code = if idx == 0 { 429 } else { 200 };
+            Ok(RawHttpResponse {
+                status_code,
+                text: "ok".to_owned(),
+                final_url: req.url,
+                location: None,
+                set_cookies: Vec::new(),
+            })
+        })
+    });
+
+    let ctx = Arc::new(
+        TaskHttpContext::new(
+            TaskHttpClientConfig::default()
+                .site("pornhub")
+                .concurrency(2)
+                .max_retries(1)
+                .retry_delay_base(0.2)
+                .retry_delay_max(0.5)
+                .transport(transport),
+        )
+        .expect("ctx"),
+    );
+
+    let mut handles = Vec::new();
+    for i in 0..6 {
+        let ctx_c = ctx.clone();
+        handles.push(tokio::spawn(async move {
+            ctx_c
+                .get(&format!("https://www.pornhub.com/model/cd/videos?page={i}"))
+                .await
+                .unwrap()
+        }));
+    }
+    for h in handles {
+        let resp = h.await.unwrap();
+        assert_eq!(resp.status_code, 200);
+    }
+
+    let times = dispatch_ms.lock().unwrap().clone();
+    // Request #0 returns 429 at ~80ms and installs a >=200ms site cooldown
+    // (plus 50-450ms stagger). Requests #2..#5 waiting behind in_flight_sem(2)
+    // must NOT burst immediately at ~80ms when permit #0 releases.
+    assert!(times.len() >= 7, "expected 6 calls + 1 retry: {times:?}");
+    let queued_times: Vec<u128> = times.iter().skip(2).map(|(_, ms)| *ms).collect();
+    assert!(
+        queued_times.iter().all(|&ms| ms >= 260),
+        "queued requests burst during 429 cooldown instead of waiting: {times:?}"
+    );
 }

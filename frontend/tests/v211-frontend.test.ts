@@ -270,6 +270,55 @@ test('history_changed on /history coalesces a 459-event burst into one in-flight
   }
 })
 
+test('continuous history_changed stream updates cache progressively instead of starving until events stop', async () => {
+  vi.useFakeTimers()
+  mockSessionStorage('/history')
+  const store = useAppStore(createPinia())
+  store.authenticated = true
+  store.overview = overview
+  store.overviewLoaded = true
+  store.setHistoryCache(history)
+  let currentTotal = 1
+  const listVideos = vi.spyOn(api, 'listVideos').mockImplementation(
+    () =>
+      new Promise<VideoListResponse>(resolve => {
+        const snapshotTotal = currentTotal
+        setTimeout(() => {
+          resolve({
+            ...history,
+            items: [{ ...video, title: `video-${snapshotTotal}` }],
+            total: snapshotTotal,
+          })
+        }, 150)
+      }),
+  )
+  const send = startTestEventStream(store)
+  try {
+    let observedUpdatesDuringBurst = 0
+    let lastObservedTotal = store.historyCache?.total ?? 0
+    for (let step = 1; step <= 40; step++) {
+      currentTotal = step + 1
+      send({ type: 'history_changed', ts: '', data: {} })
+      await vi.advanceTimersByTimeAsync(100)
+      const nowTotal = store.historyCache?.total ?? 0
+      if (nowTotal > lastObservedTotal) {
+        observedUpdatesDuringBurst++
+        lastObservedTotal = nowTotal
+      }
+    }
+    assert.ok(
+      observedUpdatesDuringBurst >= 5,
+      `expected progressive cache updates during continuous burst, got ${observedUpdatesDuringBurst}`,
+    )
+    await vi.advanceTimersByTimeAsync(600)
+    assert.equal(store.historyCache?.total, 41)
+    assert.equal(store.historyDirty, false)
+    assert.ok(listVideos.mock.calls.length < 40)
+  } finally {
+    store.handleUnauthorized()
+  }
+})
+
 test('a lost terminal WebSocket event is cleaned up by the resync job list', async () => {
   vi.useFakeTimers()
   mockSessionStorage('/jobs')

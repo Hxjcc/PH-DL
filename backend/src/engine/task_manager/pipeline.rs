@@ -75,6 +75,44 @@ pub struct PipelineResult {
     pub failed_urls_by_uploader: HashMap<String, Vec<String>>,
 }
 
+#[derive(Default)]
+struct RemotePathRegistry {
+    /// Committed ledger paths indexed by `normalize_remote_path_key(remote_path)`.
+    /// Loaded lazily once per upload pipeline and updated incrementally on commit
+    /// so batches and failover attempts do not re-scan the full `videos` table.
+    committed: Option<HashMap<String, Vec<(String, String)>>>,
+    /// In-flight path reservations held across concurrent upload workers:
+    /// `norm_key -> (owner_viewkey, planned_full_path)`.
+    reserved: HashMap<String, (String, String)>,
+}
+
+struct RemotePathReservationGuard {
+    shared: Arc<PipelineShared>,
+    entries: Vec<(String, String)>,
+}
+
+impl Drop for RemotePathReservationGuard {
+    fn drop(&mut self) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let mut reg = self
+            .shared
+            .remote_paths
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        for (norm_key, viewkey) in &self.entries {
+            if reg
+                .reserved
+                .get(norm_key)
+                .is_some_and(|(owner, _)| owner == viewkey)
+            {
+                reg.reserved.remove(norm_key);
+            }
+        }
+    }
+}
+
 struct PipelineShared {
     mgr: TaskManager,
     job_id: i64,
@@ -100,6 +138,8 @@ struct PipelineShared {
     uploaded_by_uploader: Mutex<HashMap<String, i64>>,
     failed_urls_by_uploader: Mutex<HashMap<String, Vec<String>>>,
     refresh_lock: tokio::sync::Mutex<Option<Instant>>,
+    remote_paths_init: tokio::sync::Mutex<()>,
+    remote_paths: Mutex<RemotePathRegistry>,
 }
 
 /// Placeholder titles carry no usable title for keyword filtering: the viewkey
@@ -576,13 +616,14 @@ impl PipelineShared {
                 let remote_target =
                     build_remote_dir(&effective_settings, &uploader_folder, &chunk_site)
                         .unwrap_or_else(|_| format!("{active_remote}:{uploader_folder}"));
-                self.reject_conflicting_uploads(
-                    &mut remaining_entries,
-                    &remote_target,
-                    &download_dir,
-                    &remote_names_map,
-                )
-                .await;
+                let _remote_path_guard = self
+                    .reserve_non_conflicting_uploads(
+                        &mut remaining_entries,
+                        &remote_target,
+                        &download_dir,
+                        &remote_names_map,
+                    )
+                    .await;
                 if remaining_entries.is_empty() {
                     break;
                 }
@@ -1011,19 +1052,76 @@ impl PipelineShared {
         }
     }
 
+    fn commit_remote_path(&self, viewkey: &str, remote_path: &str) {
+        let key = normalize_remote_path_key(remote_path);
+        if key.is_empty() {
+            return;
+        }
+        let mut reg = self.remote_paths.lock().unwrap_or_else(|p| p.into_inner());
+        if reg
+            .reserved
+            .get(&key)
+            .is_some_and(|(owner, _)| owner == viewkey)
+        {
+            reg.reserved.remove(&key);
+        }
+        if let Some(committed) = reg.committed.as_mut() {
+            let owners = committed.entry(key).or_default();
+            if !owners
+                .iter()
+                .any(|(owner, existing)| owner == viewkey && existing == remote_path)
+            {
+                owners.push((viewkey.to_owned(), remote_path.to_owned()));
+            }
+        }
+    }
+
+    async fn ensure_remote_paths_loaded(&self) -> Result<(), anyhow::Error> {
+        {
+            let reg = self.remote_paths.lock().unwrap_or_else(|p| p.into_inner());
+            if reg.committed.is_some() {
+                return Ok(());
+            }
+        }
+        let _init_guard = self.remote_paths_init.lock().await;
+        {
+            let reg = self.remote_paths.lock().unwrap_or_else(|p| p.into_inner());
+            if reg.committed.is_some() {
+                return Ok(());
+            }
+        }
+        let existing = self.mgr.repo().list_video_remote_paths().await?;
+        let mut existing_by_key: HashMap<String, Vec<(String, String)>> =
+            HashMap::with_capacity(existing.len());
+        for (viewkey, remote_path) in existing {
+            existing_by_key
+                .entry(normalize_remote_path_key(&remote_path))
+                .or_default()
+                .push((viewkey, remote_path));
+        }
+        let mut reg = self.remote_paths.lock().unwrap_or_else(|p| p.into_inner());
+        reg.committed = Some(existing_by_key);
+        Ok(())
+    }
+
     /// Reject upload entries whose planned remote path would collide with
-    /// another video in the same batch or with a different viewkey already
-    /// recorded in the ledger. Conflicting entries are marked failed and their
-    /// local files are preserved; nothing is uploaded or cleaned up for them.
-    async fn reject_conflicting_uploads(
-        &self,
+    /// another video in the same batch, with an in-flight concurrent upload
+    /// worker, or with a different viewkey already recorded in the ledger.
+    /// Non-conflicting entries atomically reserve their normalized remote path
+    /// until committed (promoted into `committed`) or dropped on failure/cancel.
+    async fn reserve_non_conflicting_uploads(
+        self: &Arc<Self>,
         entries: &mut Vec<UploadQueuedItem>,
         remote_target: &str,
         download_dir: &Path,
         remote_names: &HashMap<String, String>,
-    ) {
+    ) -> RemotePathReservationGuard {
+        let mut guard = RemotePathReservationGuard {
+            shared: self.clone(),
+            entries: Vec::new(),
+        };
         if entries.is_empty() {
-            return;
+            return guard;
         }
         let mut planned: Vec<(String, String, String)> = Vec::new();
         for entry in entries.iter() {
@@ -1065,43 +1163,50 @@ impl PipelineShared {
                 }
             }
         }
-        match self.mgr.repo().list_video_remote_paths().await {
-            Ok(existing) => {
-                let mut existing_by_key: HashMap<String, Vec<(String, String)>> = HashMap::new();
-                for (viewkey, remote_path) in existing {
-                    existing_by_key
-                        .entry(normalize_remote_path_key(&remote_path))
-                        .or_default()
-                        .push((viewkey, remote_path));
-                }
-                for (viewkey, _path, key) in &planned {
-                    if conflicts.contains_key(viewkey) {
-                        continue;
-                    }
-                    let Some(owners) = existing_by_key.get(key) else {
-                        continue;
-                    };
-                    let other = owners.iter().find(|(owner, _)| owner != viewkey).cloned();
-                    if let Some((owner, remote_path)) = other {
-                        conflicts.entry(viewkey.clone()).or_insert_with(|| {
-                            format!(
-                                "远端路径冲突: 与已上传视频 {owner} 的远端文件 {remote_path} 冲突，已拒绝覆盖并保留本地文件"
-                            )
-                        });
-                    }
-                }
+        if let Err(error) = self.ensure_remote_paths_loaded().await {
+            let reason = format!("无法读取已有远端路径记录，已拒绝上传以避免覆盖（{error}）");
+            for (viewkey, _path, _key) in &planned {
+                conflicts
+                    .entry(viewkey.clone())
+                    .or_insert_with(|| reason.clone());
             }
-            Err(error) => {
-                let reason = format!("无法读取已有远端路径记录，已拒绝上传以避免覆盖（{error}）");
-                for (viewkey, _path, _key) in &planned {
-                    conflicts
-                        .entry(viewkey.clone())
-                        .or_insert_with(|| reason.clone());
+        } else {
+            let mut reg = self.remote_paths.lock().unwrap_or_else(|p| p.into_inner());
+            for (viewkey, full_path, key) in &planned {
+                if conflicts.contains_key(viewkey) {
+                    continue;
                 }
+                if let Some(committed) = reg.committed.as_ref()
+                    && let Some(owners) = committed.get(key)
+                    && let Some((owner, remote_path)) =
+                        owners.iter().find(|(owner, _)| owner != viewkey).cloned()
+                {
+                    conflicts.entry(viewkey.clone()).or_insert_with(|| {
+                        format!(
+                            "远端路径冲突: 与已上传视频 {owner} 的远端文件 {remote_path} 冲突，已拒绝覆盖并保留本地文件"
+                        )
+                    });
+                    continue;
+                }
+                if let Some((owner, reserved_path)) = reg.reserved.get(key)
+                    && owner != viewkey
+                {
+                    let owner = owner.clone();
+                    let reserved_path = reserved_path.clone();
+                    conflicts.entry(viewkey.clone()).or_insert_with(|| {
+                        format!(
+                            "远端路径冲突: 与并发上传中的视频 {owner} 的远端路径 {reserved_path} 冲突，已拒绝覆盖并保留本地文件"
+                        )
+                    });
+                    continue;
+                }
+                reg.reserved
+                    .insert(key.clone(), (viewkey.clone(), full_path.clone()));
+                guard.entries.push((key.clone(), viewkey.clone()));
             }
         }
         if conflicts.is_empty() {
-            return;
+            return guard;
         }
         for entry in entries.iter() {
             let Some(reason) = conflicts.get(&entry.viewkey) else {
@@ -1136,6 +1241,7 @@ impl PipelineShared {
         }
         entries.retain(|entry| !conflicts.contains_key(&entry.viewkey));
         self.refresh_job_progress(false).await;
+        guard
     }
 
     async fn download_one(
@@ -2670,6 +2776,7 @@ async fn commit_verified_entry(
         if !recorded {
             return false;
         }
+        shared.commit_remote_path(&entry.viewkey, verified_remote_path);
         committed_vks
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -2990,6 +3097,8 @@ impl TaskManager {
             uploaded_by_uploader: Mutex::new(HashMap::new()),
             failed_urls_by_uploader: Mutex::new(HashMap::new()),
             refresh_lock: tokio::sync::Mutex::new(None),
+            remote_paths_init: tokio::sync::Mutex::new(()),
+            remote_paths: Mutex::new(RemotePathRegistry::default()),
         });
 
         let mut upload_handles = Vec::with_capacity(upload_worker_count);

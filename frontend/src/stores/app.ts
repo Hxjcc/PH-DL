@@ -75,6 +75,7 @@ interface AppState {
   historyViewCache: HistoryViewCache | null
   historyLoadedAt: number
   historyRevision: number
+  historyAppliedRevision: number
   historyDirty: boolean
   historyPageSize: number
   jobItems: Partial<Record<number, JobItemRecord[]>>
@@ -917,6 +918,7 @@ export const useAppStore = defineStore('app', {
       historyViewCache: hasCache && cached.historyViewCache ? cached.historyViewCache : null,
       historyLoadedAt: 0,
       historyRevision: 0,
+      historyAppliedRevision: 0,
       historyDirty: false,
       historyPageSize: readListPreference('history', HISTORY_PAGE_SIZES),
       jobItems: {},
@@ -1187,6 +1189,7 @@ export const useAppStore = defineStore('app', {
       this.historyCache = null
       this.historyViewCache = null
       this.historyLoadedAt = 0
+      this.historyAppliedRevision = 0
       this.historyDirty = false
       invalidateHistoryCaches()
       this.jobItems = {}
@@ -1798,10 +1801,11 @@ export const useAppStore = defineStore('app', {
       )
     },
 
-    setHistoryCache(data: VideoListResponse) {
+    setHistoryCache(data: VideoListResponse, appliedRevision?: number) {
       if (!data || data.page !== 1) return
       const pageSize = Number(data.page_size || this.historyPageSize)
       if (pageSize !== this.historyPageSize) return
+      if (appliedRevision !== undefined && appliedRevision < this.historyAppliedRevision) return
       this.historyCache = {
         items: data.items || [],
         total: Number(data.total || 0),
@@ -1810,7 +1814,13 @@ export const useAppStore = defineStore('app', {
         page_size: pageSize,
       }
       this.historyLoadedAt = Date.now()
-      this.historyDirty = false
+      if (appliedRevision !== undefined) {
+        this.historyAppliedRevision = Math.max(this.historyAppliedRevision, appliedRevision)
+        this.historyDirty = appliedRevision < this.historyRevision
+      } else {
+        this.historyAppliedRevision = Math.max(this.historyAppliedRevision, this.historyRevision)
+        this.historyDirty = false
+      }
       this.persistCache()
     },
 
@@ -1920,9 +1930,13 @@ export const useAppStore = defineStore('app', {
       const startRevision = this.historyRevision
       const request = runRequest('history', async ({ isLatest }) => {
         const res = await api.listVideos(query)
-        if (isLatest() && startRevision === this.historyRevision && Object.entries(this.defaultHistoryFilters()).every(([key, value]) =>
-          query[key as keyof VideoFilters] === value)) {
-          this.setHistoryCache(res)
+        const isDefault = Object.entries(this.defaultHistoryFilters()).every(([key, value]) =>
+          query[key as keyof VideoFilters] === value)
+        if (isLatest() && isDefault && startRevision >= this.historyAppliedRevision) {
+          this.setHistoryCache(res, startRevision)
+          if (startRevision < this.historyRevision) {
+            this._historyTrailingRefresh = true
+          }
         }
         return res
       })
@@ -1936,8 +1950,11 @@ export const useAppStore = defineStore('app', {
       const request = ensureRequest('history', () => this.hasRouteCache('history'), async ({ isLatest }) => {
         try {
           const res = await api.listVideos(this.defaultHistoryFilters())
-          if (isLatest() && startRevision === this.historyRevision) {
-            this.setHistoryCache(res)
+          if (isLatest() && startRevision >= this.historyAppliedRevision) {
+            this.setHistoryCache(res, startRevision)
+            if (startRevision < this.historyRevision) {
+              this._historyTrailingRefresh = true
+            }
           }
         } catch {}
       })

@@ -5789,3 +5789,363 @@ async fn check_updates_rescan_clears_stale_export_and_counts() {
     let _ = state.db.close().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn update_check_emits_live_target_progress_before_all_targets_finish() {
+    let (state, dir) = offline_tasks("live-scan-progress").await;
+    let patch = json!({
+        "update_target_concurrency": 2,
+        "update_scan_mode": "full",
+        "page_delay_min": 0.0,
+        "page_delay_max": 0.0,
+    });
+    state
+        .repo
+        .patch_settings(patch.as_object().unwrap())
+        .await
+        .unwrap();
+
+    for name in ["fast_one", "slow_two"] {
+        state
+            .repo
+            .upsert_target(&TargetUpsert::new(name))
+            .await
+            .unwrap();
+    }
+
+    let release_slow = Arc::new(tokio::sync::Notify::new());
+    let release_slow_c = release_slow.clone();
+
+    state.set_parser_transport(Some(Arc::new(move |req| {
+        let release_slow = release_slow_c.clone();
+        Box::pin(async move {
+            let url = url::Url::parse(&req.url).unwrap();
+            let path = url.path();
+            if path.contains("/model/slow_two/videos") {
+                release_slow.notified().await;
+                let html = format!(
+                    r#"<div class="showingInfo">Showing 1-1 of 1</div>{}"#,
+                    ph_list_html("slow_two", &[("vkSlow2", "Slow Video")])
+                );
+                return Ok(RawHttpResponse {
+                    status_code: 200,
+                    final_url: req.url,
+                    text: html,
+                    ..RawHttpResponse::default()
+                });
+            }
+            if path.contains("/model/fast_one/videos") {
+                let html = format!(
+                    r#"<div class="showingInfo">Showing 1-1 of 1</div>{}"#,
+                    ph_list_html("fast_one", &[("vkFast1", "Fast Video")])
+                );
+                return Ok(RawHttpResponse {
+                    status_code: 200,
+                    final_url: req.url,
+                    text: html,
+                    ..RawHttpResponse::default()
+                });
+            }
+            if path.contains("view_video.php") {
+                let vkey = url
+                    .query_pairs()
+                    .find(|(k, _)| k == "viewkey")
+                    .map(|(_, v)| v.into_owned())
+                    .unwrap_or_else(|| "vkFast1".to_owned());
+                let html = ph_video_html(
+                    &vkey,
+                    &format!("Title {vkey}"),
+                    "fast_one",
+                    &format!("https://ev-h.phncdn.com/videos/{vkey}.mp4"),
+                    "720",
+                );
+                return Ok(RawHttpResponse {
+                    status_code: 200,
+                    final_url: req.url,
+                    text: html,
+                    ..RawHttpResponse::default()
+                });
+            }
+            Ok(RawHttpResponse {
+                status_code: 200,
+                final_url: req.url,
+                text: ph_cookie_ok_html("tester"),
+                ..RawHttpResponse::default()
+            })
+        })
+    })));
+
+    let job_id = enqueue(&state, "check_updates", json!({})).await;
+    state.tasks.start();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let mut saw_live_progress = false;
+    while tokio::time::Instant::now() < deadline {
+        if let Some(status) = state.events.scan_status_snapshot().get(&job_id) {
+            let scanned = status.get("scanned").and_then(Value::as_i64).unwrap_or(0);
+            let total = status.get("total").and_then(Value::as_i64).unwrap_or(0);
+            let found_new = status.get("found_new").and_then(Value::as_i64).unwrap_or(0);
+            if scanned == 1 && total == 2 && found_new == 1 {
+                saw_live_progress = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    release_slow.notify_waiters();
+    assert!(
+        saw_live_progress,
+        "scan_status must advance to scanned=1/2 and found_new=1 while remaining targets are still scanning: {:?}",
+        state.events.scan_status_snapshot()
+    );
+
+    let done = wait_job_finished(&state.repo, job_id, Duration::from_secs(8)).await;
+    assert_eq!(done["status"], json!("completed"), "done={done:?}");
+    assert_eq!(done["total_items"], json!(2), "done={done:?}");
+
+    state.tasks.stop().await;
+    let _ = state.db.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn upload_conflict_with_two_concurrent_workers_preserves_local_file() {
+    let scripts = unique_dir("conflict-concurrent-workers");
+    let remote = scripts.join("store");
+    let bin = mock_rclone_script(&scripts, &remote, Some("sleep 0.25"));
+    let (state, dir) = make_state(
+        "upload-conflict-concurrent",
+        Some(bin.to_string_lossy().into()),
+    )
+    .await;
+    let settings = json!({
+        "uploader_enabled": true,
+        "rclone_remote": "pikpak",
+        "min_file_size_bytes": 64,
+        "upload_workers": 2,
+        "min_free_disk_gb": 0.0,
+        "upload_batch_size": 1
+    });
+    state
+        .repo
+        .patch_settings(settings.as_object().unwrap())
+        .await
+        .unwrap();
+    let title = "Concurrent Collision";
+    let keys = ["VKConcA", "vkconca"];
+    let mut expected: HashMap<String, (Vec<u8>, PathBuf)> = HashMap::new();
+    for (index, key) in keys.iter().copied().enumerate() {
+        let bytes = valid_mp4_bytes(4096 + index * 1024);
+        let name = format!("{}.mp4", video_filename_base(title, key));
+        let path = state.env.downloads_dir().join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        let spec = pending_upload_spec(key, title, &path, bytes.len());
+        state.repo.upsert_video(key, &spec).await.unwrap();
+        expected.insert(key.to_owned(), (bytes, path));
+    }
+    let job_id = enqueue(&state, "auto_update", json!({})).await;
+    state.tasks.start();
+    let done = wait_job_finished(&state.repo, job_id, Duration::from_secs(20)).await;
+    let first = state.repo.get_video(keys[0]).await.unwrap().unwrap();
+    let second = state.repo.get_video(keys[1]).await.unwrap().unwrap();
+    let remote_count = std::fs::read_dir(&remote).map(|it| it.count()).unwrap_or(0);
+    state.tasks.stop().await;
+    state.db.close().await.unwrap();
+
+    assert_eq!(done["failed_items"], 1, "{done:?}");
+    assert_ne!(done["status"], "completed", "{done:?}");
+    assert_eq!(remote_count, 1);
+    let (uploaded, conflicted_key, conflicted) =
+        if !first["remote_path"].as_str().unwrap_or("").is_empty() {
+            (first, keys[1], second)
+        } else {
+            (second, keys[0], first)
+        };
+    assert!(!uploaded["remote_path"].as_str().unwrap_or("").is_empty());
+    assert_eq!(conflicted["remote_path"], "");
+    assert_eq!(conflicted["status"], "downloaded");
+    let conflicted_path = conflicted["local_path"].as_str().unwrap().to_owned();
+    assert!(Path::new(&conflicted_path).exists());
+    assert_eq!(
+        std::fs::read(&conflicted_path).unwrap(),
+        expected[conflicted_key].0
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&scripts);
+}
+
+#[tokio::test]
+async fn baseline_scope_dedup_expands_queued_and_queues_wider_after_running() {
+    let (state, dir) = offline_tasks("baseline-scope-dedup").await;
+    let patch = json!({
+        "page_delay_min": 0.0,
+        "page_delay_max": 0.0,
+    });
+    state
+        .repo
+        .patch_settings(patch.as_object().unwrap())
+        .await
+        .unwrap();
+
+    let three_page_transport = |hold_running: Option<(
+        Arc<tokio::sync::Notify>,
+        Arc<tokio::sync::Notify>,
+    )>|
+     -> TaskTransportFn {
+        Arc::new(move |req: RawHttpRequest| {
+            let hold = hold_running.clone();
+            Box::pin(async move {
+                let url = url::Url::parse(&req.url).unwrap();
+                let page = url
+                    .query_pairs()
+                    .find(|(k, _)| k == "page")
+                    .and_then(|(_, v)| v.parse::<i64>().ok())
+                    .unwrap_or(1);
+                if !url.path().ends_with("/videos") {
+                    return Ok(RawHttpResponse {
+                        status_code: 200,
+                        final_url: req.url,
+                        text: ph_cookie_ok_html("tester"),
+                        ..RawHttpResponse::default()
+                    });
+                }
+                if page == 1
+                    && let Some((entered, release)) = hold
+                {
+                    entered.notify_waiters();
+                    release.notified().await;
+                }
+                let (vkey, next_li) = match page {
+                    1 => (
+                        "vkScope1",
+                        r#"<li class="page_next"><a href="?page=2">Next</a></li>"#,
+                    ),
+                    2 => (
+                        "vkScope2",
+                        r#"<li class="page_next"><a href="?page=3">Next</a></li>"#,
+                    ),
+                    3 => (
+                        "vkScope3",
+                        r#"<li class="page_next disabled"><a href="">Next</a></li>"#,
+                    ),
+                    _ => {
+                        return Ok(RawHttpResponse {
+                            status_code: 404,
+                            final_url: req.url,
+                            text: String::new(),
+                            ..RawHttpResponse::default()
+                        });
+                    }
+                };
+                let pager = format!(
+                    r#"<div class="pagination3"><ul>
+                        <li class="page_current">{page}</li>
+                        <li class="page_number"><a href="?page=3">3</a></li>
+                        {next_li}
+                    </ul></div>"#
+                );
+                let html = ph_list_html("scoped", &[(vkey, vkey)])
+                    .replace("</body>", &format!("{pager}</body>"));
+                Ok(RawHttpResponse {
+                    status_code: 200,
+                    final_url: req.url,
+                    text: html,
+                    ..RawHttpResponse::default()
+                })
+            })
+        })
+    };
+
+    // Case A: queued pages="1" expanded in place to pages="all" before worker starts.
+    let spec_a = TargetUpsert::new("scoped_a").with_init_baseline(true);
+    let (target_a, job_a1) = state
+        .repo
+        .upsert_target_with_baseline_job(&spec_a, "", "1", "manual")
+        .await
+        .unwrap();
+    let job_a1_id = job_a1.as_ref().unwrap()["id"].as_i64().unwrap();
+    let target_a_id = target_a["id"].as_i64().unwrap();
+
+    let (_, job_a2) = state
+        .repo
+        .upsert_target_with_baseline_job(&spec_a, "", "all", "manual")
+        .await
+        .unwrap();
+    assert!(
+        job_a2.is_none(),
+        "queued baseline job should expand in place"
+    );
+    let expanded = state.repo.get_job(job_a1_id).await.unwrap().unwrap();
+    assert_eq!(expanded["params"]["pages"], json!("all"));
+
+    state.set_parser_transport(Some(three_page_transport(None)));
+    state.tasks.restore_queued_jobs().await.unwrap();
+    state.tasks.start();
+    let done_a = wait_job_finished(&state.repo, job_a1_id, Duration::from_secs(10)).await;
+    assert_eq!(done_a["status"], json!("completed"));
+    for vk in ["vkScope1", "vkScope2", "vkScope3"] {
+        assert!(
+            state.repo.get_video(vk).await.unwrap().is_some(),
+            "expanded baseline must record {vk}"
+        );
+    }
+    let row_a = state.repo.get_target(target_a_id).await.unwrap().unwrap();
+    assert_eq!(row_a["baseline_pending"], json!(false));
+
+    // Case B: narrower pages="1" is already running -> wider pages="all" queues a
+    // follow-up job and baseline_pending stays true until the wider job finishes.
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    state.set_parser_transport(Some(three_page_transport(Some((
+        entered.clone(),
+        release.clone(),
+    )))));
+    let spec_b = TargetUpsert::new("scoped_b").with_init_baseline(true);
+    let (target_b, job_b1) = state
+        .tasks
+        .enqueue_target_with_baseline(&spec_b, "1")
+        .await
+        .unwrap();
+    let target_b_id = target_b["id"].as_i64().unwrap();
+    let job_b1_id = job_b1.as_ref().unwrap()["id"].as_i64().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("job_b1 started");
+
+    let (_, job_b2) = state
+        .tasks
+        .enqueue_target_with_baseline(&spec_b, "all")
+        .await
+        .unwrap();
+    let job_b2_id = job_b2
+        .as_ref()
+        .expect("wider baseline must enqueue follow-up job when narrower is running")["id"]
+        .as_i64()
+        .unwrap();
+    assert_ne!(job_b1_id, job_b2_id);
+
+    release.notify_waiters();
+    let done_b1 = wait_job_finished(&state.repo, job_b1_id, Duration::from_secs(10)).await;
+    assert_eq!(done_b1["status"], json!("completed"));
+    // Release job_b2's page 1 barrier as well.
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("job_b2 started");
+    // While job_b2 is still running, baseline_pending must NOT have been cleared by job_b1.
+    let mid_b = state.repo.get_target(target_b_id).await.unwrap().unwrap();
+    assert_eq!(
+        mid_b["baseline_pending"],
+        json!(true),
+        "narrower baseline finishing must not clear baseline_pending while wider baseline is active"
+    );
+    release.notify_waiters();
+    let done_b2 = wait_job_finished(&state.repo, job_b2_id, Duration::from_secs(10)).await;
+    assert_eq!(done_b2["status"], json!("completed"));
+    let final_b = state.repo.get_target(target_b_id).await.unwrap().unwrap();
+    assert_eq!(final_b["baseline_pending"], json!(false));
+    assert_eq!(final_b["known_pages"], json!(3));
+
+    state.tasks.stop().await;
+    let _ = state.db.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

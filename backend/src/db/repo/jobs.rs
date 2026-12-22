@@ -294,8 +294,20 @@ fn finish_job_in(
         let target_id = python_value_to_sql(params.get("target_id"));
         execute_sql(
             conn,
-            "UPDATE targets SET baseline_pending = 0 WHERE id = ?",
-            SqlParams::new(vec![target_id]),
+            "
+            UPDATE targets
+            SET baseline_pending = 0
+            WHERE id = ?
+              AND NOT EXISTS (
+                  SELECT 1 FROM jobs
+                  WHERE kind = 'baseline_sync'
+                    AND id != ?
+                    AND status IN ('queued', 'scanning', 'running')
+                    AND CASE WHEN json_valid(params_json)
+                        THEN CAST(json_extract(params_json, '$.target_id') AS INTEGER) END = targets.id
+              )
+            ",
+            SqlParams::new(vec![target_id, SqlValue::Integer(job_id)]),
         )?;
     }
     let finished = get_job_in(conn, job_id, diag)?.ok_or_else(|| anyhow!("任务终态无法读回"))?;
@@ -318,6 +330,31 @@ fn job_exceeds_item_limit_in(conn: &Connection, job_id: i64, limit: i64) -> anyh
 ///
 /// Shared by the regular enqueue path and the target + initial-baseline
 /// atomic creation path so both produce identical rows and summaries.
+pub(super) fn expand_queued_baseline_job_pages_in(
+    conn: &Connection,
+    job_id: i64,
+    merged_pages: &str,
+) -> anyhow::Result<bool> {
+    let Some(row) = query_opt(
+        conn,
+        "SELECT params_json FROM jobs WHERE id = ? AND kind = 'baseline_sync' AND status = 'queued'",
+        (job_id,),
+    )?
+    else {
+        return Ok(false);
+    };
+    let mut params = parse_job_params(row.get("params_json").and_then(Value::as_str));
+    params.insert("pages".to_owned(), Value::String(merged_pages.to_owned()));
+    let params_json = serde_json::to_string(&Value::Object(params.clone()))?;
+    let summary = job_params_summary_json(&params);
+    let (changed, _) = execute_sql(
+        conn,
+        "UPDATE jobs SET params_json = ?, params_summary_json = ? WHERE id = ? AND status = 'queued'",
+        (params_json, summary, job_id),
+    )?;
+    Ok(changed == 1)
+}
+
 pub(super) fn insert_queued_job_in(
     conn: &Connection,
     kind: &str,

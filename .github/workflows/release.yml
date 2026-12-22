@@ -300,17 +300,27 @@ jobs:
       contents: read
       packages: write
     env:
-      RELEASE_KIND: ${{ needs.meta.outputs.release_kind }}
-      VERSION: ${{ needs.meta.outputs.version }}
-      PRERELEASE: ${{ needs.meta.outputs.prerelease }}
       SHA_TAG: ${{ needs.meta.outputs.sha_tag }}
-      PROMOTE_TAGS: ${{ needs.meta.outputs.promote_tags }}
-      STABLE_ALIASES: ${{ needs.meta.outputs.stable_aliases }}
       BACKEND_IMAGE: ${{ needs.meta.outputs.backend_image }}
       FRONTEND_IMAGE: ${{ needs.meta.outputs.frontend_image }}
       BACKEND_DIGEST: ${{ needs.build-backend.outputs.digest }}
       FRONTEND_DIGEST: ${{ needs.build-frontend.outputs.digest }}
     steps:
+      - uses: actions/checkout@v7
+        with:
+          # Full history is required so we can re-fetch all remote tags under
+          # the ghcr-promote lock before deciding whether latest may move.
+          fetch-depth: 0
+
+      - name: Re-evaluate release tags under promote lock
+        id: promote_meta
+        env:
+          UPDATE_LATEST: "${{ github.event.inputs.update_latest || 'false' }}"
+        run: |
+          set -euo pipefail
+          git fetch --force --tags origin
+          bash .github/scripts/release-meta.sh
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -322,14 +332,16 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Verify immutable digests still exist
-        if: env.PROMOTE_TAGS != ''
+        if: steps.promote_meta.outputs.promote_tags != ''
         run: |
           set -euo pipefail
           docker buildx imagetools inspect "${BACKEND_IMAGE}@${BACKEND_DIGEST}" > /dev/null
           docker buildx imagetools inspect "${FRONTEND_IMAGE}@${FRONTEND_DIGEST}" > /dev/null
 
       - name: Promote the verified digest pair to release tags
-        if: env.PROMOTE_TAGS != ''
+        if: steps.promote_meta.outputs.promote_tags != ''
+        env:
+          PROMOTE_TAGS: ${{ steps.promote_meta.outputs.promote_tags }}
         run: |
           set -euo pipefail
           images=("${BACKEND_IMAGE}" "${FRONTEND_IMAGE}")
@@ -359,7 +371,9 @@ jobs:
           done
 
       - name: Verify every promoted tag references the smoke-tested digest
-        if: env.PROMOTE_TAGS != ''
+        if: steps.promote_meta.outputs.promote_tags != ''
+        env:
+          PROMOTE_TAGS: ${{ steps.promote_meta.outputs.promote_tags }}
         run: |
           set -euo pipefail
           verify_tag() {
@@ -398,6 +412,12 @@ jobs:
 
       - name: Write paired digests to Job Summary
         if: always()
+        env:
+          RELEASE_KIND: ${{ steps.promote_meta.outputs.release_kind || needs.meta.outputs.release_kind }}
+          VERSION: ${{ steps.promote_meta.outputs.version || needs.meta.outputs.version }}
+          PRERELEASE: ${{ steps.promote_meta.outputs.prerelease || needs.meta.outputs.prerelease }}
+          PROMOTE_TAGS: ${{ steps.promote_meta.outputs.promote_tags }}
+          STABLE_ALIASES: ${{ steps.promote_meta.outputs.stable_aliases }}
         run: |
           {
             echo "## PH-DL image promotion"

@@ -168,6 +168,8 @@ const PAGE_INCOMPLETE_REASON: &str = "列表容器缺失或页面不完整";
 const PAGE_RESTRICTED_REASON: &str = "权限受限或需要登录，列表未完成识别";
 /// Bounded probe window used while pagination evidence is missing (`Unknown`).
 const UNKNOWN_PROBE_PAGES: usize = 1;
+/// Maximum consecutive duplicate pages allowed before aborting as incomplete.
+const PH_DUPLICATE_PAGE_LIMIT: usize = 3;
 const RESTRICTED_PAGE_MARKERS: &[&str] = &[
     "you must be logged in",
     "must be logged in",
@@ -1228,6 +1230,7 @@ pub async fn scan_list_pages(
     let mut page1_has_next = false;
     let mut highest_valid_page: i64 = 0;
     let mut trusted_end = false;
+    let mut consecutive_duplicate_pages: usize = 0;
     let hint_pages = options.known_pages_hint.filter(|&p| p > 0);
     let mut profile_found = false;
     let mut canonical_notified = false;
@@ -1596,17 +1599,46 @@ pub async fn scan_list_pages(
             if let Some(callback) = &options.on_page_progress {
                 callback(current_page, total_on_page, collected.len() as i64);
             }
+            if is_natural && current_page > 1 {
+                if new_unique_on_page == 0 {
+                    consecutive_duplicate_pages += 1;
+                } else {
+                    consecutive_duplicate_pages = 0;
+                }
+            }
+            let duplicate_page = is_natural && current_page > 1 && new_unique_on_page == 0;
+            if duplicate_page && consecutive_duplicate_pages >= PH_DUPLICATE_PAGE_LIMIT {
+                report_error(
+                    current_page,
+                    &format!(
+                        "连续 {consecutive_duplicate_pages} 页没有新增视频（疑似上游重复返回同一页），扫描未完成"
+                    ),
+                );
+                end_reached = true;
+                break;
+            }
             if is_natural && exact_last_page.is_some_and(|last| current_page >= last) {
                 end_reached = true;
                 break;
             }
-            if is_natural && current_page > 1 && new_unique_on_page == 0 {
-                ctx.emit(
-                    "INFO",
-                    &format!("[PornHub 扫描] 第 {current_page} 页无新增唯一视频，结束扫描。"),
-                );
-                end_reached = true;
-                break;
+            if duplicate_page {
+                let has_more_evidence = known_upper_bound > current_page
+                    || exact_last_page.is_some_and(|last| current_page < last);
+                if has_more_evidence {
+                    ctx.emit(
+                        "INFO",
+                        &format!(
+                            "[PornHub 扫描] 第 {current_page} 页无新增唯一视频，但分页信息表明还有后续页，继续扫描。"
+                        ),
+                    );
+                } else {
+                    ctx.emit(
+                        "INFO",
+                        &format!("[PornHub 扫描] 第 {current_page} 页无新增唯一视频，结束扫描。"),
+                    );
+                    end_reached = true;
+                    break;
+                }
             }
             if options.catch_up
                 && !batch_failed

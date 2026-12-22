@@ -1616,7 +1616,12 @@ impl TaskManager {
 
         let target_concurrency = settings.update_target_concurrency.clamp(1, 16) as usize;
         let total_targets = targets.len();
-        let completed_targets = Arc::new(Mutex::new(0usize));
+        #[derive(Default)]
+        struct LiveScanProgress {
+            completed: usize,
+            found_keys: HashSet<(String, String)>,
+        }
+        let live_progress = Arc::new(Mutex::new(LiveScanProgress::default()));
         let new_by_target: Arc<Mutex<Vec<(String, i64)>>> = Arc::new(Mutex::new(Vec::new()));
         let scanned_new_targets: Arc<Mutex<HashSet<i64>>> = Arc::new(Mutex::new(HashSet::new()));
         let target_by_new_key: Arc<Mutex<HashMap<String, i64>>> =
@@ -1652,8 +1657,7 @@ impl TaskManager {
             let ph_ctx = ctx.clone();
             let xh_ctx = xh_ctx.clone();
             let cancel_c = cancel.clone();
-            let completed_targets = completed_targets.clone();
-            let new_by_target = new_by_target.clone();
+            let live_progress = live_progress.clone();
             let ordered_outcomes = ordered_outcomes.clone();
             let hist_arc = hist_arc.clone();
             let site_auth_c = site_auth.clone();
@@ -1727,6 +1731,7 @@ impl TaskManager {
                     None
                 };
                 if auth_error.is_some() {
+                    let display_for_progress = display_label.clone();
                     ordered_outcomes
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())[target_idx] =
@@ -1745,28 +1750,46 @@ impl TaskManager {
                             auth_error,
                             has_gap: false,
                         });
+                    {
+                        let mut progress = live_progress.lock().unwrap_or_else(|p| p.into_inner());
+                        progress.completed += 1;
+                        let mut scan_map = Map::new();
+                        scan_map.insert("mode".to_owned(), Value::String("targets".to_owned()));
+                        scan_map.insert(
+                            "scanned".to_owned(),
+                            Value::from(progress.completed as i64),
+                        );
+                        scan_map.insert("total".to_owned(), Value::from(total_targets as i64));
+                        scan_map.insert(
+                            "current_target".to_owned(),
+                            Value::String(display_for_progress),
+                        );
+                        scan_map.insert(
+                            "found_new".to_owned(),
+                            Value::from(progress.found_keys.len() as i64),
+                        );
+                        mgr.events().emit_scan_status(job_id, &scan_map);
+                    }
                     return;
                 }
 
                 {
-                    let done_so_far = *completed_targets
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner());
-                    let found_total: i64 = new_by_target
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .iter()
-                        .map(|(_, c)| *c)
-                        .sum();
+                    let progress = live_progress.lock().unwrap_or_else(|p| p.into_inner());
                     let mut scan_map = Map::new();
                     scan_map.insert("mode".to_owned(), Value::String("targets".to_owned()));
-                    scan_map.insert("scanned".to_owned(), Value::from(done_so_far as i64));
+                    scan_map.insert(
+                        "scanned".to_owned(),
+                        Value::from(progress.completed as i64),
+                    );
                     scan_map.insert("total".to_owned(), Value::from(total_targets as i64));
                     scan_map.insert(
                         "current_target".to_owned(),
                         Value::String(display_label.clone()),
                     );
-                    scan_map.insert("found_new".to_owned(), Value::from(found_total));
+                    scan_map.insert(
+                        "found_new".to_owned(),
+                        Value::from(progress.found_keys.len() as i64),
+                    );
                     mgr.events().emit_scan_status(job_id, &scan_map);
                 }
 
@@ -2055,6 +2078,15 @@ impl TaskManager {
                 if detail_fail_count > 0 {
                     errors.push(format!("{detail_fail_count} 个视频解析失败"));
                 }
+                let display_for_progress = display_label.clone();
+                let new_keys_this_target: Vec<(String, String)> = candidates
+                    .iter()
+                    .filter(|detail| is_downloadable_detail(detail))
+                    .filter_map(|detail| {
+                        let key = item_key(&detail.viewkey, &detail.page_url);
+                        (!key.is_empty()).then(|| (tsite.clone(), key))
+                    })
+                    .collect();
                 ordered_outcomes.lock().unwrap_or_else(|p| p.into_inner())[target_idx] =
                     Some(UpdateTargetOutcome {
                         target_id: tid,
@@ -2071,6 +2103,27 @@ impl TaskManager {
                         auth_error: None,
                         has_gap,
                     });
+                {
+                    let mut progress = live_progress.lock().unwrap_or_else(|p| p.into_inner());
+                    progress.completed += 1;
+                    progress.found_keys.extend(new_keys_this_target);
+                    let mut scan_map = Map::new();
+                    scan_map.insert("mode".to_owned(), Value::String("targets".to_owned()));
+                    scan_map.insert(
+                        "scanned".to_owned(),
+                        Value::from(progress.completed as i64),
+                    );
+                    scan_map.insert("total".to_owned(), Value::from(total_targets as i64));
+                    scan_map.insert(
+                        "current_target".to_owned(),
+                        Value::String(display_for_progress),
+                    );
+                    scan_map.insert(
+                        "found_new".to_owned(),
+                        Value::from(progress.found_keys.len() as i64),
+                    );
+                    mgr.events().emit_scan_status(job_id, &scan_map);
+                }
             }));
         }
 
@@ -2473,27 +2526,28 @@ impl TaskManager {
                     check_notes.push(lines.join("\n"));
                 }
             }
-
-            {
-                let mut done_c = completed_targets.lock().unwrap_or_else(|p| p.into_inner());
-                *done_c += 1;
-                let found_total: i64 = new_by_target
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .iter()
-                    .map(|(_, count)| *count)
-                    .sum();
-                let mut scan_map = Map::new();
-                scan_map.insert("mode".to_owned(), Value::String("targets".to_owned()));
-                scan_map.insert("scanned".to_owned(), Value::from(*done_c as i64));
-                scan_map.insert("total".to_owned(), Value::from(total_targets as i64));
-                scan_map.insert(
-                    "current_target".to_owned(),
-                    Value::String(outcome.display.clone()),
-                );
-                scan_map.insert("found_new".to_owned(), Value::from(found_total));
-                self.events().emit_scan_status(job_id, &scan_map);
-            }
+        }
+        if let Some(last_outcome) = outcomes.last() {
+            let done_so_far = live_progress
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .completed;
+            let found_total: i64 = new_by_target
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .map(|(_, count)| *count)
+                .sum();
+            let mut scan_map = Map::new();
+            scan_map.insert("mode".to_owned(), Value::String("targets".to_owned()));
+            scan_map.insert("scanned".to_owned(), Value::from(done_so_far as i64));
+            scan_map.insert("total".to_owned(), Value::from(total_targets as i64));
+            scan_map.insert(
+                "current_target".to_owned(),
+                Value::String(last_outcome.display.clone()),
+            );
+            scan_map.insert("found_new".to_owned(), Value::from(found_total));
+            self.events().emit_scan_status(job_id, &scan_map);
         }
         if promoted_items {
             self.events()

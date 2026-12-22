@@ -1,19 +1,20 @@
 //! Target repository methods (port of the targets section of `repo.py`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::anyhow;
 use rusqlite::Connection;
 use serde_json::{Map, Value};
 
-use super::jobs::insert_queued_job_in;
+use super::jobs::{expand_queued_baseline_job_pages_in, insert_queued_job_in};
 use super::{
     Counts, DiagnosticHandle, Repository, TargetVideoCounts, json_i64_field, json_str_field,
     json_str_or_empty, json_truthy, local_day_start_utc, local_today_date, normalize_site,
-    parse_iso_utc, redact_with_diag, row_str, utc_now_iso,
+    parse_iso_utc, parse_job_params, redact_with_diag, row_str, utc_now_iso,
 };
-use crate::db::pool::{SqlValue, execute_sql, query_opt};
+use crate::db::pool::{SqlValue, execute_sql, query_all, query_opt};
 use crate::db::schema::TARGET_IDENTITY_TYPE;
+use crate::parsers::list_scanner::parse_page_specs;
 
 /// Input/options for `upsert_target` and `ensure_target`.
 #[derive(Debug, Clone)]
@@ -302,21 +303,105 @@ fn upsert_target_in(
     })
 }
 
-/// True when the target already has a queued, scanning or running baseline job.
-fn active_baseline_job_exists_in(conn: &Connection, target_id: i64) -> anyhow::Result<bool> {
-    Ok(query_opt(
+struct ActiveBaselineJob {
+    id: i64,
+    status: String,
+    pages: String,
+}
+
+fn find_active_baseline_jobs_in(
+    conn: &Connection,
+    target_id: i64,
+) -> anyhow::Result<Vec<ActiveBaselineJob>> {
+    let rows = query_all(
         conn,
         "
-        SELECT 1 FROM jobs
+        SELECT id, status, params_json FROM jobs
         WHERE kind = 'baseline_sync'
           AND status IN ('queued', 'scanning', 'running')
           AND CASE WHEN json_valid(params_json)
               THEN CAST(json_extract(params_json, '$.target_id') AS INTEGER) END = ?
-        LIMIT 1
+        ORDER BY id ASC
         ",
         (target_id,),
-    )?
-    .is_some())
+    )?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let id = json_i64_field(&row, "id");
+        let status = json_str_field(&row, "status").to_owned();
+        let params = parse_job_params(row.get("params_json").and_then(Value::as_str));
+        let pages = params
+            .get("pages")
+            .and_then(Value::as_str)
+            .unwrap_or("all")
+            .trim()
+            .to_owned();
+        out.push(ActiveBaselineJob { id, status, pages });
+    }
+    Ok(out)
+}
+
+/// True when `existing_pages` covers every page requested by `requested_pages`.
+fn baseline_scope_covers(existing_pages: &str, requested_pages: &str) -> bool {
+    let Ok(existing) = parse_page_specs(Some(existing_pages)) else {
+        return false;
+    };
+    let Ok(requested) = parse_page_specs(Some(requested_pages)) else {
+        return false;
+    };
+    match (existing, requested) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(existing_list), Some(requested_list)) => {
+            let existing_set: HashSet<i64> = existing_list.into_iter().collect();
+            requested_list
+                .into_iter()
+                .all(|p| existing_set.contains(&p))
+        }
+    }
+}
+
+/// Format a sorted page set as compact ranges (e.g. `1-3,5`).
+fn format_page_set(pages: &BTreeSet<i64>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut iter = pages.iter().copied();
+    let Some(mut start) = iter.next() else {
+        return "all".to_owned();
+    };
+    let mut end = start;
+    for page in iter {
+        if page == end + 1 {
+            end = page;
+        } else {
+            if start == end {
+                parts.push(start.to_string());
+            } else {
+                parts.push(format!("{start}-{end}"));
+            }
+            start = page;
+            end = page;
+        }
+    }
+    if start == end {
+        parts.push(start.to_string());
+    } else {
+        parts.push(format!("{start}-{end}"));
+    }
+    parts.join(",")
+}
+
+/// Compute a page spec that covers both `existing_pages` and `requested_pages`.
+fn merge_baseline_pages(existing_pages: &str, requested_pages: &str) -> String {
+    let existing = parse_page_specs(Some(existing_pages)).ok().flatten();
+    let requested = parse_page_specs(Some(requested_pages)).ok().flatten();
+    match (existing, requested) {
+        (Some(a), Some(b)) => {
+            let mut merged: BTreeSet<i64> = a.into_iter().collect();
+            merged.extend(b);
+            format_page_set(&merged)
+        }
+        _ => "all".to_owned(),
+    }
 }
 
 /// Build the conditional update clauses shared by `update_target_profile` and
@@ -637,11 +722,43 @@ impl Repository {
                     let target_id = json_i64_field(&target, "id");
                     let mut baseline_reused = false;
                     let job = if spec.init_baseline {
-                        if active_baseline_job_exists_in(conn, target_id)? {
-                            // Reuse the in-flight baseline instead of queueing a
-                            // duplicate job for the same target.
+                        let active_jobs = find_active_baseline_jobs_in(conn, target_id)?;
+                        if active_jobs
+                            .iter()
+                            .any(|existing| baseline_scope_covers(&existing.pages, &pages))
+                        {
+                            // An existing active baseline job already covers
+                            // the requested page scope: reuse it.
                             baseline_reused = true;
                             None
+                        } else if let Some(queued) = active_jobs
+                            .iter()
+                            .find(|existing| existing.status == "queued")
+                        {
+                            // A queued baseline has not started yet: expand
+                            // its scope in place to cover both requests.
+                            let merged = merge_baseline_pages(&queued.pages, &pages);
+                            if expand_queued_baseline_job_pages_in(conn, queued.id, &merged)? {
+                                baseline_reused = true;
+                                None
+                            } else {
+                                let label = if label.is_empty() {
+                                    baseline_sync_label(&target)
+                                } else {
+                                    label
+                                };
+                                let mut params = Map::new();
+                                params.insert("target_id".to_owned(), Value::from(target_id));
+                                params.insert("pages".to_owned(), Value::String(pages));
+                                Some(insert_queued_job_in(
+                                    conn,
+                                    "baseline_sync",
+                                    &trigger,
+                                    &label,
+                                    &params,
+                                    &diag,
+                                )?)
+                            }
                         } else {
                             let label = if label.is_empty() {
                                 baseline_sync_label(&target)

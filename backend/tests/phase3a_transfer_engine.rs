@@ -4766,3 +4766,95 @@ async fn uploader_mock_drive_transfers_are_capped_by_budget() {
         );
     }
 }
+
+#[tokio::test]
+async fn mp4_redirect_target_change_with_same_strong_etag_redownloads_full() {
+    let old_media = mp4_payload(0x61);
+    let new_media = mp4_payload(0x62);
+    assert_eq!(old_media.len(), new_media.len());
+    let state_media = new_media.clone();
+    let seen_ranges = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
+    let seen_log = seen_ranges.clone();
+    let server = spawn_handler(move |request| {
+        let media = state_media.clone();
+        let seen_log = seen_log.clone();
+        Box::pin(async move {
+            let path = request.uri().path().to_owned();
+            let range = header_value(&request, "range");
+            seen_log.lock().unwrap().push((path.clone(), range.clone()));
+            if path == "/video.mp4" {
+                return response(
+                    302,
+                    &[("Location", "/video-rehosted.mp4".to_owned())],
+                    Vec::new(),
+                );
+            }
+            if let Some(range) = range {
+                let (start, end) = parse_range_bounds(&range, media.len());
+                return response(
+                    206,
+                    &[
+                        ("ETag", "\"same-strong-etag\"".to_owned()),
+                        ("Last-Modified", TEST_LAST_MODIFIED.to_owned()),
+                        (
+                            "Content-Range",
+                            format!("bytes {start}-{}/{}", end - 1, media.len()),
+                        ),
+                        ("Content-Length", (end - start).to_string()),
+                    ],
+                    media[start..end].to_vec(),
+                );
+            }
+            response(
+                200,
+                &[
+                    ("ETag", "\"same-strong-etag\"".to_owned()),
+                    ("Last-Modified", TEST_LAST_MODIFIED.to_owned()),
+                    ("Content-Length", media.len().to_string()),
+                ],
+                media,
+            )
+        })
+    })
+    .await;
+
+    let dir = temp_dir("mp4-redirect-change");
+    let url = format!("{}/video.mp4", server.base_url);
+    let part = write_resume_fixture(
+        &dir,
+        "vkRedirectSameEtag",
+        "Redirect Same Etag",
+        &url,
+        &old_media[..64],
+        old_media.len() as u64,
+        "\"same-strong-etag\"",
+        TEST_LAST_MODIFIED,
+    );
+    let mut options = mp4_options(
+        &dir,
+        "vkRedirectSameEtag",
+        "Redirect Same Etag",
+        &url,
+        "1080p",
+    );
+    options.partial_path = Some(part);
+    options.max_attempts = 2;
+    let outcome = download_mp4_with_resume(options).await;
+    assert!(outcome.success, "error={}", outcome.error);
+    let saved = std::fs::read(outcome.local_path.unwrap()).unwrap();
+    assert_eq!(
+        saved, new_media,
+        "must reject 206 from changed final URL and redownload full new media without mixing"
+    );
+    let log = seen_ranges.lock().unwrap();
+    assert!(
+        log.iter()
+            .any(|(path, range)| path == "/video-rehosted.mp4" && range.is_some()),
+        "initial ranged attempt should have followed redirect: {log:?}"
+    );
+    assert!(
+        log.iter()
+            .any(|(path, range)| path == "/video-rehosted.mp4" && range.is_none()),
+        "stale checkpoint must fall back to full 200 download: {log:?}"
+    );
+}

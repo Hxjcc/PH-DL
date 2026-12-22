@@ -2053,10 +2053,11 @@ impl Mp4DownloadContext {
                     return Ok(ReceiveStep::Size(cp.total));
                 }
                 if let Some(cp) = checkpoint.as_ref()
-                    && checkpoint_entity_relation(cp, &response_meta) != EntityRelation::Same
+                    && (!same_entity || span_total.is_some_and(|total_len| total_len != cp.total))
                 {
                     return Err(stale(
-                        "HTTP 416 表明断点对应的资源版本已变化，放弃旧区间重新下载".to_owned(),
+                        "HTTP 416 表明断点对应的资源身份或版本已变化，放弃旧区间重新下载"
+                            .to_owned(),
                     ));
                 }
                 return Err(mismatch("HTTP 416 无法确认断点对应同一完整文件".to_owned()));
@@ -2083,10 +2084,15 @@ impl Mp4DownloadContext {
                 write_from = from;
                 total = range_total;
                 if let Some(cp) = checkpoint.as_ref() {
-                    if checkpoint_entity_relation(cp, &response_meta) != EntityRelation::Same {
-                        return Err(stale(
-                            "HTTP 206 返回的校验标记与断点不一致，资源版本已变化".to_owned(),
-                        ));
+                    if !same_entity {
+                        let detail = if checkpoint_entity_relation(cp, &response_meta)
+                            != EntityRelation::Same
+                        {
+                            "HTTP 206 返回的校验标记与断点不一致，资源版本已变化"
+                        } else {
+                            "HTTP 206 返回的最终媒体地址与断点不一致，资源身份已变化"
+                        };
+                        return Err(stale(detail.to_owned()));
                     }
                     if total != cp.total {
                         return Err(stale(
