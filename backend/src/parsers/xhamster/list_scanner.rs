@@ -1,6 +1,7 @@
 //! xHamster list-page parsing and pagination scanner.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -41,6 +42,10 @@ static XH_NAV_COUNT_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static TRAILING_PAGE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"/\d+$").expect("trailing page regex"));
+/// Consecutive pages without a single new video tolerated before a natural
+/// scan is aborted as incomplete (protects against upstream looping on the
+/// same page while still consuming middle duplicates).
+const XH_DUPLICATE_PAGE_LIMIT: i64 = 3;
 
 #[derive(Debug, Clone, Default)]
 pub struct XhPageData {
@@ -593,6 +598,23 @@ pub async fn scan_xhamster_list_pages(
     initial_url: &str,
     options: &ScanListOptions,
 ) -> Vec<ListedVideo> {
+    // Track every error reported by this scan (including bound-user / shorts
+    // sub-scans, which clone these options) so `known_pages` is only refreshed
+    // by a clean, complete scan.
+    let scan_had_error = Arc::new(AtomicBool::new(false));
+    let mut effective_options = options.clone();
+    effective_options.on_error = {
+        let inner = options.on_error.clone();
+        let flag = scan_had_error.clone();
+        Some(Arc::new(move |message: String| {
+            flag.store(true, Ordering::SeqCst);
+            if let Some(inner) = &inner {
+                inner(message);
+            }
+        }))
+    };
+    let options = &effective_options;
+
     let mut include_bound_user = options.include_bound_user;
     let mut include_shorts = options.include_shorts;
     let is_shorts_list = is_xhamster_shorts_list_url(Some(initial_url));
@@ -629,7 +651,9 @@ pub async fn scan_xhamster_list_pages(
     let mut pages_scanned = 0usize;
     let mut end_reached = false;
     let mut any_batch_failed = false;
-    let mut highest_non_empty_page: i64 = 0;
+    let mut highest_valid_page: i64 = 0;
+    let mut trusted_end = false;
+    let mut consecutive_duplicate_pages: i64 = 0;
     let hint_pages = options.known_pages_hint.filter(|&p| p > 0);
     let mut profile_found = false;
     let mut canonical_notified = false;
@@ -665,6 +689,7 @@ pub async fn scan_xhamster_list_pages(
             explicit_remaining.drain(..take).collect()
         } else {
             if known_max_pages.is_some_and(|max| next_natural_page > max) {
+                trusted_end = true;
                 break;
             }
             let batch_size = if next_natural_page == 1 {
@@ -754,6 +779,7 @@ pub async fn scan_xhamster_list_pages(
                     "INFO",
                     &format!("[xHamster 扫描] 第 {current_page} 页返回 404，已到达末页。"),
                 );
+                trusted_end = true;
                 end_reached = true;
                 break;
             }
@@ -782,6 +808,7 @@ pub async fn scan_xhamster_list_pages(
                             response.final_url
                         ),
                     );
+                    trusted_end = true;
                     end_reached = true;
                     break;
                 }
@@ -921,11 +948,12 @@ pub async fn scan_xhamster_list_pages(
                         );
                     }
                     consecutive_locked_only_pages += 1;
+                    let reached_known_end = known_max_pages.is_some_and(|max| current_page >= max);
                     if is_natural
-                        && ((known_max_pages.is_some()
-                            && current_page >= known_max_pages.unwrap_or(0))
+                        && (reached_known_end
                             || (known_max_pages.is_none() && consecutive_locked_only_pages >= 3))
                     {
+                        trusted_end = reached_known_end;
                         end_reached = true;
                         break;
                     }
@@ -944,6 +972,7 @@ pub async fn scan_xhamster_list_pages(
                     }
                 }
                 if is_natural {
+                    trusted_end = true;
                     end_reached = true;
                     break;
                 }
@@ -953,9 +982,6 @@ pub async fn scan_xhamster_list_pages(
                 continue;
             }
             consecutive_locked_only_pages = 0;
-            if current_page > highest_non_empty_page {
-                highest_non_empty_page = current_page;
-            }
             let mut added_this_page = 0usize;
             let mut new_unique_on_page = 0usize;
             let total_on_page = selection
@@ -1017,6 +1043,9 @@ pub async fn scan_xhamster_list_pages(
                 return collected;
             }
             collected.extend(page_videos);
+            if new_unique_on_page > 0 && current_page > highest_valid_page {
+                highest_valid_page = current_page;
+            }
             ctx.emit(
                 "INFO",
                 &format!(
@@ -1032,17 +1061,50 @@ pub async fn scan_xhamster_list_pages(
             if let Some(callback) = &options.on_page_progress {
                 callback(current_page, total_on_page, collected.len() as i64);
             }
-            if is_natural && known_max_pages.is_some_and(|max| current_page >= max) {
-                end_reached = true;
-                break;
+            if is_natural && current_page > 1 {
+                if new_unique_on_page == 0 {
+                    consecutive_duplicate_pages += 1;
+                } else {
+                    consecutive_duplicate_pages = 0;
+                }
             }
-            if is_natural && current_page > 1 && new_unique_on_page == 0 {
-                ctx.emit(
-                    "INFO",
-                    &format!("[xHamster 扫描] 第 {current_page} 页无新增唯一视频，结束扫描。"),
+            let duplicate_page = is_natural && current_page > 1 && new_unique_on_page == 0;
+            if duplicate_page && consecutive_duplicate_pages >= XH_DUPLICATE_PAGE_LIMIT {
+                report_error(
+                    current_page,
+                    &format!(
+                        "连续 {consecutive_duplicate_pages} 页没有新增视频（疑似上游重复返回同一页），扫描未完成"
+                    ),
                 );
                 end_reached = true;
                 break;
+            }
+            if is_natural && known_max_pages.is_some_and(|max| current_page >= max) {
+                trusted_end = true;
+                end_reached = true;
+                break;
+            }
+            if duplicate_page {
+                match known_max_pages {
+                    Some(max) if current_page < max => {
+                        // Upstream still claims more pages: consume them and
+                        // keep de-duplicating by viewkey instead of stopping.
+                        ctx.emit(
+                            "INFO",
+                            &format!(
+                                "[xHamster 扫描] 第 {current_page} 页无新增唯一视频，但上游声明共 {max} 页，继续扫描后续页面。"
+                            ),
+                        );
+                    }
+                    _ => {
+                        report_error(
+                            current_page,
+                            "列表页重复返回已扫描内容且没有可信的总页数，无法确认已到末页，扫描未完成",
+                        );
+                        end_reached = true;
+                        break;
+                    }
+                }
             }
             if options.catch_up
                 && !batch_failed
@@ -1062,22 +1124,6 @@ pub async fn scan_xhamster_list_pages(
         }
         if is_natural && batch_failed {
             break;
-        }
-    }
-
-    if is_natural
-        && !is_shorts_list
-        && !options.catch_up
-        && !any_batch_failed
-        && any_page_succeeded
-        && !ctx.is_cancelled()
-        && let Some(callback) = &options.on_pages_discovered
-    {
-        let discovered = known_max_pages
-            .unwrap_or(highest_non_empty_page)
-            .max(highest_non_empty_page);
-        if discovered > 0 {
-            callback(discovered).await;
         }
     }
 
@@ -1298,6 +1344,23 @@ pub async fn scan_xhamster_list_pages(
                 );
             }
         }
+    }
+    // Only a clean, natural, complete scan may refresh `known_pages`, and it
+    // reports the highest page that actually contributed a new video (so
+    // repeated pages are never counted). Bound-user / shorts sub-scans share
+    // the wrapped error callback above, so their failures also suppress this.
+    if is_natural
+        && !is_shorts_list
+        && !options.catch_up
+        && !any_batch_failed
+        && !scan_had_error.load(Ordering::SeqCst)
+        && any_page_succeeded
+        && !ctx.is_cancelled()
+        && trusted_end
+        && highest_valid_page > 0
+        && let Some(callback) = &options.on_pages_discovered
+    {
+        callback(highest_valid_page).await;
     }
     collected
 }

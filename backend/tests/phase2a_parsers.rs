@@ -19,7 +19,7 @@ use phdl_backend::config::SelectorSettings;
 use phdl_backend::parsers::challenge;
 use phdl_backend::parsers::client::{
     CancelFlag, FetchOptions, RawHttpRequest, RawHttpResponse, SiteHttpError, TaskHttpClientConfig,
-    TaskHttpContext, TaskTransportFn,
+    TaskHttpContext, TaskHttpError, TaskTransportFn,
 };
 use phdl_backend::parsers::pornhub::list_scanner::{
     ScanListOptions, build_target_list_url, extract_target_avatar, extract_target_display_name,
@@ -52,9 +52,10 @@ use phdl_backend::parsers::xhamster::url::{
     normalize_xhamster_profile_url, parse_xhamster_target_from_url,
 };
 use phdl_backend::parsers::xhamster::video::{
-    XhCipherConfig, build_xh_v2_config, decode_js_obfuscator_b64, decode_xhamster_hex,
-    decode_xhamster_rev, decode_xhamster_sources, decode_xhamster_url, decode_xhamster_v2,
-    default_xh_v2_config, extract_profile_meta_from_initials, extract_xhamster_uploader,
+    XH_SEPARATE_AUDIO_DOWNLOAD_UNSUPPORTED, XhCipherConfig, build_xh_v2_config,
+    decode_js_obfuscator_b64, decode_xhamster_hex, decode_xhamster_rev, decode_xhamster_sources,
+    decode_xhamster_url, decode_xhamster_v2, default_xh_v2_config,
+    extract_profile_meta_from_initials, extract_xhamster_uploader,
     extract_xhamster_uploader_profile, extract_xhamster_v2_config_from_js,
     fetch_xhamster_video_detail, parse_hls_master_variants, prng_bytes, prng_v2_step,
     refresh_xhamster_v2_config_from_html, set_active_xh_v2_config, xh_script_config_cache_clear,
@@ -1268,7 +1269,12 @@ fn pornhub_target_avatar_and_display_name_extraction() {
 #[tokio::test]
 async fn pornhub_scan_distinguishes_unrecognized_200_from_recognized_empty_page() {
     for recognized in [false, true] {
-        let empty_html = r#"<div id="profileContent"></div>"#;
+        // A recognized empty listing must carry explicit empty-state evidence
+        // (empty-list text or an empty video list container), not just the
+        // profile shell.
+        let empty_html = r#"<div id="profileContent"><div class="profileVids">
+            <div class="emptyBoxWrapper"><p>There are no videos...</p></div>
+        </div></div>"#;
         let maintenance =
             r#"<header id="headerMainMenu"><div id="logo"></div></header>Maintenance"#;
         let html = if recognized { empty_html } else { maintenance }.to_owned();
@@ -1297,6 +1303,34 @@ async fn pornhub_scan_distinguishes_unrecognized_200_from_recognized_empty_page(
             vec!["[PornHub 扫描] 列表第 1 页: 页面结构异常或未识别".to_owned()]
         };
         assert_eq!(*errors.lock().unwrap(), expected_errors);
+    }
+
+    // A bare profile shell is neither a valid empty list nor a recognizable
+    // list page: it must report an incomplete page instead of silently ending.
+    {
+        let shell_only = r#"<div id="profileContent"></div>"#;
+        let ctx = test_ctx(None, move |req| Ok(ok_for(req, shell_only)));
+        let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let errors_clone = errors.clone();
+        let mut options = ScanListOptions::default();
+        options.pages_spec = Some("1".to_owned());
+        options.delay_min = 0.0;
+        options.delay_max = 0.0;
+        options.on_error = Some(Arc::new(move |message| {
+            errors_clone.lock().unwrap().push(message);
+        }));
+        let listed = scan_list_pages(
+            &ctx,
+            "https://www.pornhub.com/model/user/videos",
+            &SelectorSettings::default(),
+            options,
+        )
+        .await;
+        assert!(listed.is_empty());
+        assert_eq!(
+            *errors.lock().unwrap(),
+            vec!["[PornHub 扫描] 列表第 1 页: 列表容器缺失或页面不完整".to_owned()]
+        );
     }
 
     // xHamster side
@@ -1582,7 +1616,10 @@ async fn pornhub_scan_page_two_unrecognized_reports_error_while_empty_page_ends_
         let ctx = test_ctx(None, move |req| {
             if req.url.contains("page=2") {
                 let body = if empty_page {
-                    r#"<div id="profileContent"></div>"#
+                    // Explicit empty video list container: ends the natural
+                    // scan cleanly. (A bare profile shell now reports an
+                    // incomplete page.)
+                    r#"<ul id="mostRecentVideosSection" class="videos"></ul>"#
                 } else {
                     r#"<header id="headerMainMenu"><div id="logo"></div></header>Maintenance"#
                 };
@@ -4061,14 +4098,15 @@ async fn adaptive_pacing_backs_off_on_403_and_recovers_after_healthy_requests() 
 
 #[tokio::test]
 async fn pornhub_pagination3_and_known_pages_hint_eliminate_waste_requests() {
-    // 1. Single-page PornHub model with showingInfo and no pagination3 stops in 1 request.
+    // 1. Reliable single-page PornHub model (`Showing 1-1 of 1`, no pager)
+    //    stops in 1 request and reports the confirmed page count.
     let fetched_single = Arc::new(Mutex::new(Vec::<String>::new()));
     let fetched_single_c = fetched_single.clone();
     let ctx_single = test_ctx(None, move |req| {
         fetched_single_c.lock().unwrap().push(req.url.clone());
         Ok(ok_for(
             req,
-            r#"<div class="showingInfo"></div>
+            r#"<div class="showingInfo">Showing 1-1 of 1</div>
             <ul id="mostRecentVideosSection" class="videos">
               <li class="videoBox" data-video-vkey="vkOne"><a href="/view_video.php?viewkey=vkOne" title="One"></a></li>
             </ul>"#,
@@ -4199,6 +4237,588 @@ async fn xhamster_full_scan_probes_page_one_first_for_zero_waste() {
     let listed =
         scan_xhamster_list_pages(&ctx, "https://xhamster.com/creators/one/newest", &opts).await;
     assert_eq!(listed.len(), 1);
+    assert_eq!(fetched.lock().unwrap().len(), 1);
+    assert_eq!(*discovered.lock().unwrap(), vec![1]);
+}
+
+// ---------------------------------------------------------------------------
+// R3: site-level in-flight request semaphore
+// ---------------------------------------------------------------------------
+
+struct R3SlowHttpServer {
+    base_url: String,
+    peak_in_flight: Arc<AtomicUsize>,
+    total_requests: Arc<AtomicUsize>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for R3SlowHttpServer {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+/// Minimal loopback HTTP/1.1 server that holds every request for `delay` and
+/// records how many requests it is handling at the same time.
+async fn r3_spawn_slow_http_server(delay: Duration) -> R3SlowHttpServer {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let peak_in_flight = Arc::new(AtomicUsize::new(0));
+    let total_requests = Arc::new(AtomicUsize::new(0));
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = peak_in_flight.clone();
+    let total = total_requests.clone();
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let active = active.clone();
+            let peak = peak.clone();
+            let total = total.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::with_capacity(1024);
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(read) => buf.extend_from_slice(&chunk[..read]),
+                    }
+                    if buf.windows(4).any(|window| window == b"\r\n\r\n") || buf.len() > 64 * 1024 {
+                        break;
+                    }
+                }
+                total.fetch_add(1, Ordering::SeqCst);
+                let in_flight = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(in_flight, Ordering::SeqCst);
+                tokio::time::sleep(delay).await;
+                let body = b"ok";
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(body).await;
+                let _ = stream.flush().await;
+                let _ = stream.shutdown().await;
+                active.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+    R3SlowHttpServer {
+        base_url: format!("http://127.0.0.1:{port}"),
+        peak_in_flight,
+        total_requests,
+        handle,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r3_task_http_context_caps_site_in_flight_requests_at_configured_concurrency() {
+    let server = r3_spawn_slow_http_server(Duration::from_millis(200)).await;
+    let ctx = Arc::new(
+        TaskHttpContext::new(
+            TaskHttpClientConfig::default()
+                .concurrency(2)
+                .timeout_secs(5.0)
+                .max_retries(0)
+                .retry_delay_base(0.0)
+                .retry_delay_max(0.0)
+                .min_request_interval(0.0),
+        )
+        .expect("ctx"),
+    );
+    let mut handles = Vec::new();
+    let started = std::time::Instant::now();
+    for idx in 0..12 {
+        let ctx = ctx.clone();
+        let url = format!("{}/in-flight/{idx}", server.base_url);
+        handles.push(tokio::spawn(async move {
+            ctx.fetch_with_pow(&url, FetchOptions::get()).await
+        }));
+    }
+    let results = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut results = Vec::new();
+        for handle in handles {
+            results.push(handle.await.expect("join"));
+        }
+        results
+    })
+    .await
+    .expect("12 slow requests should finish well within 10s");
+    for result in results {
+        let response = result.expect("request should succeed");
+        assert_eq!(response.status_code, 200);
+        assert_eq!(response.text, "ok");
+    }
+    let peak = server.peak_in_flight.load(Ordering::SeqCst);
+    let elapsed = started.elapsed();
+    println!("R3 semaphore peak in-flight = {peak}, 12 requests took {elapsed:?}");
+    assert_eq!(server.total_requests.load(Ordering::SeqCst), 12);
+    assert!(
+        peak <= 2,
+        "site in-flight peak {peak} exceeded configured concurrency 2"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r3_task_http_context_cancel_interrupts_semaphore_queue_wait() {
+    let server = r3_spawn_slow_http_server(Duration::from_millis(1500)).await;
+    let cancel = CancelFlag::new();
+    let ctx = Arc::new(
+        TaskHttpContext::new(
+            TaskHttpClientConfig::default()
+                .concurrency(1)
+                .timeout_secs(10.0)
+                .max_retries(0)
+                .retry_delay_base(0.0)
+                .retry_delay_max(0.0)
+                .min_request_interval(0.0)
+                .cancel(cancel.clone()),
+        )
+        .expect("ctx"),
+    );
+    let mut handles = Vec::new();
+    for idx in 0..4 {
+        let ctx = ctx.clone();
+        let url = format!("{}/queued/{idx}", server.base_url);
+        handles.push(tokio::spawn(async move {
+            ctx.fetch_with_pow(&url, FetchOptions::get()).await
+        }));
+    }
+    // Wait until the single permit is held by the first request, then give the
+    // remaining three tasks time to block while waiting for the semaphore.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while server.total_requests.load(Ordering::SeqCst) < 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "first request never reached the slow server"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        server.total_requests.load(Ordering::SeqCst),
+        1,
+        "only one request may reach the server with concurrency 1"
+    );
+
+    let cancel_started = std::time::Instant::now();
+    cancel.cancel();
+    let outcomes = tokio::time::timeout(Duration::from_secs(1), async {
+        let mut outcomes = Vec::new();
+        for handle in handles {
+            outcomes.push(handle.await.expect("join"));
+        }
+        outcomes
+    })
+    .await
+    .expect("cancellation must interrupt queued semaphore waiters within 1s");
+    let cancel_elapsed = cancel_started.elapsed();
+    println!(
+        "R3 cancellation released {} waiters in {cancel_elapsed:?} (requests reaching server: {})",
+        outcomes.len(),
+        server.total_requests.load(Ordering::SeqCst)
+    );
+    assert!(
+        cancel_elapsed < Duration::from_secs(1),
+        "cancellation took {cancel_elapsed:?} to release queued waiters"
+    );
+    for outcome in outcomes {
+        assert_eq!(outcome.unwrap_err(), TaskHttpError::Cancelled);
+    }
+    assert_eq!(
+        server.total_requests.load(Ordering::SeqCst),
+        1,
+        "queued requests must not reach the server after cancellation"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r3_task_http_context_releases_semaphore_permit_during_retry_backoff() {
+    let order: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+    let order_c = order.clone();
+    let slow_attempts = Arc::new(AtomicUsize::new(0));
+    let slow_attempts_c = slow_attempts.clone();
+    let slow_started = Arc::new(tokio::sync::Notify::new());
+    let slow_started_c = slow_started.clone();
+    let transport: TaskTransportFn = Arc::new(move |req| {
+        let order = order_c.clone();
+        let slow_attempts = slow_attempts_c.clone();
+        let slow_started = slow_started_c.clone();
+        Box::pin(async move {
+            if req.url.ends_with("/slow-retry") {
+                let attempt = slow_attempts.fetch_add(1, Ordering::SeqCst);
+                if attempt == 0 {
+                    order.lock().unwrap().push("slow-first-503");
+                    // Hold the permit briefly, then fail with a retryable status.
+                    // The other request starts while this one is still in flight
+                    // and must be allowed to run during the later retry backoff.
+                    slow_started.notify_one();
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    return Ok(RawHttpResponse {
+                        status_code: 503,
+                        text: "unavailable".to_owned(),
+                        final_url: req.url,
+                        location: None,
+                        set_cookies: Vec::new(),
+                    });
+                }
+                order.lock().unwrap().push("slow-retry-200");
+            } else {
+                order.lock().unwrap().push("healthy-200");
+            }
+            Ok(RawHttpResponse {
+                status_code: 200,
+                text: "ok".to_owned(),
+                final_url: req.url,
+                location: None,
+                set_cookies: Vec::new(),
+            })
+        })
+    });
+    let ctx = Arc::new(
+        TaskHttpContext::new(
+            TaskHttpClientConfig::default()
+                .concurrency(1)
+                .max_retries(1)
+                .retry_delay_base(0.6)
+                .retry_delay_max(0.6)
+                .min_request_interval(0.0)
+                .transport(transport),
+        )
+        .expect("ctx"),
+    );
+    let started = std::time::Instant::now();
+    let slow = tokio::spawn({
+        let ctx = ctx.clone();
+        async move { ctx.get("https://www.pornhub.com/slow-retry").await }
+    });
+    // Wait until the slow request holds the only permit before queueing the
+    // healthy request behind it.
+    slow_started.notified().await;
+    let healthy = tokio::spawn({
+        let ctx = ctx.clone();
+        async move { ctx.get("https://www.pornhub.com/healthy").await }
+    });
+    let healthy_result = tokio::time::timeout(Duration::from_secs(1), healthy)
+        .await
+        .expect("queued request must not wait out the retry backoff")
+        .expect("join")
+        .expect("healthy request should succeed");
+    let healthy_elapsed = started.elapsed();
+    assert_eq!(healthy_result.status_code, 200);
+    assert!(
+        healthy_elapsed < Duration::from_millis(500),
+        "queued request waited {healthy_elapsed:?}; permit was probably held during retry backoff"
+    );
+    let slow_result = tokio::time::timeout(Duration::from_secs(8), slow)
+        .await
+        .expect("slow request should retry well within 8s")
+        .expect("join")
+        .expect("slow request should recover on retry");
+    let slow_elapsed = started.elapsed();
+    println!(
+        "R3 healthy request finished in {healthy_elapsed:?} while retried request took {slow_elapsed:?}"
+    );
+    assert_eq!(slow_result.status_code, 200);
+    assert_eq!(slow_result.challenge_solves, 0);
+    assert!(slow_result.retried, "503 should trigger one retry");
+    assert!(
+        slow_elapsed >= Duration::from_millis(500),
+        "retry backoff should still be applied"
+    );
+    assert_eq!(
+        *order.lock().unwrap(),
+        vec!["slow-first-503", "healthy-200", "slow-retry-200"]
+    );
+    assert_eq!(slow_attempts.load(Ordering::SeqCst), 2);
+}
+
+// ---------------------------------------------------------------------------
+// #36: xHamster separate-audio-only masters are playable but not downloadable.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn xhamster_separate_audio_only_download_context_unsupported_playback_kept() {
+    let _guard = XH_GLOBAL_LOCK.lock().await;
+    set_active_xh_v2_config(default_xh_v2_config());
+    let page_url = "https://xhamster.com/videos/audio-only-xhAudio01";
+    let master = "https://media.xhcdn.com/audio-only/master.m3u8";
+    let playlist = "#EXTM3U\n\
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Default\",DEFAULT=YES,URI=\"audio.m3u8\"\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=1200,RESOLUTION=1920x1080,AUDIO=\"a\"\n1080p.m3u8\n";
+    let html = format!(
+        "<script>window.initials={};</script>",
+        json!({
+            "videoModel": {
+                "id": 880001,
+                "idHashSlug": "xhAudio01",
+                "title": "Audio Only Fixture",
+                "author": {"name": "Fragile Tempt", "pageURL": "https://xhamster.com/creators/fragile-tempt"}
+            },
+            "xplayerSettings": {"sources": {"hls": {"h264": {"url": master}}}}
+        })
+    );
+    let html_clone = html.clone();
+    let ctx = test_ctx(None, move |req| {
+        if req.url == page_url {
+            return Ok(ok_for(req, html_clone.clone()));
+        }
+        if req.url == master {
+            return Ok(ok_for(req, playlist));
+        }
+        Err(SiteHttpError::InvalidUrl(format!("unexpected {}", req.url)))
+    });
+
+    // Download context: explicit unsupported explanation, never a download URL.
+    let download = fetch_xhamster_video_detail(
+        &ctx,
+        page_url,
+        &DetailFetchOptions::default()
+            .preferred_qualities_strs(["1080"])
+            .download_context(true),
+    )
+    .await;
+    assert!(download.filtered_out);
+    assert!(download.download_unsupported);
+    assert_eq!(download.download_url, None);
+    assert_eq!(
+        download.error.as_deref(),
+        Some(XH_SEPARATE_AUDIO_DOWNLOAD_UNSUPPORTED)
+    );
+    assert_eq!(download.quality, "1080p");
+    assert_eq!(download.video_format, "hls");
+    assert_eq!(download.viewkey, "xhAudio01");
+    assert_eq!(download.title, "Audio Only Fixture");
+    assert_eq!(download.uploader_username, "fragile-tempt");
+    assert_eq!(download.uploader_type, "creator");
+
+    // Even without an explicit quality preference the same source stays
+    // unsupported in download context.
+    let download_auto = fetch_xhamster_video_detail(
+        &ctx,
+        page_url,
+        &DetailFetchOptions::default().download_context(true),
+    )
+    .await;
+    assert!(download_auto.filtered_out);
+    assert!(download_auto.download_unsupported);
+    assert_eq!(download_auto.download_url, None);
+    assert_eq!(download_auto.quality, "1080p");
+
+    // Playback (site proxy) keeps the master + audio mapping.
+    let playback = fetch_xhamster_video_detail(
+        &ctx,
+        page_url,
+        &DetailFetchOptions::default()
+            .preferred_qualities_strs(["1080"])
+            .include_mp4_sources(true),
+    )
+    .await;
+    assert!(!playback.filtered_out);
+    assert!(!playback.download_unsupported);
+    assert_eq!(playback.error, None);
+    assert_eq!(playback.download_url.as_deref(), Some(master));
+    assert_eq!(playback.hls_sources.len(), 1);
+    assert!(playback.hls_sources[0].audio_url.ends_with("/audio.m3u8"));
+
+    // Same-height muxed HLS still wins over the separate-audio candidate.
+    let muxed_page = "https://xhamster.com/videos/muxed-fixture-xhAudio02";
+    let muxed_master = "https://media.xhcdn.com/muxed/master.m3u8";
+    let mixed_playlist = "#EXTM3U\n\
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Default\",DEFAULT=YES,URI=\"audio.m3u8\"\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=1200,RESOLUTION=1920x1080,AUDIO=\"a\"\n1080p-separate.m3u8\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=1300,RESOLUTION=1920x1080\n1080p-muxed.m3u8\n";
+    let muxed_html = format!(
+        "<script>window.initials={};</script>",
+        json!({
+            "videoModel": {
+                "id": 880002,
+                "idHashSlug": "xhAudio02",
+                "title": "Muxed Fixture"
+            },
+            "xplayerSettings": {"sources": {"hls": {"h264": {"url": muxed_master}}}}
+        })
+    );
+    let muxed_html_clone = muxed_html.clone();
+    let muxed_ctx = test_ctx(None, move |req| {
+        if req.url == muxed_page {
+            return Ok(ok_for(req, muxed_html_clone.clone()));
+        }
+        if req.url == muxed_master {
+            return Ok(ok_for(req, mixed_playlist));
+        }
+        Err(SiteHttpError::InvalidUrl(format!("unexpected {}", req.url)))
+    });
+    let muxed = fetch_xhamster_video_detail(
+        &muxed_ctx,
+        muxed_page,
+        &DetailFetchOptions::default()
+            .preferred_qualities_strs(["1080"])
+            .download_context(true),
+    )
+    .await;
+    assert!(!muxed.filtered_out);
+    assert!(!muxed.download_unsupported);
+    assert_eq!(muxed.error, None);
+    assert_eq!(muxed.quality, "1080p");
+    assert_eq!(
+        muxed.download_url.as_deref(),
+        Some("https://media.xhcdn.com/muxed/1080p-muxed.m3u8")
+    );
+
+    // Progressive MP4 takes priority over a separate-audio HLS master.
+    let mp4_page = "https://xhamster.com/videos/mp4-fixture-xhAudio03";
+    let mp4_master = "https://media.xhcdn.com/mp4/master.m3u8";
+    let direct = "https://media.xhcdn.com/mp4/1080p/video.mp4";
+    let mp4_html = format!(
+        "<script>window.initials={};</script>",
+        json!({
+            "videoModel": {
+                "id": 880003,
+                "idHashSlug": "xhAudio03",
+                "title": "MP4 Fixture"
+            },
+            "xplayerSettings": {"sources": {
+                "hls": {"h264": {"url": mp4_master}},
+                "standard": {"h264": [{"quality": "1080p", "url": direct}]}
+            }}
+        })
+    );
+    let mp4_html_clone = mp4_html.clone();
+    let mp4_ctx = test_ctx(None, move |req| {
+        if req.url == mp4_page {
+            return Ok(ok_for(req, mp4_html_clone.clone()));
+        }
+        if req.url == mp4_master {
+            return Ok(ok_for(req, playlist));
+        }
+        Err(SiteHttpError::InvalidUrl(format!("unexpected {}", req.url)))
+    });
+    let mp4 = fetch_xhamster_video_detail(
+        &mp4_ctx,
+        mp4_page,
+        &DetailFetchOptions::default()
+            .preferred_qualities_strs(["1080"])
+            .download_context(true),
+    )
+    .await;
+    assert!(!mp4.filtered_out);
+    assert!(!mp4.download_unsupported);
+    assert_eq!(mp4.error, None);
+    assert_eq!(mp4.video_format, "mp4");
+    assert_eq!(mp4.quality, "1080p");
+    assert_eq!(mp4.download_url.as_deref(), Some(direct));
+}
+
+#[tokio::test]
+async fn pornhub_empty_list_ignores_script_i18n_restricted_strings_and_catches_visible_wall() {
+    // 1. Live PornHub pages embed "permission denied" / "verify your age" inside
+    //    inline <script> i18n dictionaries. A valid empty list with emptyBoxWrapper
+    //    must NOT be flagged as restricted.
+    let ctx_empty = test_ctx(None, |req| {
+        Ok(ok_for(
+            req,
+            r#"<html><body>
+              <script>
+                window.I18N = {
+                  "permissionDenied": "Permission denied. Please try again.",
+                  "ageVerifyError": "We couldn't verify your age, please try again."
+                };
+              </script>
+              <div class="emptyBoxWrapper"><p>There are no videos...</p></div>
+            </body></html>"#,
+        ))
+    });
+    let errors_empty = Arc::new(Mutex::new(Vec::<String>::new()));
+    let errs_c = errors_empty.clone();
+    let mut opts = ScanListOptions::default();
+    opts.page_concurrency = 4;
+    opts.delay_min = 0.0;
+    opts.delay_max = 0.0;
+    opts.on_error = Some(Arc::new(move |msg| {
+        errs_c.lock().unwrap().push(msg);
+    }));
+    let listed = scan_list_pages(
+        &ctx_empty,
+        "https://www.pornhub.com/pornstar/empty-star/videos",
+        &SelectorSettings::default(),
+        opts,
+    )
+    .await;
+    assert!(listed.is_empty());
+    assert!(
+        errors_empty.lock().unwrap().is_empty(),
+        "script i18n strings must not trigger restricted error: {:?}",
+        *errors_empty.lock().unwrap()
+    );
+
+    // 2. Genuine visible restricted copy in body text is still reported as an error.
+    let ctx_wall = test_ctx(None, |req| {
+        Ok(ok_for(
+            req,
+            r#"<html><body><div class="notice">You must be logged in to view this profile.</div></body></html>"#,
+        ))
+    });
+    let errors_wall = Arc::new(Mutex::new(Vec::<String>::new()));
+    let errs_w = errors_wall.clone();
+    let mut opts_wall = ScanListOptions::default();
+    opts_wall.page_concurrency = 4;
+    opts_wall.delay_min = 0.0;
+    opts_wall.delay_max = 0.0;
+    opts_wall.on_error = Some(Arc::new(move |msg| {
+        errs_w.lock().unwrap().push(msg);
+    }));
+    let listed_wall = scan_list_pages(
+        &ctx_wall,
+        "https://www.pornhub.com/model/private-wall/videos",
+        &SelectorSettings::default(),
+        opts_wall,
+    )
+    .await;
+    assert!(listed_wall.is_empty());
+    assert_eq!(errors_wall.lock().unwrap().len(), 1);
+    assert!(errors_wall.lock().unwrap()[0].contains("权限受限"));
+}
+
+#[tokio::test]
+async fn pornhub_real_single_page_empty_showing_info_stops_in_one_request() {
+    let fetched = Arc::new(Mutex::new(Vec::<String>::new()));
+    let fetched_c = fetched.clone();
+    let ctx = test_ctx(None, move |req| {
+        fetched_c.lock().unwrap().push(req.url.clone());
+        Ok(ok_for(
+            req,
+            r#"<html><body>
+              <div class="showingInfo"> </div>
+              <ul id="mostRecentVideosSection" class="videos">
+                <li class="videoBox" data-video-vkey="vkSingleA"><a href="/view_video.php?viewkey=vkSingleA" title="A"></a></li>
+                <li class="videoBox" data-video-vkey="vkSingleB"><a href="/view_video.php?viewkey=vkSingleB" title="B"></a></li>
+              </ul>
+            </body></html>"#,
+        ))
+    });
+    let discovered = Arc::new(Mutex::new(Vec::<i64>::new()));
+    let disc_c = discovered.clone();
+    let mut opts = ScanListOptions::default();
+    opts.page_concurrency = 12;
+    opts.delay_min = 0.0;
+    opts.delay_max = 0.0;
+    opts.on_pages_discovered = Some(Arc::new(move |pages| {
+        let out = disc_c.clone();
+        Box::pin(async move { out.lock().unwrap().push(pages) })
+    }));
+    let listed = scan_list_pages(
+        &ctx,
+        "https://www.pornhub.com/model/single-real/videos",
+        &SelectorSettings::default(),
+        opts,
+    )
+    .await;
+    assert_eq!(listed.len(), 2);
     assert_eq!(fetched.lock().unwrap().len(), 1);
     assert_eq!(*discovered.lock().unwrap(), vec![1]);
 }

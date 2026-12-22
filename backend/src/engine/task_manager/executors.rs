@@ -2,6 +2,7 @@
 //!
 //! Semantic port of the executor methods in `backend/app/engine/task_manager.py`.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
@@ -16,11 +17,13 @@ use crate::config::RuntimeSettings;
 use crate::db::repo::{
     BaselineCandidateQuery, BaselineMetadataUpdate, JobItemInput, VideoUpsert, normalize_site,
 };
+use crate::error::is_sqlite_integrity_error;
 use crate::parsers::client::TaskHttpContext;
 use crate::parsers::pornhub::list_scanner::{
     ListedVideo, OnCanonicalTargetCallback, OnErrorCallback, OnPageCallback,
     OnPageProgressCallback, OnPagesDiscoveredCallback, OnProfileCallback,
-    OnSubscribeActionCallback, ScanListOptions, build_target_list_url, scan_list_pages,
+    OnSubscribeActionCallback, ScanListOptions, build_target_list_url, parse_page_specs,
+    scan_list_pages,
 };
 use crate::parsers::pornhub::target::{SubscribeAction, resolve_target_type};
 use crate::parsers::pornhub::video::{
@@ -37,13 +40,13 @@ use crate::services::filename::normalized_quality;
 use crate::services::hls::is_hls_url;
 use crate::services::notifier::{build_auto_update_report, send_serverchan};
 
-use super::TaskManager;
 use super::helpers::{
     LocalFileError, PendingParseSpec, effective_auto_upload, existing_local_file,
     expected_file_size, format_export_lines, item_key, item_site, json_bool, json_i64, json_str,
     parse_string_list, quality_set, retry_checkpoint, split_csv_set, target_folder_name,
 };
 use super::pipeline::{OnDetailParsedCallback, PipelineOptions};
+use super::{SiteAuthState, TaskManager};
 
 type ScanIdentity = Arc<Mutex<(String, String)>>;
 type ResumeItems = (
@@ -193,6 +196,150 @@ fn check_notification(
             format!("本次共检查 {checked} 个目标，均无更新。"),
         )
     })
+}
+
+/// Priority tiers used when several targets yield a candidate for the same
+/// `(site, viewkey)`: a downloadable candidate always wins over a retryable
+/// parse failure, which in turn wins over a quality/keyword filtered skip.
+const PRIORITY_DOWNLOADABLE: u8 = 0;
+const PRIORITY_RETRYABLE: u8 = 1;
+const PRIORITY_FILTERED: u8 = 2;
+
+fn is_downloadable_detail(detail: &VideoDetail) -> bool {
+    !detail.filtered_out
+        && !detail.viewkey.is_empty()
+        && detail.error.is_none()
+        && detail
+            .download_url
+            .as_deref()
+            .is_some_and(|url| !url.trim().is_empty())
+}
+
+fn detail_priority(detail: &VideoDetail) -> u8 {
+    if detail.filtered_out {
+        PRIORITY_FILTERED
+    } else if is_downloadable_detail(detail) {
+        PRIORITY_DOWNLOADABLE
+    } else {
+        PRIORITY_RETRYABLE
+    }
+}
+
+fn historical_item_priority(row: &Map<String, Value>) -> u8 {
+    match json_str(row, "status") {
+        "skipped" => PRIORITY_FILTERED,
+        "failed" => PRIORITY_RETRYABLE,
+        _ => PRIORITY_DOWNLOADABLE,
+    }
+}
+
+/// Lightweight index entry for an existing job item of a rescan job.
+struct HistoricalJobItem {
+    id: i64,
+    priority: u8,
+    site: String,
+}
+
+struct UpdateTargetOutcome {
+    target_id: i64,
+    site: String,
+    orig_default_uploader: String,
+    default_uploader: String,
+    orig_utype: String,
+    utype: String,
+    uname: String,
+    display: String,
+    qual_set: Option<BTreeSet<String>>,
+    candidates: Vec<VideoDetail>,
+    errors: Vec<String>,
+    auth_error: Option<String>,
+    has_gap: bool,
+}
+
+struct CandidateOwner {
+    outcome: usize,
+    candidate: usize,
+    rank: (u8, i64, i64, i64, usize),
+}
+
+/// Build the job item spec for a parsed detail, shared by normal item creation
+/// and by rescan upgrades of previously skipped historical items.
+fn build_job_item_input(
+    detail: &VideoDetail,
+    default_uploader: &str,
+    default_type: &str,
+    group_by_uploader: bool,
+    upload_requested: bool,
+    site: &str,
+) -> (JobItemInput, bool) {
+    let item_site = if !detail.page_url.is_empty() {
+        detect_site_from_url(Some(&detail.page_url)).to_owned()
+    } else {
+        normalize_site(site)
+    };
+    let uploader = if group_by_uploader && !detail.uploader_username.trim().is_empty() {
+        detail.uploader_username.trim().to_owned()
+    } else {
+        default_uploader.to_owned()
+    };
+    let ttype = if group_by_uploader && !detail.uploader_type.trim().is_empty() {
+        detail.uploader_type.trim().to_lowercase()
+    } else {
+        default_type.to_owned()
+    };
+    let has_url = detail
+        .download_url
+        .as_deref()
+        .is_some_and(|u| !u.trim().is_empty());
+    let (status, error_message) = if detail.filtered_out {
+        (
+            "skipped".to_owned(),
+            detail
+                .error
+                .clone()
+                .unwrap_or_else(|| "不满足筛选条件，跳过".to_owned()),
+        )
+    } else if !has_url || detail.error.is_some() {
+        (
+            "failed".to_owned(),
+            detail
+                .error
+                .clone()
+                .unwrap_or_else(|| "未能解析到视频直链".to_owned()),
+        )
+    } else {
+        ("pending".to_owned(), String::new())
+    };
+    let pending = status == "pending";
+    (
+        JobItemInput {
+            site: item_site,
+            viewkey: detail.viewkey.clone(),
+            title: if detail.title.is_empty() {
+                detail.viewkey.clone()
+            } else {
+                detail.title.clone()
+            },
+            uploader,
+            target_type: ttype,
+            page_url: detail.page_url.clone(),
+            download_url: detail.download_url.clone().unwrap_or_default(),
+            referer_url: if detail.referer_url.is_empty() {
+                detail.page_url.clone()
+            } else {
+                detail.referer_url.clone()
+            },
+            quality: detail.quality.clone(),
+            status,
+            upload_requested: Some(upload_requested),
+            error_message,
+            published_at: detail.published_at.clone(),
+            duration_seconds: detail.duration_seconds,
+            video_format: detail.video_format.clone(),
+            ..JobItemInput::default()
+        },
+        pending,
+    )
 }
 
 impl TaskManager {
@@ -364,7 +511,7 @@ impl TaskManager {
     async fn create_items_from_details(
         &self,
         job_id: i64,
-        details: &[VideoDetail],
+        details: &[&VideoDetail],
         default_uploader: &str,
         default_type: &str,
         group_by_uploader: bool,
@@ -374,78 +521,23 @@ impl TaskManager {
     ) -> anyhow::Result<Vec<i64>> {
         let mut specs: Vec<JobItemInput> = Vec::new();
         let mut pending_indices: Vec<usize> = Vec::new();
-        for detail in details {
+        for &detail in details {
             let key = item_key(&detail.viewkey, &detail.page_url);
             if !key.is_empty() && !seen_item_keys.insert(key) {
                 continue;
             }
-            let item_site = if !detail.page_url.is_empty() {
-                detect_site_from_url(Some(&detail.page_url)).to_owned()
-            } else {
-                normalize_site(site)
-            };
-            let uploader = if group_by_uploader && !detail.uploader_username.trim().is_empty() {
-                detail.uploader_username.trim().to_owned()
-            } else {
-                default_uploader.to_owned()
-            };
-            let ttype = if group_by_uploader && !detail.uploader_type.trim().is_empty() {
-                detail.uploader_type.trim().to_lowercase()
-            } else {
-                default_type.to_owned()
-            };
-            let has_url = detail
-                .download_url
-                .as_deref()
-                .is_some_and(|u| !u.trim().is_empty());
-            let (status, error_message) = if detail.filtered_out {
-                (
-                    "skipped".to_owned(),
-                    detail
-                        .error
-                        .clone()
-                        .unwrap_or_else(|| "不满足筛选条件，跳过".to_owned()),
-                )
-            } else if !has_url || detail.error.is_some() {
-                (
-                    "failed".to_owned(),
-                    detail
-                        .error
-                        .clone()
-                        .unwrap_or_else(|| "未能解析到视频直链".to_owned()),
-                )
-            } else {
-                ("pending".to_owned(), String::new())
-            };
-            if status == "pending" {
+            let (spec, pending) = build_job_item_input(
+                detail,
+                default_uploader,
+                default_type,
+                group_by_uploader,
+                upload_requested,
+                site,
+            );
+            if pending {
                 pending_indices.push(specs.len());
             }
-            specs.push(JobItemInput {
-                site: item_site,
-                viewkey: detail.viewkey.clone(),
-                title: if detail.title.is_empty() {
-                    detail.viewkey.clone()
-                } else {
-                    detail.title.clone()
-                },
-                uploader,
-                target_type: ttype,
-                page_url: detail.page_url.clone(),
-                download_url: detail.download_url.clone().unwrap_or_default(),
-                referer_url: if detail.referer_url.is_empty() {
-                    detail.page_url.clone()
-                } else {
-                    detail.referer_url.clone()
-                },
-                quality: detail.quality.clone(),
-                status,
-                upload_requested: Some(upload_requested),
-                error_message,
-                published_at: detail.published_at.clone(),
-                duration_seconds: detail.duration_seconds,
-                video_format: detail.video_format.clone(),
-                ..JobItemInput::default()
-            });
+            specs.push(spec);
         }
         if specs.is_empty() {
             return Ok(Vec::new());
@@ -1307,7 +1399,7 @@ impl TaskManager {
         job_id: i64,
         settings: &RuntimeSettings,
         existing_keys: &mut HashSet<String>,
-    ) -> anyhow::Result<Vec<i64>> {
+    ) -> anyhow::Result<(Vec<i64>, HashSet<String>)> {
         let limit = settings.max_pending_upload_files.max(10);
         let cursor = self.take_pending_upload_cursor();
         let cursor_ref = cursor.as_ref().map(|(a, b)| (a.as_str(), b.as_str()));
@@ -1320,7 +1412,7 @@ impl TaskManager {
             rows = self.repo().list_pending_upload_videos(limit, None).await?;
         }
         if rows.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), HashSet::new()));
         }
         if let Some(last) = rows.last() {
             let qa = json_str(last, "queued_at").to_owned();
@@ -1333,6 +1425,7 @@ impl TaskManager {
         let min_size = settings.min_file_size_bytes.max(0) as u64;
         let mut missing_vkeys = Vec::new();
         let mut specs = Vec::new();
+        let mut created_keys = HashSet::new();
         for row in rows {
             let vk = json_str(&row, "viewkey").to_owned();
             let lp = json_str(&row, "local_path").to_owned();
@@ -1346,9 +1439,10 @@ impl TaskManager {
                 &vk,
             );
             let key = item_key(&vk, &page_url);
-            if !existing_keys.insert(key) {
+            if !existing_keys.insert(key.clone()) {
                 continue;
             }
+            created_keys.insert(key);
             let lp_check = lp.clone();
             let root = downloads_root.clone();
             let expected = expected_file_size(None, Some(&row));
@@ -1402,7 +1496,7 @@ impl TaskManager {
             );
         }
         if specs.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), created_keys));
         }
         let inserted = self.repo().add_job_items_batch(job_id, &specs).await?;
         self.events()
@@ -1422,9 +1516,10 @@ impl TaskManager {
                 Some(job_id),
             );
         }
-        Ok(ids)
+        Ok((ids, created_keys))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn exec_update_check(
         &self,
         job_id: i64,
@@ -1433,6 +1528,7 @@ impl TaskManager {
         ctx: &Arc<TaskHttpContext>,
         auto_download: bool,
         preloaded_targets: Option<Vec<Map<String, Value>>>,
+        site_auth: &SiteAuthState,
     ) -> anyhow::Result<()> {
         let cancel = ctx.cancel_flag();
         let xh_ctx = self.current_xh_ctx();
@@ -1454,12 +1550,62 @@ impl TaskManager {
             .map(|it| item_key(json_str(it, "viewkey"), json_str(it, "page_url")))
             .filter(|k| !k.is_empty())
             .collect();
+        // Only needed for rescan upgrades: key -> existing job items that may
+        // be inferior (skipped/failed) to a freshly parsed candidate.
+        let mut historical_by_key: HashMap<String, Vec<HistoricalJobItem>> = HashMap::new();
+        if rescan {
+            for item in &historical_items {
+                let key = item_key(json_str(item, "viewkey"), json_str(item, "page_url"));
+                if key.is_empty() {
+                    continue;
+                }
+                let priority = historical_item_priority(item);
+                if priority == PRIORITY_DOWNLOADABLE {
+                    // Pending/downloaded/done items are never upgraded by a
+                    // rescan candidate, so keep them out of the index.
+                    continue;
+                }
+                historical_by_key
+                    .entry(key)
+                    .or_default()
+                    .push(HistoricalJobItem {
+                        id: json_i64(item, "id"),
+                        priority,
+                        site: item_site(item),
+                    });
+            }
+        }
+        // Pre-index unfinished historical items once instead of scanning the
+        // whole history for every target during rescan.
+        let mut unfinished_history: HashMap<(String, String, String), Vec<String>> = HashMap::new();
+        if rescan {
+            for item in &historical_items {
+                let viewkey = json_str(item, "viewkey").trim();
+                if viewkey.is_empty()
+                    || !matches!(
+                        json_str(item, "status"),
+                        "failed" | "cancelled" | "pending" | "downloading" | "remuxing"
+                    )
+                {
+                    continue;
+                }
+                let bucket = (
+                    item_site(item),
+                    json_str(item, "uploader").trim().to_lowercase(),
+                    json_str(item, "target_type").to_owned(),
+                );
+                unfinished_history
+                    .entry(bucket)
+                    .or_default()
+                    .push(viewkey.to_owned());
+            }
+        }
 
-        let pending_upload_ids = if auto_upload {
+        let (pending_upload_ids, pending_upload_keys) = if auto_upload {
             self.collect_pending_upload_items(job_id, settings, &mut existing_keys)
                 .await?
         } else {
-            Vec::new()
+            (Vec::new(), HashSet::new())
         };
 
         if targets.is_empty() && pending_upload_ids.is_empty() && historical_items.is_empty() {
@@ -1471,29 +1617,20 @@ impl TaskManager {
         let target_concurrency = settings.update_target_concurrency.clamp(1, 16) as usize;
         let total_targets = targets.len();
         let completed_targets = Arc::new(Mutex::new(0usize));
-        let target_error_count = Arc::new(Mutex::new(0usize));
         let new_by_target: Arc<Mutex<Vec<(String, i64)>>> = Arc::new(Mutex::new(Vec::new()));
-        let discovered_vkeys: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
         let scanned_new_targets: Arc<Mutex<HashSet<i64>>> = Arc::new(Mutex::new(HashSet::new()));
         let target_by_new_key: Arc<Mutex<HashMap<String, i64>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let checked_gaps: Arc<Mutex<HashSet<i64>>> = Arc::new(Mutex::new(HashSet::new()));
 
-        struct TargetOutcome {
-            site: String,
-            default_uploader: String,
-            utype: String,
-            display: String,
-            qual_set: Option<BTreeSet<String>>,
-            candidates: Vec<VideoDetail>,
-            valid_new: Vec<VideoDetail>,
-        }
-        let ordered_outcomes: Arc<Mutex<Vec<Option<TargetOutcome>>>> =
+        let ordered_outcomes: Arc<Mutex<Vec<Option<UpdateTargetOutcome>>>> =
             Arc::new(Mutex::new((0..total_targets).map(|_| None).collect()));
 
         let sem = Arc::new(Semaphore::new(target_concurrency));
         let mut handles = Vec::with_capacity(total_targets);
-        let hist_arc = Arc::new(historical_items.clone());
+        // Move the loaded history into the shared Arc instead of cloning the
+        // whole Vec (rescan used to hold two full copies at peak).
+        let hist_arc = Arc::new(historical_items);
 
         for (target_idx, target) in targets.iter().cloned().enumerate() {
             if cancel.is_cancelled() {
@@ -1516,14 +1653,10 @@ impl TaskManager {
             let xh_ctx = xh_ctx.clone();
             let cancel_c = cancel.clone();
             let completed_targets = completed_targets.clone();
-            let target_error_count = target_error_count.clone();
             let new_by_target = new_by_target.clone();
-            let discovered_vkeys = discovered_vkeys.clone();
-            let scanned_new_targets = scanned_new_targets.clone();
-            let target_by_new_key = target_by_new_key.clone();
-            let checked_gaps = checked_gaps.clone();
             let ordered_outcomes = ordered_outcomes.clone();
             let hist_arc = hist_arc.clone();
+            let site_auth_c = site_auth.clone();
 
             handles.push(tokio::spawn(async move {
                 let _permit = permit;
@@ -1579,6 +1712,42 @@ impl TaskManager {
                     quality_set(Some(&settings.preferred_quality))
                 };
 
+                // Auth preparation is now isolated per site / private target
+                // type: only targets that actually depend on the failed
+                // credentials are skipped, everything else keeps scanning.
+                let auth_error = if tsite == "pornhub" {
+                    site_auth_c.ph_error.as_ref().map(|reason| {
+                        format!("[PornHub 认证] 凭据准备失败，已跳过该目标：{reason}")
+                    })
+                } else if tsite == "xhamster" && orig_utype == "favorites" {
+                    site_auth_c.xh_error.as_ref().map(|reason| {
+                        format!("[xHamster 认证] 收藏夹需要有效登录凭据，已跳过该目标：{reason}")
+                    })
+                } else {
+                    None
+                };
+                if auth_error.is_some() {
+                    ordered_outcomes
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())[target_idx] =
+                        Some(UpdateTargetOutcome {
+                            target_id: tid,
+                            site: tsite,
+                            orig_default_uploader: orig_default_uploader.clone(),
+                            default_uploader: orig_default_uploader,
+                            orig_utype: orig_utype.clone(),
+                            utype: orig_utype,
+                            uname: orig_uname,
+                            display: display_label,
+                            qual_set,
+                            candidates: Vec::new(),
+                            errors: Vec::new(),
+                            auth_error,
+                            has_gap: false,
+                        });
+                    return;
+                }
+
                 {
                     let done_so_far = *completed_targets
                         .lock()
@@ -1611,12 +1780,15 @@ impl TaskManager {
                     })
                 };
 
+                let page_errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
                 let on_canonical: Option<OnCanonicalTargetCallback> = if !is_self_col {
                     let mgr_c = mgr.clone();
                     let ts_c = target_state.clone();
+                    let errs_c = page_errors.clone();
                     Some(Arc::new(move |canon_type: String, canon_user: String| {
                         let mgr_c = mgr_c.clone();
                         let ts_c = ts_c.clone();
+                        let errs_c = errs_c.clone();
                         Box::pin(async move {
                             let (prev_u, prev_t) = {
                                 let g = ts_c.lock().unwrap_or_else(|p| p.into_inner());
@@ -1632,7 +1804,7 @@ impl TaskManager {
                                 Value::String(canon_type.clone()),
                             );
                             match mgr_c.repo().update_target(tid, &patch).await {
-                                Ok(_) => {
+                                Ok(Some(_)) => {
                                     {
                                         let mut g = ts_c.lock().unwrap_or_else(|p| p.into_inner());
                                         g.0 = canon_user.clone();
@@ -1648,13 +1820,10 @@ impl TaskManager {
                                         Some(job_id),
                                     );
                                 }
-                                Err(_) => {
-                                    {
-                                        let mut g = ts_c.lock().unwrap_or_else(|p| p.into_inner());
-                                        g.0 = canon_user.clone();
-                                        g.1 = canon_type.clone();
-                                        g.2 = canon_user.clone();
-                                    }
+                                Err(err) if is_sqlite_integrity_error(&err) => {
+                                    // Another target already owns the canonical
+                                    // identity: keep the old attribution and do
+                                    // not migrate history.
                                     mgr_c.events().emit_log(
                                         "WARNING",
                                         &format!(
@@ -1663,6 +1832,26 @@ impl TaskManager {
                                         Some(job_id),
                                     );
                                 }
+                                other => {
+                                    // Any other write failure leaves the target
+                                    // identity undetermined. Keep scanning with
+                                    // the old identity and surface the error so
+                                    // it reaches last_error and the job result
+                                    // instead of being reported as a conflict.
+                                    let message = match other {
+                                        Err(err) => format!(
+                                            "目标 '{prev_u}' ({prev_t}) 重定向至 '{canon_user}' ({canon_type}) 时数据库写入失败，已保留旧归属: {err}"
+                                        ),
+                                        _ => format!(
+                                            "目标 '{prev_u}' ({prev_t}) 重定向至 '{canon_user}' ({canon_type}) 时目标已不存在，已保留旧归属"
+                                        ),
+                                    };
+                                    errs_c
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .push(message.clone());
+                                    mgr_c.events().emit_log("ERROR", &message, Some(job_id));
+                                }
                             }
                         })
                     }))
@@ -1670,7 +1859,6 @@ impl TaskManager {
                     None
                 };
 
-                let page_errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
                 let on_error: OnErrorCallback = {
                     let errs = page_errors.clone();
                     Arc::new(move |msg: String| {
@@ -1738,6 +1926,10 @@ impl TaskManager {
                         })
                     })
                 };
+                // Incremental (`catch_up`) scans stop as soon as they reach a
+                // known video, so their coverage says nothing about the total
+                // number of list pages.
+                let refresh_known_pages = !catch_up;
 
                 let scan_opts = ScanListOptions {
                     target_type: Some(orig_utype.clone()),
@@ -1750,7 +1942,7 @@ impl TaskManager {
                     profile_username: (!is_self_col).then_some(orig_uname.clone()),
                     on_profile: Some(on_profile),
                     on_canonical_target: on_canonical,
-                    on_pages_discovered: Some(on_pages_discovered),
+                    on_pages_discovered: refresh_known_pages.then_some(on_pages_discovered),
                     known_pages_hint,
                     on_error: Some(on_error),
                     include_bound_user: true,
@@ -1776,6 +1968,7 @@ impl TaskManager {
                     preferred_qualities: qual_set.clone(),
                     uploader_hint: Some((default_uploader.clone(), utype.clone())),
                     xh_preferred_codec: settings.xh_preferred_codec.clone(),
+                    download_context: true,
                     timeout: Some(settings.request_timeout),
                     ..DetailFetchOptions::default()
                 };
@@ -1827,17 +2020,13 @@ impl TaskManager {
                     }
                 };
 
-                let mut candidates: Vec<VideoDetail> = {
-                    let disc = discovered_vkeys.lock().unwrap_or_else(|p| p.into_inner());
-                    details
-                        .into_iter()
-                        .filter(|d| {
-                            d.viewkey.is_empty()
-                                || (!canonical_known.contains(&d.viewkey)
-                                    && !disc.contains(&d.viewkey))
-                        })
-                        .collect()
-                };
+                // Keep every target's candidates here: cross-target ownership is
+                // decided once after all targets finish, so the result does not
+                // depend on scan completion order or target concurrency.
+                let mut candidates: Vec<VideoDetail> = details
+                    .into_iter()
+                    .filter(|d| d.viewkey.is_empty() || !canonical_known.contains(&d.viewkey))
+                    .collect();
                 let missing_cnt = candidates
                     .iter()
                     .filter(|d| d.error.as_deref() == Some("404 无效/已删除视频"))
@@ -1854,22 +2043,6 @@ impl TaskManager {
                     candidates.retain(|d| d.error.as_deref() != Some("404 无效/已删除视频"));
                 }
 
-                let mut valid_new: Vec<VideoDetail> = candidates
-                    .iter()
-                    .filter(|d| {
-                        d.download_url.as_deref().is_some_and(|u| !u.is_empty())
-                            && !d.viewkey.is_empty()
-                            && d.error.is_none()
-                    })
-                    .cloned()
-                    .collect();
-                valid_new.sort_by_key(|d| (d.page_num, d.item_num));
-                {
-                    let mut disc = discovered_vkeys.lock().unwrap_or_else(|p| p.into_inner());
-                    for d in &valid_new {
-                        disc.insert(d.viewkey.clone());
-                    }
-                }
                 let detail_fail_count = candidates
                     .iter()
                     .filter(|d| {
@@ -1882,197 +2055,468 @@ impl TaskManager {
                 if detail_fail_count > 0 {
                     errors.push(format!("{detail_fail_count} 个视频解析失败"));
                 }
-                if !errors.is_empty() {
-                    *target_error_count.lock().unwrap_or_else(|p| p.into_inner()) += 1;
-                }
-
-                if auto_download {
-                    if !valid_new.is_empty() {
-                        scanned_new_targets
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .insert(tid);
-                        let mut by_key = target_by_new_key
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner());
-                        for d in &valid_new {
-                            by_key.insert(d.viewkey.clone(), tid);
-                        }
-                    }
-                    if rescan && !hist_arc.is_empty() {
-                        let up_low_orig = orig_default_uploader.to_lowercase();
-                        let up_low_cur = default_uploader.to_lowercase();
-                        let mut by_key = target_by_new_key
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner());
-                        for hist in hist_arc.iter() {
-                            let hvk = json_str(hist, "viewkey").trim();
-                            let hst = json_str(hist, "status");
-                            let hup = json_str(hist, "uploader").trim().to_lowercase();
-                            let htt = json_str(hist, "target_type");
-                            if !hvk.is_empty()
-                                && matches!(
-                                    hst,
-                                    "failed" | "cancelled" | "pending" | "downloading" | "remuxing"
-                                )
-                                && item_site(hist) == tsite
-                                && (hup == up_low_orig || hup == up_low_cur)
-                                && (htt == orig_utype || htt == utype)
-                            {
-                                by_key.entry(hvk.to_owned()).or_insert(tid);
-                            }
-                        }
-                    }
-                    if has_gap && errors.is_empty() {
-                        checked_gaps
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .insert(tid);
-                    }
-                }
-
-                let err_summary = errors.iter().take(3).cloned().collect::<Vec<_>>().join("；");
-                let new_vkeys: Vec<String> = valid_new.iter().map(|d| d.viewkey.clone()).collect();
-                if let Err(err) = mgr
-                    .repo()
-                    .mark_target_checked(
-                        tid,
-                        valid_new.len() as i64,
-                        &err_summary,
-                        Some(&new_vkeys),
-                    )
-                    .await
-                {
-                    if errors.is_empty() {
-                        *target_error_count.lock().unwrap_or_else(|p| p.into_inner()) += 1;
-                    }
-                    mgr.events().emit_log(
-                        "ERROR",
-                        &format!("保存目标检查状态失败: {err}"),
-                        Some(job_id),
-                    );
-                }
-
-                let folder = target_folder_name(Some(&uname), &utype, &tsite, None);
-                if !valid_new.is_empty() {
-                    let mut nbt = new_by_target.lock().unwrap_or_else(|p| p.into_inner());
-                    if let Some((_, count)) = nbt.iter_mut().find(|(k, _)| *k == folder) {
-                        *count += valid_new.len() as i64;
-                    } else {
-                        nbt.push((folder, valid_new.len() as i64));
-                    }
-                }
-
-                {
-                    let mut done_c = completed_targets.lock().unwrap_or_else(|p| p.into_inner());
-                    *done_c += 1;
-                    let found_total: i64 = new_by_target
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .iter()
-                        .map(|(_, c)| *c)
-                        .sum();
-                    let mut scan_map = Map::new();
-                    scan_map.insert("mode".to_owned(), Value::String("targets".to_owned()));
-                    scan_map.insert("scanned".to_owned(), Value::from(*done_c as i64));
-                    scan_map.insert("total".to_owned(), Value::from(total_targets as i64));
-                    scan_map.insert(
-                        "current_target".to_owned(),
-                        Value::String(display_label.clone()),
-                    );
-                    scan_map.insert("found_new".to_owned(), Value::from(found_total));
-                    mgr.events().emit_scan_status(job_id, &scan_map);
-                }
-
-                if !valid_new.is_empty() || detail_fail_count > 0 {
-                    ordered_outcomes.lock().unwrap_or_else(|p| p.into_inner())[target_idx] =
-                        Some(TargetOutcome {
-                            site: tsite,
-                            default_uploader,
-                            utype,
-                            display: display_label,
-                            qual_set,
-                            candidates,
-                            valid_new,
-                        });
-                }
+                ordered_outcomes.lock().unwrap_or_else(|p| p.into_inner())[target_idx] =
+                    Some(UpdateTargetOutcome {
+                        target_id: tid,
+                        site: tsite,
+                        orig_default_uploader,
+                        default_uploader,
+                        orig_utype,
+                        utype,
+                        uname,
+                        display: display_label,
+                        qual_set,
+                        candidates,
+                        errors,
+                        auth_error: None,
+                        has_gap,
+                    });
             }));
         }
 
+        let mut target_error_count = 0usize;
         for h in handles {
             if h.await.is_err() {
-                *target_error_count.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+                target_error_count += 1;
             }
         }
 
-        let outcomes: Vec<Option<TargetOutcome>> =
-            std::mem::take(&mut *ordered_outcomes.lock().unwrap_or_else(|p| p.into_inner()));
+        let mut outcomes: Vec<UpdateTargetOutcome> =
+            std::mem::take(&mut *ordered_outcomes.lock().unwrap_or_else(|p| p.into_inner()))
+                .into_iter()
+                .flatten()
+                .collect();
+        // Target id is the stable tie-breaker; outcome order itself follows the
+        // request/DB order and must not influence ownership.
+        outcomes.sort_by_key(|outcome| outcome.target_id);
+
+        // Merge candidates by (site, viewkey): downloadable > retryable parse
+        // failure > filtered skip. Ties fall back to the target id and page
+        // position, so the owner never depends on target order or concurrency.
+        let mut merged: HashMap<(String, String), CandidateOwner> = HashMap::new();
+        for (outcome_index, outcome) in outcomes.iter().enumerate() {
+            if outcome.auth_error.is_some() {
+                continue;
+            }
+            for (candidate_index, detail) in outcome.candidates.iter().enumerate() {
+                let key = item_key(&detail.viewkey, &detail.page_url);
+                let key = if key.is_empty() {
+                    format!("\u{0}{}\u{0}{}", outcome.target_id, candidate_index)
+                } else {
+                    key
+                };
+                let rank = (
+                    detail_priority(detail),
+                    outcome.target_id,
+                    detail.page_num,
+                    detail.item_num,
+                    candidate_index,
+                );
+                let owner = CandidateOwner {
+                    outcome: outcome_index,
+                    candidate: candidate_index,
+                    rank,
+                };
+                match merged.entry((outcome.site.clone(), key)) {
+                    Entry::Vacant(slot) => {
+                        slot.insert(owner);
+                    }
+                    Entry::Occupied(mut slot) => {
+                        if rank < slot.get().rank {
+                            slot.insert(owner);
+                        }
+                    }
+                }
+            }
+        }
+        let mut owned: Vec<Vec<usize>> = vec![Vec::new(); outcomes.len()];
+        for owner in merged.values() {
+            owned[owner.outcome].push(owner.candidate);
+        }
+        for (outcome_index, indices) in owned.iter_mut().enumerate() {
+            let candidates = &outcomes[outcome_index].candidates;
+            indices.sort_unstable_by_key(|&index| {
+                let detail = &candidates[index];
+                (detail.page_num, detail.item_num, index)
+            });
+        }
+        let owned_valid: Vec<Vec<usize>> = owned
+            .iter()
+            .enumerate()
+            .map(|(outcome_index, indices)| {
+                indices
+                    .iter()
+                    .copied()
+                    .filter(|&index| {
+                        is_downloadable_detail(&outcomes[outcome_index].candidates[index])
+                    })
+                    .collect()
+            })
+            .collect();
+
+        // Populate the target -> new-viewkey gap mapping and per-target gap
+        // bookkeeping before any item is written. Valid new candidates take
+        // precedence over unfinished historical items for the same viewkey.
+        {
+            let mut by_key = target_by_new_key.lock().unwrap_or_else(|p| p.into_inner());
+            let mut scanned = scanned_new_targets
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut gaps = checked_gaps.lock().unwrap_or_else(|p| p.into_inner());
+            for (outcome_index, outcome) in outcomes.iter().enumerate() {
+                if !auto_download || outcome.auth_error.is_some() {
+                    continue;
+                }
+                if !owned_valid[outcome_index].is_empty() {
+                    scanned.insert(outcome.target_id);
+                    for &candidate_index in &owned_valid[outcome_index] {
+                        let viewkey = &outcome.candidates[candidate_index].viewkey;
+                        if !viewkey.is_empty() {
+                            by_key.insert(viewkey.clone(), outcome.target_id);
+                        }
+                    }
+                }
+                if outcome.has_gap && outcome.errors.is_empty() {
+                    gaps.insert(outcome.target_id);
+                }
+            }
+            if auto_download && rescan && !hist_arc.is_empty() {
+                for outcome in &outcomes {
+                    if outcome.auth_error.is_some() {
+                        continue;
+                    }
+                    let mut uploaders = vec![outcome.orig_default_uploader.to_lowercase()];
+                    let current_uploader = outcome.default_uploader.to_lowercase();
+                    if !uploaders.contains(&current_uploader) {
+                        uploaders.push(current_uploader);
+                    }
+                    let mut types = vec![outcome.orig_utype.clone()];
+                    if !types.contains(&outcome.utype) {
+                        types.push(outcome.utype.clone());
+                    }
+                    for uploader in &uploaders {
+                        for target_type in &types {
+                            let bucket =
+                                (outcome.site.clone(), uploader.clone(), target_type.clone());
+                            if let Some(viewkeys) = unfinished_history.get(&bucket) {
+                                for viewkey in viewkeys {
+                                    by_key.entry(viewkey.clone()).or_insert(outcome.target_id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let mut new_item_ids: Vec<i64> = Vec::new();
         let mut item_qual_map: HashMap<i64, Option<BTreeSet<String>>> = HashMap::new();
         let mut check_notes: Vec<String> = Vec::new();
+        let mut error_summaries: Vec<String> = Vec::new();
+        let mut created_keys: HashSet<String> = HashSet::new();
+        let mut promoted_items = false;
 
-        for outcome in outcomes.into_iter().flatten() {
+        for (outcome_index, outcome) in outcomes.iter().enumerate() {
             if cancel.is_cancelled() {
                 break;
             }
+            let had_errors = !outcome.errors.is_empty() || outcome.auth_error.is_some();
+            let mark_error = match &outcome.auth_error {
+                Some(message) => message.clone(),
+                None => outcome
+                    .errors
+                    .iter()
+                    .take(3)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("；"),
+            };
+            if had_errors {
+                target_error_count += 1;
+                error_summaries.push(format!(
+                    "{}: {}",
+                    outcome.display,
+                    if mark_error.is_empty() {
+                        "目标检查失败"
+                    } else {
+                        &mark_error
+                    }
+                ));
+            }
+            let new_vkeys: Vec<String> = owned_valid[outcome_index]
+                .iter()
+                .map(|&index| outcome.candidates[index].viewkey.clone())
+                .collect();
+            if let Err(err) = self
+                .repo()
+                .mark_target_checked(
+                    outcome.target_id,
+                    new_vkeys.len() as i64,
+                    &mark_error,
+                    Some(&new_vkeys),
+                )
+                .await
+            {
+                if !had_errors {
+                    target_error_count += 1;
+                    error_summaries.push(format!("{}: 保存目标检查状态失败", outcome.display));
+                }
+                self.events().emit_log(
+                    "ERROR",
+                    &format!("保存目标检查状态失败: {err}"),
+                    Some(job_id),
+                );
+            }
+
+            let new_count = new_vkeys.len() as i64;
+            if new_count > 0 {
+                let folder =
+                    target_folder_name(Some(&outcome.uname), &outcome.utype, &outcome.site, None);
+                let mut nbt = new_by_target.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some((_, count)) = nbt.iter_mut().find(|(key, _)| *key == folder) {
+                    *count += new_count;
+                } else {
+                    nbt.push((folder, new_count));
+                }
+            }
+
             if auto_download {
-                let created = self
-                    .create_items_from_details(
-                        job_id,
-                        &outcome.candidates,
+                let mut to_create: Vec<&VideoDetail> = Vec::new();
+                let mut to_promote: Vec<(&VideoDetail, i64)> = Vec::new();
+                for &candidate_index in &owned[outcome_index] {
+                    let detail = &outcome.candidates[candidate_index];
+                    let key = item_key(&detail.viewkey, &detail.page_url);
+                    if !key.is_empty() && created_keys.contains(&key) {
+                        continue;
+                    }
+                    if !key.is_empty() && pending_upload_keys.contains(&key) {
+                        created_keys.insert(key);
+                        continue;
+                    }
+                    if !key.is_empty() && existing_keys.contains(&key) {
+                        let mut same_site_items: Vec<&HistoricalJobItem> = Vec::new();
+                        if let Some(items) = historical_by_key.get(&key) {
+                            same_site_items = items
+                                .iter()
+                                .filter(|item| item.site == outcome.site)
+                                .collect();
+                        }
+                        let best_priority = same_site_items.iter().map(|item| item.priority).min();
+                        if let Some(best_priority) = best_priority
+                            && detail_priority(detail) < best_priority
+                            && let Some(item) = same_site_items
+                                .iter()
+                                .max_by_key(|item| (item.priority, -item.id))
+                        {
+                            to_promote.push((detail, item.id));
+                            created_keys.insert(key);
+                        }
+                        continue;
+                    }
+                    to_create.push(detail);
+                    if !key.is_empty() {
+                        created_keys.insert(key);
+                    }
+                }
+                if !to_create.is_empty() {
+                    let created = self
+                        .create_items_from_details(
+                            job_id,
+                            &to_create,
+                            &outcome.default_uploader,
+                            &outcome.utype,
+                            false,
+                            auto_upload,
+                            &outcome.site,
+                            &mut existing_keys,
+                        )
+                        .await?;
+                    for cid in &created {
+                        item_qual_map.insert(*cid, outcome.qual_set.clone());
+                    }
+                    new_item_ids.extend(created);
+                }
+                for (detail, item_id) in to_promote {
+                    let (spec, _) = build_job_item_input(
+                        detail,
                         &outcome.default_uploader,
                         &outcome.utype,
                         false,
                         auto_upload,
                         &outcome.site,
-                        &mut existing_keys,
-                    )
-                    .await?;
-                for cid in &created {
-                    item_qual_map.insert(*cid, outcome.qual_set.clone());
+                    );
+                    let mut fields = Map::new();
+                    fields.insert("site".to_owned(), Value::String(spec.site));
+                    fields.insert("viewkey".to_owned(), Value::String(spec.viewkey.clone()));
+                    fields.insert("title".to_owned(), Value::String(spec.title));
+                    fields.insert("uploader".to_owned(), Value::String(spec.uploader));
+                    fields.insert("target_type".to_owned(), Value::String(spec.target_type));
+                    fields.insert("download_url".to_owned(), Value::String(spec.download_url));
+                    fields.insert("referer_url".to_owned(), Value::String(spec.referer_url));
+                    fields.insert("quality".to_owned(), Value::String(spec.quality));
+                    fields.insert("status".to_owned(), Value::String(spec.status.clone()));
+                    fields.insert(
+                        "error_message".to_owned(),
+                        Value::String(spec.error_message.clone()),
+                    );
+                    fields.insert("upload_requested".to_owned(), json!(auto_upload));
+                    fields.insert("published_at".to_owned(), Value::String(spec.published_at));
+                    fields.insert("duration_seconds".to_owned(), json!(spec.duration_seconds));
+                    fields.insert("video_format".to_owned(), Value::String(spec.video_format));
+                    fields.insert("temp_path".to_owned(), Value::String(String::new()));
+                    fields.insert("local_path".to_owned(), Value::String(String::new()));
+                    fields.insert("bytes_downloaded".to_owned(), json!(0));
+                    fields.insert("bytes_total".to_owned(), json!(0));
+                    fields.insert("retry_count".to_owned(), json!(0));
+                    match self.repo().update_job_item(item_id, &fields).await? {
+                        Some(_) => {
+                            promoted_items = true;
+                            if spec.status == "pending" {
+                                item_qual_map.insert(item_id, outcome.qual_set.clone());
+                                new_item_ids.push(item_id);
+                            }
+                        }
+                        None => {
+                            self.events().emit_log(
+                                "WARNING",
+                                &format!("历史条目已不存在，无法升级: {}", spec.viewkey),
+                                Some(job_id),
+                            );
+                        }
+                    }
                 }
-                new_item_ids.extend(created);
-            } else if !outcome.valid_new.is_empty() {
-                let mut lines = vec![format!(
-                    "**{}** 发现 {} 个新视频：",
-                    outcome.display,
-                    outcome.valid_new.len()
-                )];
-                for (i, d) in outcome.valid_new.iter().enumerate() {
-                    let qual_tag = if d.quality.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" ({})", d.quality)
-                    };
+            } else {
+                let valid = &owned_valid[outcome_index];
+                let mut lines: Vec<String> = Vec::new();
+                if !valid.is_empty() {
                     lines.push(format!(
-                        "{}. {}{} - {}",
-                        i + 1,
-                        d.title,
-                        qual_tag,
-                        d.page_url
+                        "**{}** 发现 {} 个新视频：",
+                        outcome.display,
+                        valid.len()
                     ));
-                    self.events().emit_log(
-                        "INFO",
-                        &format!(
-                            "[发现更新] {} #{}: {}{} - {}",
-                            outcome.display,
+                    for (i, &candidate_index) in valid.iter().enumerate() {
+                        let d = &outcome.candidates[candidate_index];
+                        let qual_tag = if d.quality.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({})", d.quality)
+                        };
+                        lines.push(format!(
+                            "{}. {}{} - {}",
                             i + 1,
                             d.title,
                             qual_tag,
                             d.page_url
-                        ),
-                        Some(job_id),
-                    );
+                        ));
+                        self.events().emit_log(
+                            "INFO",
+                            &format!(
+                                "[发现更新] {} #{}: {}{} - {}",
+                                outcome.display,
+                                i + 1,
+                                d.title,
+                                qual_tag,
+                                d.page_url
+                            ),
+                            Some(job_id),
+                        );
+                    }
                 }
-                check_notes.push(lines.join("\n"));
+                // Keep discovered videos whose media is playable on-site but
+                // not downloadable visible in the check result, without
+                // counting them as new downloadable items or parse errors.
+                let unsupported: Vec<&VideoDetail> = owned[outcome_index]
+                    .iter()
+                    .map(|&candidate_index| &outcome.candidates[candidate_index])
+                    .filter(|d| d.download_unsupported)
+                    .collect();
+                if !unsupported.is_empty() {
+                    lines.push(format!(
+                        "**{}** 发现 {} 个暂不支持下载的视频（仅支持站内播放）：",
+                        outcome.display,
+                        unsupported.len()
+                    ));
+                    for (i, d) in unsupported.iter().enumerate() {
+                        let qual_tag = if d.quality.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({})", d.quality)
+                        };
+                        let reason = d
+                            .error
+                            .as_deref()
+                            .unwrap_or("当前视频暂不支持下载（仅支持站内播放）");
+                        lines.push(format!(
+                            "{}. {}{} - {}：{}",
+                            i + 1,
+                            d.title,
+                            qual_tag,
+                            d.page_url,
+                            reason
+                        ));
+                        self.events().emit_log(
+                            "WARNING",
+                            &format!(
+                                "[暂不支持下载] {} #{}: {}{} - {}: {}",
+                                outcome.display,
+                                i + 1,
+                                d.title,
+                                qual_tag,
+                                d.page_url,
+                                reason
+                            ),
+                            Some(job_id),
+                        );
+                    }
+                }
+                if !lines.is_empty() {
+                    check_notes.push(lines.join("\n"));
+                }
             }
+
+            {
+                let mut done_c = completed_targets.lock().unwrap_or_else(|p| p.into_inner());
+                *done_c += 1;
+                let found_total: i64 = new_by_target
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .iter()
+                    .map(|(_, count)| *count)
+                    .sum();
+                let mut scan_map = Map::new();
+                scan_map.insert("mode".to_owned(), Value::String("targets".to_owned()));
+                scan_map.insert("scanned".to_owned(), Value::from(*done_c as i64));
+                scan_map.insert("total".to_owned(), Value::from(total_targets as i64));
+                scan_map.insert(
+                    "current_target".to_owned(),
+                    Value::String(outcome.display.clone()),
+                );
+                scan_map.insert("found_new".to_owned(), Value::from(found_total));
+                self.events().emit_scan_status(job_id, &scan_map);
+            }
+        }
+        if promoted_items {
+            self.events()
+                .broadcast("job_items_changed", json!({"job_id": job_id}));
         }
 
         self.events().broadcast("overview_changed", json!({}));
 
-        let err_count = *target_error_count.lock().unwrap_or_else(|p| p.into_inner());
+        let err_count = target_error_count;
         if err_count > 0 {
-            let msg = format!("{err_count} 个目标检查失败，可查看目标列表或实时日志");
+            let msg = if error_summaries.is_empty() {
+                format!("{err_count} 个目标检查失败，可查看目标列表或实时日志")
+            } else {
+                format!(
+                    "{err_count} 个目标检查失败：{}",
+                    error_summaries
+                        .iter()
+                        .take(3)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("；")
+                )
+            };
             let mut fields = Map::new();
             fields.insert("error_message".to_owned(), Value::String(msg.clone()));
             self.repo().update_job(job_id, &fields).await?;
@@ -2114,7 +2558,7 @@ impl TaskManager {
             .clone();
         if auto_download {
             let (resumed_ids, parse_specs, resumed_qualities) = self
-                .prepare_resume_items(&historical_items, params, settings)
+                .prepare_resume_items(hist_arc.as_slice(), params, settings)
                 .await?;
             item_qual_map.extend(resumed_qualities);
             let mut pipeline_ids = resumed_ids;
@@ -2218,12 +2662,13 @@ impl TaskManager {
             let mut fields = Map::new();
             fields.insert("total_items".to_owned(), Value::from(total_new));
             fields.insert("done_items".to_owned(), Value::from(total_new));
-            if !check_notes.is_empty() {
-                fields.insert(
-                    "export_text".to_owned(),
-                    Value::String(check_notes.join("\n\n")),
-                );
-            }
+            // #30: always overwrite the export text for check_updates, even
+            // when this rescan found nothing, so a previous round's links can
+            // never be exported from a zero-result check.
+            fields.insert(
+                "export_text".to_owned(),
+                Value::String(check_notes.join("\n\n")),
+            );
             if let Some(updated) = self.repo().update_job(job_id, &fields).await? {
                 self.events()
                     .broadcast("job_updated", Value::Object(updated));
@@ -2284,6 +2729,12 @@ impl TaskManager {
             uname.clone()
         };
         let pages_spec = json_str(params, "pages").trim().to_owned();
+        // Only a natural "all pages" baseline scan can learn the list length;
+        // an explicit page selection must never overwrite `known_pages`.
+        let natural_pages = parse_page_specs(Some(pages_spec.as_str()))
+            .ok()
+            .flatten()
+            .is_none();
         let list_url = build_target_list_url(
             if uname == "_currentUser_" {
                 None
@@ -2394,7 +2845,7 @@ impl TaskManager {
             on_profile: Some(on_profile),
             on_page: Some(on_page),
             on_page_progress: Some(self.scan_progress(job_id, &identity, None, 0)),
-            on_pages_discovered: Some(on_pages_discovered),
+            on_pages_discovered: natural_pages.then_some(on_pages_discovered),
             known_pages_hint,
             on_canonical_target: (!is_self_col)
                 .then(|| self.scan_canonical_target(&identity, Some(target_id), &page_errors)),

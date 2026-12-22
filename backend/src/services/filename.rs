@@ -34,6 +34,11 @@ static WINDOWS_DEVICE_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static QUALITY_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\A(\d+)p?\z").expect("quality regex must compile"));
+static VIEWKEY_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\A[A-Za-z0-9_-]{1,128}\z").expect("viewkey regex must compile"));
+static REMOTE_QUALITY_SUFFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\A(?:\d{1,5}p?|download)\z").expect("remote quality suffix regex must compile")
+});
 
 fn effective_video_suffix(path: &Path) -> String {
     let Some(name) = path.file_name() else {
@@ -225,6 +230,64 @@ fn split_remote_path(remote_path: &str) -> (&str, &str) {
     ("", raw)
 }
 
+/// Split the trailing ` [viewkey]` marker (plus an optional `.quality`/`.idx`
+/// conflict suffix) from a video stem. Returns the title part and the full
+/// suffix that must be kept verbatim when truncating.
+fn split_viewkey_suffix(stem: &str) -> (&str, String) {
+    let Some((before, tail)) = stem.rsplit_once(" [") else {
+        return (stem, String::new());
+    };
+    let Some((key, after_bracket)) = tail.split_once(']') else {
+        return (stem, String::new());
+    };
+    if !VIEWKEY_RE.is_match(key) {
+        return (stem, String::new());
+    }
+    if !after_bracket.is_empty() {
+        let Some(rest) = after_bracket.strip_prefix('.') else {
+            return (stem, String::new());
+        };
+        let parts: Vec<&str> = rest.split('.').collect();
+        let Some(quality) = parts.first() else {
+            return (stem, String::new());
+        };
+        if !REMOTE_QUALITY_SUFFIX_RE.is_match(quality) || parts.len() > 2 {
+            return (stem, String::new());
+        }
+        if let Some(index) = parts.get(1)
+            && (index.is_empty() || !index.chars().all(|ch| ch.is_ascii_digit()))
+        {
+            return (stem, String::new());
+        }
+    }
+    (before, format!(" [{key}]{after_bracket}"))
+}
+
+/// Normalize a remote path for collision detection: unified separators,
+/// collapsed redundant slashes, and case-insensitive cloud filesystems.
+pub fn normalize_remote_path_key(remote_path: &str) -> String {
+    let mut out = String::with_capacity(remote_path.len());
+    let mut previous_slash = false;
+    for ch in remote_path.trim().chars() {
+        let ch = if ch == '\\' { '/' } else { ch };
+        if ch == '/' {
+            if previous_slash {
+                continue;
+            }
+            previous_slash = true;
+        } else {
+            previous_slash = false;
+        }
+        out.push(ch);
+    }
+    let trimmed = out.trim_matches('/');
+    if let Some((remote, rest)) = trimmed.split_once(":/") {
+        format!("{remote}:{}", rest.trim_start_matches('/')).to_lowercase()
+    } else {
+        trimmed.to_lowercase()
+    }
+}
+
 /// Return true when the basename already begins with a `YYYY-MM-DD` prefix.
 pub fn has_date_prefix(filename_or_path: Option<&str>) -> bool {
     let raw = filename_or_path.unwrap_or("");
@@ -252,18 +315,14 @@ pub fn format_remote_video_filename(
     }
 
     let (stem, ext) = split_extension(name);
-    let (title_part, suffix_tag) = if stem.ends_with(']') {
-        if let Some((title, bracket)) = stem.rsplit_once(" [") {
-            (title, format!(" [{bracket}"))
-        } else {
-            (stem, String::new())
-        }
-    } else {
-        (stem, String::new())
-    };
+    let (title_part, suffix_tag) = split_viewkey_suffix(stem);
 
     let reserved = prefix.len() + suffix_tag.len() + ext.len();
-    let budget = max_bytes.saturating_sub(reserved).max(16);
+    let budget = if suffix_tag.is_empty() {
+        max_bytes.saturating_sub(reserved).max(16)
+    } else {
+        max_bytes.saturating_sub(reserved)
+    };
     let mut kept = String::new();
     let mut used = 0usize;
     for ch in title_part.chars() {
@@ -278,13 +337,10 @@ pub fn format_remote_video_filename(
     if !trimmed_title.is_empty() {
         return format!("{prefix}{trimmed_title}{suffix_tag}{ext}");
     }
-    let fallback = suffix_tag.trim();
-    let fallback = if fallback.is_empty() {
-        "video"
-    } else {
-        fallback
-    };
-    format!("{prefix}{fallback}{ext}")
+    if !suffix_tag.is_empty() {
+        return format!("{prefix}{suffix_tag}{ext}");
+    }
+    format!("{prefix}video{ext}")
 }
 
 /// Normalize quality strings like `"1080p"` / `"1080"` to `"1080"`.
@@ -495,5 +551,44 @@ mod tests {
         assert!(capped.starts_with("2026-10-05_"));
         assert!(capped.ends_with(" [vk_long].mp4"));
         assert!(capped.len() <= 120);
+    }
+
+    #[test]
+    fn remote_filename_keeps_viewkey_and_quality_suffixes_under_truncation() {
+        let title = "A".repeat(180);
+        let chinese = "中".repeat(61);
+        for base in [title, chinese] {
+            let mut names = Vec::new();
+            for (index, suffix) in ["", ".1080p", ".1080p.2"].iter().enumerate() {
+                let viewkey = format!("vk{index}00000000001");
+                let local = format!("{} [{viewkey}]{suffix}.mp4", base);
+                let remote = format_remote_video_filename(&local, Some("2026-10-01"), 200);
+                assert!(remote.starts_with("2026-10-01_"), "{remote}");
+                assert!(
+                    remote.ends_with(&format!(" [{viewkey}]{suffix}.mp4")),
+                    "{remote}"
+                );
+                names.push(remote);
+            }
+            assert_eq!(names.len(), 3);
+            for (left, right) in [(0, 1), (0, 2), (1, 2)] {
+                assert_ne!(names[left], names[right]);
+            }
+        }
+        // Even an unreasonably small cap must keep the complete key marker.
+        let tiny = format_remote_video_filename(
+            "LongTitle [vkABC123].1080p.2.mp4",
+            Some("2026-10-01"),
+            16,
+        );
+        assert_eq!(tiny, "2026-10-01_ [vkABC123].1080p.2.mp4");
+        assert_eq!(
+            normalize_remote_path_key("pikpak:Pornhub\\Alice//2026-10-01_Foo.MP4"),
+            "pikpak:pornhub/alice/2026-10-01_foo.mp4"
+        );
+        assert_eq!(
+            normalize_remote_path_key("pikpak:/Pornhub/Alice/File.mp4"),
+            normalize_remote_path_key("pikpak:Pornhub\\alice\\FILE.MP4")
+        );
     }
 }

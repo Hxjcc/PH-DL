@@ -1060,6 +1060,7 @@ pub struct TaskHttpContext {
     transport: TaskTransport,
     challenge_lock: tokio::sync::Mutex<()>,
     pacing: Mutex<PacingState>,
+    in_flight_sem: Arc<tokio::sync::Semaphore>,
     challenge_generation: AtomicUsize,
     challenge_solve_count: AtomicUsize,
     challenge_reuse_count: AtomicUsize,
@@ -1161,6 +1162,7 @@ impl TaskHttpContext {
                 current_interval: min_request_interval,
                 ..PacingState::default()
             }),
+            in_flight_sem: Arc::new(tokio::sync::Semaphore::new(concurrency)),
             challenge_generation: AtomicUsize::new(0),
             challenge_solve_count: AtomicUsize::new(0),
             challenge_reuse_count: AtomicUsize::new(0),
@@ -1692,10 +1694,26 @@ impl TaskHttpContext {
                 body: body_owned.clone(),
                 timeout,
             };
-            let result = tokio::select! {
+            // Site-level in-flight cap: acquire a permit right before the actual
+            // network send and release it as soon as the response is back. Retry
+            // backoff, cooldown waits and PoW solving all run outside this scope,
+            // so they never hold a permit and cannot starve healthy requests.
+            let permit = tokio::select! {
+                biased;
                 _ = self.cancel.cancelled() => return Err(RawCallError::Cancelled),
+                permit = self.in_flight_sem.clone().acquire_owned() => match permit {
+                    Ok(permit) => permit,
+                    Err(_) => return Err(RawCallError::value("HTTP 并发信号量已关闭")),
+                },
+            };
+            let result = tokio::select! {
+                _ = self.cancel.cancelled() => {
+                    drop(permit);
+                    return Err(RawCallError::Cancelled);
+                }
                 result = self.send_raw(raw_request, use_http1_fallback) => result,
             };
+            drop(permit);
             let response = match result {
                 Err(SiteHttpError::PageTooLarge) => {
                     return Err(RawCallError::value("页面响应体积超出限制"));

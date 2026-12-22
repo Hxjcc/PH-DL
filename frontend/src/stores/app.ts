@@ -64,7 +64,9 @@ interface AppState {
   targetsCache: TargetRecord[] | null
   subscriptionsCache: Record<string, SubscriptionsCacheEntry>
   subscriptionsLastSource: string
+  subscriptionsVersion: Partial<Record<SiteKey, number>>
   targetsLoadedAt: number
+  targetsMutationVersion: number
   settingsCache: RuntimeSettings | null
   settingsLoadedAt: number
   settingsVersion: number
@@ -73,6 +75,7 @@ interface AppState {
   historyViewCache: HistoryViewCache | null
   historyLoadedAt: number
   historyRevision: number
+  historyDirty: boolean
   historyPageSize: number
   jobItems: Partial<Record<number, JobItemRecord[]>>
   jobItemMeta: Partial<Record<number, JobItemPageMeta>>
@@ -90,6 +93,10 @@ interface AppState {
   _resyncTimer: Timer | null
   _overviewTimer: Timer | null
   _overviewRequestedAt: number
+  _overviewStaleRetry: boolean
+  _historyRefreshTimer: Timer | null
+  _historyTrailingRefresh: boolean
+  _targetsResyncTimer: Timer | null
 }
 
 interface RequestResults {
@@ -125,6 +132,9 @@ export const DEFAULT_HISTORY_FILTERS = Object.freeze<VideoFilters>({
 
 const SESSION_PERSIST_MS = 300
 const SUBSCRIPTIONS_CACHE_TTL_MS = 30 * 60 * 1000
+const HISTORY_TRAILING_REFRESH_MS = 300
+const TARGETS_RESYNC_COMPENSATION_MS = 250
+const OVERVIEW_STALE_RETRY_MS = 350
 const LIVE_PROGRESS_FLUSH_MS = 140
 const ITEM_UPDATE_FLUSH_MS = 120
 const SCHEDULER_STATUS_FLUSH_MS = 180
@@ -195,6 +205,10 @@ function pruneTerminalGuards(now: number) {
 const deletedJobVersions = new Map<number, number>()
 let progressVersion = 0
 let deletionVersion = 0
+
+function normalizeSubscriptionSite(site: SiteKey | string | undefined | null): SiteKey {
+  return String(site || 'pornhub').toLowerCase() === 'xhamster' ? 'xhamster' : 'pornhub'
+}
 
 function defaultJobDetailQueryFor(job: Pick<JobRecord, 'total_items' | 'status'> | null | undefined): Required<JobDetailQuery> | undefined {
   if (job?.status === 'scanning' || Number(job?.total_items || 0) > JOB_PAGINATION_THRESHOLD) {
@@ -891,7 +905,9 @@ export const useAppStore = defineStore('app', {
       targetsCache: hasCache && Array.isArray(cached.targetsCache) ? cached.targetsCache : null,
       subscriptionsCache: {},
       subscriptionsLastSource: '',
+      subscriptionsVersion: { pornhub: 0, xhamster: 0 },
       targetsLoadedAt: 0,
+      targetsMutationVersion: 0,
       settingsCache: hasCache && cached.settingsCache ? cached.settingsCache : null,
       settingsLoadedAt: 0,
       settingsVersion: 0,
@@ -901,6 +917,7 @@ export const useAppStore = defineStore('app', {
       historyViewCache: hasCache && cached.historyViewCache ? cached.historyViewCache : null,
       historyLoadedAt: 0,
       historyRevision: 0,
+      historyDirty: false,
       historyPageSize: readListPreference('history', HISTORY_PAGE_SIZES),
       jobItems: {},
       jobItemMeta: {},
@@ -926,6 +943,10 @@ export const useAppStore = defineStore('app', {
       _resyncTimer: null,
       _overviewTimer: null,
       _overviewRequestedAt: 0,
+      _overviewStaleRetry: false,
+      _historyRefreshTimer: null,
+      _historyTrailingRefresh: false,
+      _targetsResyncTimer: null,
     }
   },
 
@@ -971,7 +992,8 @@ export const useAppStore = defineStore('app', {
         return this.targetsCache !== null && this.settingsCache !== null
       }
       if (routeName === 'history') {
-        return this.historyCache !== null && Number(this.historyCache.page_size || 30) === this.historyPageSize
+        return !this.historyDirty && this.historyCache !== null &&
+          Number(this.historyCache.page_size || 30) === this.historyPageSize
       }
       if (routeName === 'logs') {
         return this.logsLoaded
@@ -1109,11 +1131,21 @@ export const useAppStore = defineStore('app', {
 
     _resetSessionState() {
       this._overviewRequestedAt = 0
+      this._overviewStaleRetry = false
       clearTimeout(this._resyncTimer ?? undefined)
       this._resyncTimer = null
       if (this._overviewTimer) {
         clearTimeout(this._overviewTimer)
         this._overviewTimer = null
+      }
+      if (this._historyRefreshTimer !== null) {
+        clearTimeout(this._historyRefreshTimer)
+        this._historyRefreshTimer = null
+      }
+      this._historyTrailingRefresh = false
+      if (this._targetsResyncTimer !== null) {
+        clearTimeout(this._targetsResyncTimer)
+        this._targetsResyncTimer = null
       }
       clearPendingLiveProgress()
       clearPendingSchedulerStatus()
@@ -1123,6 +1155,9 @@ export const useAppStore = defineStore('app', {
       jobDetailQueries.clear()
       jobDetailInflightQuery.clear()
       jobItemPageCache.clear()
+      for (const key of [...inflight.keys()]) {
+        if (typeof key === 'string' && key.startsWith('subscriptions:')) inflight.delete(key)
+      }
       deletedJobVersions.clear()
       clearSessionCache()
       this.hydratedFromCache = false
@@ -1140,13 +1175,19 @@ export const useAppStore = defineStore('app', {
       this.targetsCache = null
       this.subscriptionsCache = {}
       this.subscriptionsLastSource = ''
+      this.subscriptionsVersion = {
+        pornhub: Number(this.subscriptionsVersion.pornhub || 0) + 1,
+        xhamster: Number(this.subscriptionsVersion.xhamster || 0) + 1,
+      }
       this.targetsLoadedAt = 0
+      this.targetsMutationVersion++
       this.settingsCache = null
       this.settingsLoadedAt = 0
       this.rcloneRemotesCache = null
       this.historyCache = null
       this.historyViewCache = null
       this.historyLoadedAt = 0
+      this.historyDirty = false
       invalidateHistoryCaches()
       this.jobItems = {}
       this.jobItemMeta = {}
@@ -1215,6 +1256,29 @@ export const useAppStore = defineStore('app', {
       delete this.scanStatus[jobId]
     },
 
+    _hasNewerActiveRun(job: JobRecord) {
+      const jid = Number(job.id)
+      const run = Number(job.params?.resume_count || 0)
+      const stored = this.jobs.find(item => Number(item.id) === jid)
+      if (stored && isActiveJobStatus(stored.status) && Number(stored.params?.resume_count || 0) > run) {
+        return true
+      }
+      const current = this.overview?.current_job
+      return Boolean(
+        current &&
+        Number(current.id) === jid &&
+        isActiveJobStatus(current.status) &&
+        Number(current.params?.resume_count || 0) > run
+      )
+    },
+
+    _clearTerminalJobTelemetry(job: JobRecord) {
+      if (!job || isActiveJobStatus(job.status)) return
+      const jid = Number(job.id)
+      if (!jid || this._hasNewerActiveRun(job)) return
+      this._clearJobTelemetry(jid)
+    },
+
     _clearPreviousCancellation(job: JobRecord) {
       const run = this.cancellingJobIds[job.id]
       if (run === undefined) return
@@ -1261,29 +1325,62 @@ export const useAppStore = defineStore('app', {
 
     _applyOverview(data: OverviewResponse) {
       const previousJobId = this.overview?.current_job?.id
-      const jobId = data.current_job?.id
-      if (data.current_job) {
-        const latest = this.jobs.find(job => job.id === jobId)
-        if (Number(latest?.params?.resume_count || 0) > Number(data.current_job.params?.resume_count || 0)) return
-        this._clearPreviousCancellation(data.current_job)
+      const incomingJob = data.current_job
+      let next: OverviewResponse = data
+      let staleJob = false
+      if (incomingJob) {
+        const latest = this.jobs.find(job => job.id === incomingJob.id)
+        if (latest && isOlderJobUpdate(incomingJob, latest)) {
+          // The overview response was produced before a newer REST/WS job snapshot.
+          // Only drop the stale task overlay; the rest of the overview stays usable.
+          staleJob = true
+          const latestActive = isActiveJobStatus(latest.status)
+          next = {
+            ...data,
+            current_job: latestActive ? latest : null,
+            running: latestActive,
+            cancelling_job_id: data.cancelling_job_id === incomingJob.id ? null : data.cancelling_job_id,
+          }
+          if (latestActive) this._clearPreviousCancellation(latest)
+        } else {
+          this._clearPreviousCancellation(incomingJob)
+        }
       }
-      if (data.cancelling_job_id != null) {
+      if (next.cancelling_job_id != null) {
+        const nextJob = next.current_job
         const cancellingRun =
-          data.current_job?.id === data.cancelling_job_id && isActiveJobStatus(data.current_job.status)
-            ? Number(data.current_job.params?.resume_count || 0)
+          nextJob?.id === next.cancelling_job_id && isActiveJobStatus(nextJob.status)
+            ? Number(nextJob.params?.resume_count || 0)
             : null
-        this.markJobCancelling(data.cancelling_job_id, true, cancellingRun)
+        this.markJobCancelling(next.cancelling_job_id, true, cancellingRun)
       }
-      this.overview = data.running && jobId != null && this.overview?.cancelling_job_id === jobId
-        ? { ...data, cancelling_job_id: jobId }
-        : data
+      const cancellingId = next.current_job?.id
+      this.overview = next.running && cancellingId != null && this.overview?.cancelling_job_id === cancellingId
+        ? { ...next, cancelling_job_id: cancellingId }
+        : next
       this.overviewLoaded = true
+      if (staleJob) {
+        if (!this._overviewStaleRetry) {
+          this._overviewStaleRetry = true
+          this._scheduleOverviewRefresh(OVERVIEW_STALE_RETRY_MS)
+        }
+      } else {
+        this._overviewStaleRetry = false
+      }
       this.persistCache()
-      if (previousJobId !== jobId && this.isJobCancelling(previousJobId)) void this.refreshJobs()
+      const effectiveJobId = this.overview.current_job?.id
+      if (previousJobId !== effectiveJobId && this.isJobCancelling(previousJobId)) void this.refreshJobs()
     },
 
     _clearFinishedJobState(jobId: number) {
-      this._clearJobTelemetry(jobId)
+      const jid = Number(jobId)
+      const storedRun = Number(this.jobs.find(job => job.id === jid)?.params?.resume_count || 0)
+      const overviewJob = this.overview?.current_job?.id === jid ? this.overview.current_job : undefined
+      if (overviewJob && isActiveJobStatus(overviewJob.status) &&
+          Number(overviewJob.params?.resume_count || 0) > storedRun) {
+        return false
+      }
+      this._clearJobTelemetry(jid)
       this.clearJobCancelling(jobId)
       if (this.overview?.current_job?.id !== jobId) return false
       this.overview = { ...this.overview, running: false, current_job: null, cancelling_job_id: null }
@@ -1297,7 +1394,7 @@ export const useAppStore = defineStore('app', {
     },
 
     getCachedSubscriptions(username = '', site: SiteKey = 'pornhub'): SubscriptionsCacheEntry | null {
-      const normSite = String(site || 'pornhub').toLowerCase() === 'xhamster' ? 'xhamster' : 'pornhub'
+      const normSite = normalizeSubscriptionSite(site)
       const source =
         normSite === 'xhamster'
           ? 'self'
@@ -1314,14 +1411,37 @@ export const useAppStore = defineStore('app', {
       return entry
     },
 
-    clearSubscriptionsCache() {
-      this.subscriptionsCache = {}
-      this.subscriptionsLastSource = ''
+    clearSubscriptionsCache(site?: SiteKey) {
+      const sites: SiteKey[] = site ? [normalizeSubscriptionSite(site)] : ['pornhub', 'xhamster']
+      for (const targetSite of sites) {
+        this.subscriptionsVersion = {
+          ...this.subscriptionsVersion,
+          [targetSite]: Number(this.subscriptionsVersion[targetSite] || 0) + 1,
+        }
+      }
+      if (!site) {
+        this.subscriptionsCache = {}
+        this.subscriptionsLastSource = ''
+      } else {
+        const targetSite = sites[0]
+        const next: Record<string, SubscriptionsCacheEntry> = {}
+        for (const [key, entry] of Object.entries(this.subscriptionsCache)) {
+          if (normalizeSubscriptionSite(entry?.site) !== targetSite) next[key] = entry
+        }
+        this.subscriptionsCache = next
+        if (targetSite === 'pornhub') this.subscriptionsLastSource = ''
+      }
+      // In-flight requests for the invalidated sites must not be reused by later callers.
+      for (const key of [...inflight.keys()]) {
+        if (typeof key !== 'string' || !key.startsWith('subscriptions:')) continue
+        const keySite = key.split(':')[1]
+        if (sites.includes(normalizeSubscriptionSite(keySite))) inflight.delete(key)
+      }
       this.persistCache()
     },
 
     async loadSubscriptions(username = '', force = false, site: SiteKey = 'pornhub', signal?: AbortSignal): Promise<SubscriptionsResult> {
-      const normSite = String(site || 'pornhub').toLowerCase() === 'xhamster' ? 'xhamster' : 'pornhub'
+      const normSite = normalizeSubscriptionSite(site)
       if (normSite === 'pornhub' && !username.trim() && this.settingsCache === null) await this.ensureSettings()
       signal?.throwIfAborted()
       const source =
@@ -1334,6 +1454,7 @@ export const useAppStore = defineStore('app', {
       const key = `subscriptions:${normSite}:${cacheKey}` as const
       const existing = getInflight(key)
       if (existing && !signal) return existing
+      const version = Number(this.subscriptionsVersion[normSite] || 0)
       return runRequest(key, async ({ isLatest }) => {
         const res = await api.subscriptions(source, normSite, signal)
         signal?.throwIfAborted()
@@ -1345,7 +1466,7 @@ export const useAppStore = defineStore('app', {
           warning: res.warning,
           fetchedAt: Date.now(),
         }
-        if (isLatest() && res.complete !== false) {
+        if (isLatest() && version === Number(this.subscriptionsVersion[normSite] || 0) && res.complete !== false) {
           const storeKey = normSite === 'xhamster' ? 'xhamster:self' : entry.username.toLowerCase()
           const cache = { ...this.subscriptionsCache, [storeKey]: entry }
           this.subscriptionsCache = Object.fromEntries(Object.entries(cache)
@@ -1373,6 +1494,7 @@ export const useAppStore = defineStore('app', {
         } catch {
           if (isLatest()) {
             this.overviewLoaded = true
+            this._overviewStaleRetry = false
           }
           return null
         }
@@ -1391,6 +1513,7 @@ export const useAppStore = defineStore('app', {
         } catch {
           if (isLatest()) {
             this.overviewLoaded = true
+            this._overviewStaleRetry = false
           }
         }
       })
@@ -1422,8 +1545,11 @@ export const useAppStore = defineStore('app', {
             for (const job of this.jobs) {
               this._clearPreviousCancellation(job)
               updateCachedJobStatus(this, job, current.get(job.id))
-              if (!isActiveJobStatus(job.status) && (this.isJobCancelling(job.id) || this.overview?.current_job?.id === job.id)) {
-                this._clearFinishedJobState(job.id)
+              if (!isActiveJobStatus(job.status)) {
+                this._clearTerminalJobTelemetry(job)
+                if (this.isJobCancelling(job.id) || this.overview?.current_job?.id === job.id) {
+                  this._clearFinishedJobState(job.id)
+                }
               }
             }
             trimJobItemsCache(this)
@@ -1503,20 +1629,36 @@ export const useAppStore = defineStore('app', {
       })
     },
 
+    markTargetsMutated() {
+      this.targetsMutationVersion++
+    },
+
+    _scheduleTargetsResync() {
+      if (this._targetsResyncTimer !== null) return
+      this._targetsResyncTimer = setTimeout(() => {
+        this._targetsResyncTimer = null
+        if (!this.authenticated || getInflight('targets')) return
+        void this.refreshTargets().catch(() => {})
+      }, TARGETS_RESYNC_COMPENSATION_MS)
+    },
+
     setTargetsCache(items: TargetRecord[]) {
       if (!Array.isArray(items)) return
       this.targetsCache = [...items]
       this.targetsLoadedAt = Date.now()
+      this.targetsMutationVersion++
       this.persistCache()
     },
 
     async refreshTargets(): Promise<TargetRecord[]> {
       if (!this.authenticated) return []
+      const startVersion = this.targetsMutationVersion
       return runRequest('targets', async ({ isLatest }) => {
         const res = await api.listTargets()
         const items = res.items || []
         if (isLatest()) {
-          this.setTargetsCache(items)
+          if (this.targetsMutationVersion === startVersion) this.setTargetsCache(items)
+          else this._scheduleTargetsResync()
         }
         return items
       })
@@ -1524,11 +1666,13 @@ export const useAppStore = defineStore('app', {
 
     ensureTargets() {
       if (!this.authenticated) return Promise.resolve()
+      const startVersion = this.targetsMutationVersion
       return ensureRequest('targets', () => this.targetsCache !== null, async ({ isLatest }) => {
         try {
           const res = await api.listTargets()
           if (isLatest()) {
-            this.setTargetsCache(res.items || [])
+            if (this.targetsMutationVersion === startVersion) this.setTargetsCache(res.items || [])
+            else this._scheduleTargetsResync()
           }
         } catch {}
       })
@@ -1536,7 +1680,14 @@ export const useAppStore = defineStore('app', {
 
     setSettingsCache(settings: RuntimeSettings) {
       if (!settings) return
-      if (this.settingsCache && settings.ph_logged_in_username !== this.settingsCache.ph_logged_in_username) this.clearSubscriptionsCache()
+      if (this.settingsCache) {
+        if (settings.ph_logged_in_username !== this.settingsCache.ph_logged_in_username) {
+          this.clearSubscriptionsCache('pornhub')
+        }
+        if (settings.xh_logged_in_username !== this.settingsCache.xh_logged_in_username) {
+          this.clearSubscriptionsCache('xhamster')
+        }
+      }
       this.settingsVersion++
       this.settingsCache = { ...settings }
       this.settingsLoadedAt = Date.now()
@@ -1659,6 +1810,7 @@ export const useAppStore = defineStore('app', {
         page_size: pageSize,
       }
       this.historyLoadedAt = Date.now()
+      this.historyDirty = false
       this.persistCache()
     },
 
@@ -1681,15 +1833,73 @@ export const useAppStore = defineStore('app', {
       this.persistCache()
     },
 
-    _historyChanged() {
+    _historyRefreshAllowed(): boolean {
+      if (!this.authenticated) return false
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return false
+      const pathname = typeof window !== 'undefined' ? window.location?.pathname : undefined
+      if (typeof pathname === 'string' && pathname) return pathname === '/history'
+      // Non-browser contexts (tests/SSR) have no route information; keep refreshing
+      // only when a history cache already exists or a history request is in flight.
+      return this.historyCache !== null || getInflight('history') !== undefined
+    },
+
+    _scheduleTrailingHistoryRefresh() {
+      if (this._historyRefreshTimer !== null) return
+      if (!this._historyRefreshAllowed()) return
+      this._historyRefreshTimer = setTimeout(() => {
+        this._historyRefreshTimer = null
+        if (!this.authenticated || !this._historyRefreshAllowed()) return
+        if (getInflight('history')) {
+          this._historyTrailingRefresh = true
+          return
+        }
+        if (!this.historyDirty) return
+        this._startHistoryRefresh()
+      }, HISTORY_TRAILING_REFRESH_MS)
+    },
+
+    _startHistoryRefresh() {
+      if (this._historyRefreshTimer !== null) {
+        clearTimeout(this._historyRefreshTimer)
+        this._historyRefreshTimer = null
+      }
+      void this.refreshHistory().catch(() => {})
+    },
+
+    _handleHistoryRequestSettled() {
+      if (getInflight('history')) return
+      if (!this._historyTrailingRefresh) return
+      this._historyTrailingRefresh = false
+      this._scheduleTrailingHistoryRefresh()
+    },
+
+    _queueHistoryRefresh() {
+      if (!this.authenticated) return
+      if (getInflight('history')) {
+        this._historyTrailingRefresh = true
+        return
+      }
+      if (!this._historyRefreshAllowed()) return
+      if (this._historyRefreshTimer !== null) return
+      this._startHistoryRefresh()
+    },
+
+    _historyChanged(force = false) {
+      this.historyDirty = true
       this.historyLoadedAt = 0
       this.historyViewCache = null
       this.historyRevision++
       invalidateHistoryCaches()
-      if (this.historyCache !== null || getInflight('history') ||
-          (typeof window !== 'undefined' && window.location?.pathname === '/history')) {
-        void this.refreshHistory().catch(() => {})
+      if (force) {
+        if (!this.authenticated) return
+        if (getInflight('history')) {
+          this._historyTrailingRefresh = true
+          return
+        }
+        this._startHistoryRefresh()
+        return
       }
+      this._queueHistoryRefresh()
     },
 
     _refreshWorkspaceAfterResync() {
@@ -1697,7 +1907,7 @@ export const useAppStore = defineStore('app', {
       this.tempFilesLoadedAt = 0
       void this.refreshTargets().catch(() => {})
       void this.refreshTempFiles()
-      this._historyChanged()
+      this._historyChanged(true)
       for (const jid of new Set([...jobItemPins.keys(), ...jobItemAccessOrder.keys(), ...jobItemSliceGenerations.keys()])) {
         markJobItemPageSlicesStale(jid)
         scheduleJobItemsReload(this, jid)
@@ -1707,26 +1917,32 @@ export const useAppStore = defineStore('app', {
     async refreshHistory(filters?: VideoFilters): Promise<VideoListResponse | null> {
       const query = filters === undefined ? this.defaultHistoryFilters() : filters
       if (!this.authenticated) return null
-      return runRequest('history', async ({ isLatest }) => {
+      const startRevision = this.historyRevision
+      const request = runRequest('history', async ({ isLatest }) => {
         const res = await api.listVideos(query)
-        if (isLatest() && Object.entries(this.defaultHistoryFilters()).every(([key, value]) =>
+        if (isLatest() && startRevision === this.historyRevision && Object.entries(this.defaultHistoryFilters()).every(([key, value]) =>
           query[key as keyof VideoFilters] === value)) {
           this.setHistoryCache(res)
         }
         return res
       })
+      void request.finally(() => this._handleHistoryRequestSettled()).catch(() => {})
+      return request
     },
 
     ensureHistory() {
       if (!this.authenticated) return Promise.resolve()
-      return ensureRequest('history', () => this.hasRouteCache('history'), async ({ isLatest }) => {
+      const startRevision = this.historyRevision
+      const request = ensureRequest('history', () => this.hasRouteCache('history'), async ({ isLatest }) => {
         try {
           const res = await api.listVideos(this.defaultHistoryFilters())
-          if (isLatest()) {
+          if (isLatest() && startRevision === this.historyRevision) {
             this.setHistoryCache(res)
           }
         } catch {}
       })
+      void request.finally(() => this._handleHistoryRequestSettled()).catch(() => {})
+      return request
     },
 
     _applyLogClear(mark: LogClearWatermark) {
@@ -2223,7 +2439,10 @@ export const useAppStore = defineStore('app', {
           cur.has_export_text === job.has_export_text &&
           cur.params_json === job.params_json &&
           cur.revision === job.revision
-        if (unchanged) return
+        if (unchanged) {
+          if (!isActiveJobStatus(job.status)) this._clearTerminalJobTelemetry(job)
+          return
+        }
         orderChanged = jobListPriority(cur.status) !== jobListPriority(job.status) || cur.finished_at !== job.finished_at
         this.jobs[idx] = { ...cur, ...job }
         if (job.has_export_text !== undefined) {
@@ -2234,6 +2453,7 @@ export const useAppStore = defineStore('app', {
         this.jobs.unshift(job)
       }
       updateCachedJobStatus(this, job, previousJob)
+      if (!isActiveJobStatus(job.status)) this._clearTerminalJobTelemetry(job)
       trimJobItemsCache(this)
       if (orderChanged) {
         this.jobs.sort(compareJobListOrder)

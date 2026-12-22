@@ -579,6 +579,31 @@ impl Repository {
             .collect())
     }
 
+    /// Return `(viewkey, remote_path)` for every ledger row that has been
+    /// uploaded somewhere. Used to detect remote filename collisions before an
+    /// upload can overwrite another video's file.
+    pub async fn list_video_remote_paths(&self) -> anyhow::Result<Vec<(String, String)>> {
+        let rows = self
+            .db
+            .fetch_all(
+                "SELECT viewkey, remote_path FROM videos WHERE remote_path != ''",
+                (),
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                let viewkey = row_str(&row, "viewkey");
+                let remote_path = row_str(&row, "remote_path");
+                if viewkey.is_empty() || remote_path.is_empty() {
+                    None
+                } else {
+                    Some((viewkey, remote_path))
+                }
+            })
+            .collect())
+    }
+
     pub async fn list_pending_upload_videos(
         &self,
         limit: i64,

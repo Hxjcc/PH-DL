@@ -36,6 +36,31 @@ pub enum AppError {
 
 pub type AppResult<T> = Result<T, AppError>;
 
+/// Returns true when a database write failed because of a SQLite uniqueness
+/// conflict (for example the canonical target identity already exists).
+/// Other storage failures, including trigger aborts and CHECK/NOT NULL
+/// violations, must not be reported as duplicate targets.
+pub fn is_sqlite_integrity_error(err: &anyhow::Error) -> bool {
+    let by_type = err
+        .chain()
+        .any(|cause| match cause.downcast_ref::<rusqlite::Error>() {
+            Some(rusqlite::Error::SqliteFailure(error, _)) => {
+                error.code == rusqlite::ErrorCode::ConstraintViolation
+                    && matches!(
+                        error.extended_code,
+                        rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+                            | rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
+                    )
+            }
+            _ => false,
+        });
+    if by_type {
+        return true;
+    }
+    let text = err.to_string().to_ascii_lowercase();
+    text.contains("unique constraint failed") || text.contains("primary key constraint failed")
+}
+
 impl AppError {
     pub fn status(&self) -> StatusCode {
         match self {

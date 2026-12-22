@@ -49,7 +49,7 @@ static VIEWKEY_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\A[A-Za-z0-9_-]{1,128}\z").expect("viewkey regex must compile"));
 
 const AIOHTTP_ENGINE_NAME: &str = "aiohttp";
-const AIOHTTP_MANIFEST_VERSION: i64 = 5;
+const AIOHTTP_MANIFEST_VERSION: i64 = 6;
 const AIOHTTP_CHUNK_BYTES: usize = 256 * 1024;
 const HLS_SPILL_COPY_BYTES: usize = 512 * 1024;
 pub const HLS_JOB_BUFFER_BYTES: usize = 48 * 1024 * 1024;
@@ -185,12 +185,37 @@ pub struct HlsMediaPlaylist {
     pub is_fmp4: bool,
     pub segment_durations: Vec<f64>,
     pub encrypted_method: String,
+    /// Value advertised by `#EXT-X-PLAYLIST-TYPE` (normalized to uppercase).
+    pub playlist_type: String,
+    pub media_sequence: u64,
+    pub discontinuity_sequence: u64,
+    pub key_resource: String,
     pub is_master: bool,
     pub has_byterange: bool,
     pub has_separate_media: bool,
     pub has_multiple_maps: bool,
     pub has_map_byterange: bool,
     pub is_endlist: bool,
+}
+
+impl HlsMediaPlaylist {
+    /// Whether the playlist explicitly advertises on-demand playback (`VOD` or `EVENT`).
+    pub fn declares_on_demand(&self) -> bool {
+        matches!(self.playlist_type.as_str(), "VOD" | "EVENT")
+    }
+}
+
+/// How an HLS playlist response relates to what the HLS downloader can consume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HlsMediaPlaylistClass {
+    /// Complete on-demand media playlist (`#EXT-X-ENDLIST` present).
+    Complete,
+    /// Advertises `#EXT-X-PLAYLIST-TYPE:VOD`/`EVENT` but lacks `#EXT-X-ENDLIST`.
+    TruncatedVod,
+    /// No on-demand advertisement and no `#EXT-X-ENDLIST` (unsupported live stream).
+    Live,
+    /// Not a downloadable media playlist (master, unsupported feature, empty, malformed).
+    Unsupported,
 }
 
 pub fn parse_hls_media_playlist(m3u8_text: &str, base_url: &str) -> HlsMediaPlaylist {
@@ -200,6 +225,10 @@ pub fn parse_hls_media_playlist(m3u8_text: &str, base_url: &str) -> HlsMediaPlay
     let mut pending_duration: Option<f64> = None;
     let mut total_duration = 0.0f64;
     let mut encrypted_method = String::new();
+    let mut media_sequence = 0u64;
+    let mut discontinuity_sequence = 0u64;
+    let mut key_resource = String::new();
+    let mut playlist_type = String::new();
     let mut is_master = false;
     let mut has_byterange = false;
     let mut has_separate_media = false;
@@ -243,6 +272,21 @@ pub fn parse_hls_media_playlist(m3u8_text: &str, base_url: &str) -> HlsMediaPlay
             is_endlist = true;
             continue;
         }
+        if let Some(value) = line.strip_prefix("#EXT-X-PLAYLIST-TYPE:") {
+            let normalized = value.trim().to_ascii_uppercase();
+            if !normalized.is_empty() {
+                playlist_type = normalized;
+            }
+            continue;
+        }
+        if let Some(value) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
+            media_sequence = value.trim().parse::<u64>().unwrap_or(0);
+            continue;
+        }
+        if let Some(value) = line.strip_prefix("#EXT-X-DISCONTINUITY-SEQUENCE:") {
+            discontinuity_sequence = value.trim().parse::<u64>().unwrap_or(0);
+            continue;
+        }
         if line.starts_with("#EXT-X-KEY:") {
             if let Some(captures) = KEY_METHOD_RE.captures(line)
                 && let Some(method) = captures.get(1)
@@ -251,6 +295,12 @@ pub fn parse_hls_media_playlist(m3u8_text: &str, base_url: &str) -> HlsMediaPlay
                 if !method.is_empty() && method != "NONE" {
                     encrypted_method = method;
                 }
+            }
+            if let Some(captures) = MAP_URI_RE.captures(line)
+                && let Some(uri) = captures.get(1)
+            {
+                let resolved = urljoin(base_url, uri.as_str().trim());
+                key_resource = playlist_resource(&resolved);
             }
             continue;
         }
@@ -289,6 +339,10 @@ pub fn parse_hls_media_playlist(m3u8_text: &str, base_url: &str) -> HlsMediaPlay
         is_fmp4,
         segment_durations: durations,
         encrypted_method,
+        playlist_type,
+        media_sequence,
+        discontinuity_sequence,
+        key_resource,
         is_master,
         has_byterange,
         has_separate_media,
@@ -306,8 +360,18 @@ fn python_float_string(value: f64) -> String {
     }
 }
 
-fn playlist_fingerprint(playlist: &HlsMediaPlaylist) -> String {
+fn playlist_fingerprint(playlist: &HlsMediaPlaylist, playlist_key: &str) -> String {
     let mut hasher = Sha256::new();
+    hasher.update(playlist_key.as_bytes());
+    hasher.update(format!("\nmedia_sequence={}", playlist.media_sequence).as_bytes());
+    hasher.update(
+        format!(
+            "\ndiscontinuity_sequence={}",
+            playlist.discontinuity_sequence
+        )
+        .as_bytes(),
+    );
+    hasher.update(format!("\nkey_resource={}", playlist.key_resource).as_bytes());
     hasher.update(playlist_resource(playlist.init_url.as_deref().unwrap_or("")).as_bytes());
     for (url, duration) in playlist
         .segment_urls
@@ -474,6 +538,122 @@ struct HlsAioOutcome {
     disk_error: Option<DiskSpaceError>,
 }
 
+enum HlsPlaylistIssue {
+    NotHls,
+    Encrypted(String),
+    SeparateMedia,
+    Byterange,
+    MultipleMaps,
+    TruncatedVod,
+    LiveStream,
+    NoSegments,
+}
+
+impl HlsPlaylistIssue {
+    fn into_aio_outcome(self) -> HlsAioOutcome {
+        match self {
+            Self::NotHls => HlsAioOutcome {
+                error: "非标准 HLS 媒体清单".to_owned(),
+                non_retryable: true,
+                playlist_fallback_needed: true,
+                ..HlsAioOutcome::default()
+            },
+            Self::Encrypted(method) => HlsAioOutcome {
+                error: format!("暂不支持加密 HLS 流 ({method})"),
+                non_retryable: true,
+                ..HlsAioOutcome::default()
+            },
+            Self::SeparateMedia => HlsAioOutcome {
+                error: "暂不支持音视频分离的 HLS 流".to_owned(),
+                non_retryable: true,
+                ..HlsAioOutcome::default()
+            },
+            Self::Byterange => HlsAioOutcome {
+                error: "暂不支持 BYTERANGE 分片 HLS 流".to_owned(),
+                non_retryable: true,
+                ..HlsAioOutcome::default()
+            },
+            Self::MultipleMaps => HlsAioOutcome {
+                error: "暂不支持多段初始化头 HLS 流".to_owned(),
+                non_retryable: true,
+                ..HlsAioOutcome::default()
+            },
+            Self::TruncatedVod => HlsAioOutcome {
+                error: "HLS 点播清单声明为 VOD/EVENT 但缺少结束标记（清单可能被截断）".to_owned(),
+                non_retryable: true,
+                playlist_fallback_needed: true,
+                ..HlsAioOutcome::default()
+            },
+            Self::LiveStream => HlsAioOutcome {
+                error: "暂不支持直播流或缺少结束标记的 HLS 流".to_owned(),
+                non_retryable: true,
+                ..HlsAioOutcome::default()
+            },
+            Self::NoSegments => HlsAioOutcome {
+                error: "HLS 播放清单中未找到分片地址".to_owned(),
+                playlist_fallback_needed: true,
+                ..HlsAioOutcome::default()
+            },
+        }
+    }
+}
+
+/// Parse and validate one playlist response using the downloader's rules.
+///
+/// Master playlists are returned as-is so the caller can pick a variant; every
+/// other issue maps to a concrete rejection reason shared by download validation
+/// and parser-side line probing.
+fn inspect_hls_playlist(
+    m3u8_text: &str,
+    base_url: &str,
+) -> Result<HlsMediaPlaylist, HlsPlaylistIssue> {
+    let upper = m3u8_text.to_uppercase();
+    if !upper.contains("#EXTM3U") && !upper.contains("#EXTINF") {
+        return Err(HlsPlaylistIssue::NotHls);
+    }
+    let playlist = parse_hls_media_playlist(m3u8_text, base_url);
+    if playlist.is_master {
+        return Ok(playlist);
+    }
+    if !playlist.encrypted_method.is_empty() {
+        return Err(HlsPlaylistIssue::Encrypted(playlist.encrypted_method));
+    }
+    if playlist.has_separate_media {
+        return Err(HlsPlaylistIssue::SeparateMedia);
+    }
+    if playlist.has_byterange || playlist.has_map_byterange {
+        return Err(HlsPlaylistIssue::Byterange);
+    }
+    if playlist.has_multiple_maps {
+        return Err(HlsPlaylistIssue::MultipleMaps);
+    }
+    if !playlist.is_endlist {
+        return Err(if playlist.declares_on_demand() {
+            HlsPlaylistIssue::TruncatedVod
+        } else {
+            HlsPlaylistIssue::LiveStream
+        });
+    }
+    if playlist.segment_urls.is_empty() {
+        return Err(HlsPlaylistIssue::NoSegments);
+    }
+    Ok(playlist)
+}
+
+/// Classify a playlist response using the same rules as the HLS downloader.
+///
+/// Parser-side line probes can call this to avoid selecting truncated VOD
+/// manifests or unsupported live streams before starting a download.
+pub fn classify_hls_media_playlist(m3u8_text: &str, base_url: &str) -> HlsMediaPlaylistClass {
+    match inspect_hls_playlist(m3u8_text, base_url) {
+        Ok(playlist) if !playlist.is_master => HlsMediaPlaylistClass::Complete,
+        Ok(_) => HlsMediaPlaylistClass::Unsupported,
+        Err(HlsPlaylistIssue::TruncatedVod) => HlsMediaPlaylistClass::TruncatedVod,
+        Err(HlsPlaylistIssue::LiveStream) => HlsMediaPlaylistClass::Live,
+        Err(_) => HlsMediaPlaylistClass::Unsupported,
+    }
+}
+
 fn parse_and_fingerprint_playlist(
     m3u8_text: &str,
     effective_url: &str,
@@ -485,16 +665,8 @@ fn parse_and_fingerprint_playlist(
     ),
     HlsAioOutcome,
 > {
-    let upper = m3u8_text.to_uppercase();
-    if !upper.contains("#EXTM3U") && !upper.contains("#EXTINF") {
-        return Err(HlsAioOutcome {
-            error: "非标准 HLS 媒体清单".to_owned(),
-            non_retryable: true,
-            playlist_fallback_needed: true,
-            ..HlsAioOutcome::default()
-        });
-    }
-    let playlist = parse_hls_media_playlist(m3u8_text, effective_url);
+    let playlist = inspect_hls_playlist(m3u8_text, effective_url)
+        .map_err(HlsPlaylistIssue::into_aio_outcome)?;
     if playlist.is_master {
         return Ok((
             playlist,
@@ -502,49 +674,8 @@ fn parse_and_fingerprint_playlist(
             parse_hls_master_variants(m3u8_text, effective_url),
         ));
     }
-    if !playlist.encrypted_method.is_empty() {
-        return Err(HlsAioOutcome {
-            error: format!("暂不支持加密 HLS 流 ({})", playlist.encrypted_method),
-            non_retryable: true,
-            ..HlsAioOutcome::default()
-        });
-    }
-    if playlist.has_separate_media {
-        return Err(HlsAioOutcome {
-            error: "暂不支持音视频分离的 HLS 流".to_owned(),
-            non_retryable: true,
-            ..HlsAioOutcome::default()
-        });
-    }
-    if playlist.has_byterange || playlist.has_map_byterange {
-        return Err(HlsAioOutcome {
-            error: "暂不支持 BYTERANGE 分片 HLS 流".to_owned(),
-            non_retryable: true,
-            ..HlsAioOutcome::default()
-        });
-    }
-    if playlist.has_multiple_maps {
-        return Err(HlsAioOutcome {
-            error: "暂不支持多段初始化头 HLS 流".to_owned(),
-            non_retryable: true,
-            ..HlsAioOutcome::default()
-        });
-    }
-    if !playlist.is_endlist {
-        return Err(HlsAioOutcome {
-            error: "暂不支持非点播或缺少结束标记的 HLS 流".to_owned(),
-            non_retryable: true,
-            ..HlsAioOutcome::default()
-        });
-    }
-    if playlist.segment_urls.is_empty() {
-        return Err(HlsAioOutcome {
-            error: "HLS 播放清单中未找到分片地址".to_owned(),
-            playlist_fallback_needed: true,
-            ..HlsAioOutcome::default()
-        });
-    }
-    let playlist_id = playlist_fingerprint(&playlist);
+    let playlist_key = playlist_resource(effective_url);
+    let playlist_id = playlist_fingerprint(&playlist, &playlist_key);
     Ok((playlist, playlist_id, Vec::new()))
 }
 
@@ -1197,6 +1328,9 @@ struct HlsManifestInfo {
     total_segments: usize,
     playlist_id: String,
     playlist_resource: String,
+    media_sequence: u64,
+    discontinuity_sequence: u64,
+    key_resource: String,
     is_fmp4: bool,
     last_saved: tokio::sync::Mutex<Option<Value>>,
 }
@@ -1224,6 +1358,18 @@ fn build_manifest_meta(info: &HlsManifestInfo, shared: &Arc<Mutex<HlsShared>>) -
     map.insert(
         "playlist_resource".to_owned(),
         Value::String(info.playlist_resource.clone()),
+    );
+    map.insert(
+        "media_sequence".to_owned(),
+        Value::from(info.media_sequence),
+    );
+    map.insert(
+        "discontinuity_sequence".to_owned(),
+        Value::from(info.discontinuity_sequence),
+    );
+    map.insert(
+        "key_resource".to_owned(),
+        Value::String(info.key_resource.clone()),
     );
     map.insert("is_fmp4".to_owned(), Value::Bool(info.is_fmp4));
     map.insert("init_written".to_owned(), Value::Bool(state.init_written));
@@ -1960,6 +2106,8 @@ async fn download_hls_aiohttp(
     hls_dir: &Path,
     viewkey: &str,
     quality: &str,
+    title: &str,
+    on_log: Option<&LogCallback>,
     referer: &str,
     cookie_str: &str,
     proxy_url: Option<&str>,
@@ -2043,6 +2191,7 @@ async fn download_hls_aiohttp(
     let mut active_playlist_url = playlist_url.to_owned();
     let mut playlist: Option<HlsMediaPlaylist> = None;
     let mut playlist_id = String::new();
+    let mut media_playlist_resource = String::new();
     for hop in 0..2 {
         let request = fetch_m3u8(active_playlist_url.clone());
         let bounded = async {
@@ -2153,6 +2302,7 @@ async fn download_hls_aiohttp(
         }
         playlist = Some(parsed);
         playlist_id = id;
+        media_playlist_resource = playlist_resource(&effective_url);
         break;
     }
     let Some(playlist) = playlist else {
@@ -2185,7 +2335,21 @@ async fn download_hls_aiohttp(
             && old.get("quality").and_then(Value::as_str) == Some(norm_q.as_str())
             && old.get("segment_count").and_then(Value::as_i64) == Some(total_segments as i64)
             && old.get("playlist_id").and_then(Value::as_str) == Some(playlist_id.as_str())
+            && old.get("playlist_resource").and_then(Value::as_str)
+                == Some(media_playlist_resource.as_str())
+            && old.get("media_sequence").and_then(Value::as_i64)
+                == Some(playlist.media_sequence as i64)
+            && old.get("discontinuity_sequence").and_then(Value::as_i64)
+                == Some(playlist.discontinuity_sequence as i64)
+            && old.get("key_resource").and_then(Value::as_str)
+                == Some(playlist.key_resource.as_str())
             && old.get("is_fmp4").and_then(Value::as_bool).unwrap_or(false) == playlist.is_fmp4;
+        if !same_playlist && let Some(callback) = on_log {
+            callback(
+                "INFO",
+                &format!("{title}: 清单版本变化，放弃旧断点重新下载"),
+            );
+        }
         if same_playlist {
             let saved_completed = old
                 .get("completed_segments")
@@ -2289,7 +2453,10 @@ async fn download_hls_aiohttp(
         quality: norm_q.clone(),
         total_segments,
         playlist_id: playlist_id.clone(),
-        playlist_resource: playlist_resource(playlist_url),
+        playlist_resource: media_playlist_resource,
+        media_sequence: playlist.media_sequence,
+        discontinuity_sequence: playlist.discontinuity_sequence,
+        key_resource: playlist.key_resource.clone(),
         is_fmp4: playlist.is_fmp4,
         last_saved: tokio::sync::Mutex::new(None),
     });
@@ -2756,6 +2923,51 @@ fn url_host_lowercase(raw_url: &str) -> Option<String> {
         .and_then(|parsed| parsed.host_str().map(str::to_ascii_lowercase))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HlsRefreshOutcome {
+    Updated,
+    NotFound(String),
+    Cancelled,
+}
+
+/// Quality filters to try when refreshing an HLS URL.
+///
+/// `preferred_qualities` is the user's explicit quality allowance (from the
+/// target, job or settings). `current_quality` only describes the source in
+/// use and is not treated as a lock: when the user has not restricted
+/// qualities, a lower-quality fallback HLS may be used after the preferred
+/// quality yields a non-HLS (for example MP4) URL. When the user restricted
+/// qualities, we stay inside that set, so an explicit 720p lock cannot
+/// silently downgrade to 480p.
+fn hls_refresh_quality_stages(
+    preferred_qualities: &Option<BTreeSet<String>>,
+    current_quality: &str,
+) -> Vec<Option<BTreeSet<String>>> {
+    let current = normalized_quality(current_quality);
+    let allowed = preferred_qualities
+        .as_ref()
+        .filter(|qualities| !qualities.is_empty());
+    let mut stages = Vec::new();
+    match allowed {
+        Some(allowed) => {
+            if !current.is_empty() && allowed.contains(&current) {
+                let narrowed = BTreeSet::from([current]);
+                if narrowed != *allowed {
+                    stages.push(Some(narrowed));
+                }
+            }
+            stages.push(Some(allowed.clone()));
+        }
+        None => {
+            if !current.is_empty() {
+                stages.push(Some(BTreeSet::from([current])));
+            }
+            stages.push(None);
+        }
+    }
+    stages
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn refresh_playlist_url(
     parse_ctx: &Option<Arc<TaskHttpContext>>,
@@ -2770,76 +2982,78 @@ async fn refresh_playlist_url(
     referer: &mut String,
     url: &mut String,
     current_quality: &mut String,
-) -> bool {
+) -> HlsRefreshOutcome {
     let Some(parse_ctx) = parse_ctx.as_ref() else {
-        return false;
+        return HlsRefreshOutcome::NotFound("缺少详情解析上下文".to_owned());
     };
     let target_page = if !page_url.is_empty() {
         page_url.to_owned()
     } else {
         referer.clone()
     };
-    let locked = normalized_quality(current_quality);
-    let filters = if !locked.is_empty() {
-        let mut set = BTreeSet::new();
-        set.insert(locked.clone());
-        Some(set)
-    } else {
-        preferred_qualities.clone()
-    };
-    let mut fetch_options = DetailFetchOptions::default()
-        .xh_preferred_codec(xh_preferred_codec)
-        .excluded_hls_urls(excluded_hls_urls.clone())
-        .excluded_hls_hosts(excluded_hls_hosts.clone());
-    if let Some(filters) = filters.clone() {
-        fetch_options = fetch_options.preferred_qualities(filters);
-    }
-    if let Some(timeout) = request_timeout {
-        fetch_options = fetch_options.timeout_secs(timeout);
-    }
-    let mut detail =
-        fetch_single_video_detail(parse_ctx, &target_page, selectors, &fetch_options).await;
-    let has_url = detail
-        .download_url
-        .as_deref()
-        .is_some_and(|value| !value.trim().is_empty());
-    if !has_url && filters != *preferred_qualities {
-        let mut fallback = DetailFetchOptions::default()
+    let stages = hls_refresh_quality_stages(preferred_qualities, current_quality);
+    let mut last_reason = "未找到可用的 HLS 线路".to_owned();
+    for stage in stages {
+        if parse_ctx.is_cancelled() {
+            return HlsRefreshOutcome::Cancelled;
+        }
+        let mut fetch_options = DetailFetchOptions::default()
             .xh_preferred_codec(xh_preferred_codec)
             .excluded_hls_urls(excluded_hls_urls.clone())
             .excluded_hls_hosts(excluded_hls_hosts.clone());
-        if let Some(preferred) = preferred_qualities.clone() {
-            fallback = fallback.preferred_qualities(preferred);
+        if let Some(filters) = stage {
+            fetch_options = fetch_options.preferred_qualities(filters);
         }
         if let Some(timeout) = request_timeout {
-            fallback = fallback.timeout_secs(timeout);
+            fetch_options = fetch_options.timeout_secs(timeout);
         }
-        detail = fetch_single_video_detail(parse_ctx, &target_page, selectors, &fallback).await;
+        let detail =
+            fetch_single_video_detail(parse_ctx, &target_page, selectors, &fetch_options).await;
+        if parse_ctx.is_cancelled() {
+            return HlsRefreshOutcome::Cancelled;
+        }
+        let Some(detail_url) = detail
+            .download_url
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+        else {
+            last_reason = match detail
+                .error
+                .as_deref()
+                .map(str::trim)
+                .filter(|message| !message.is_empty())
+            {
+                Some(message) => format!("详情页未返回可用下载地址: {message}"),
+                None => "详情页未返回可用下载地址".to_owned(),
+            };
+            continue;
+        };
+        let refreshed_fmt = detail.video_format.trim().to_lowercase();
+        let accepted =
+            (refreshed_fmt == "hls") || (refreshed_fmt.is_empty() && is_hls_url(&detail_url));
+        if !accepted {
+            let quality = detail.quality.trim();
+            last_reason = if quality.is_empty() {
+                "首选画质仅返回非 HLS 地址，当前 HLS 下载器无法处理".to_owned()
+            } else {
+                format!("首选画质 ({quality}) 仅返回非 HLS 地址，当前 HLS 下载器无法处理")
+            };
+            continue;
+        }
+        if require_different_url && detail_url == *url {
+            last_reason = "备用 HLS 地址与当前地址相同".to_owned();
+            continue;
+        }
+        *url = detail_url;
+        if !detail.referer_url.is_empty() {
+            *referer = detail.referer_url;
+        }
+        if !detail.quality.is_empty() {
+            *current_quality = detail.quality;
+        }
+        return HlsRefreshOutcome::Updated;
     }
-    let Some(detail_url) = detail
-        .download_url
-        .clone()
-        .filter(|value| !value.trim().is_empty())
-    else {
-        return false;
-    };
-    let refreshed_fmt = detail.video_format.trim().to_lowercase();
-    let accepted =
-        (refreshed_fmt == "hls") || (refreshed_fmt.is_empty() && is_hls_url(&detail_url));
-    if !accepted {
-        return false;
-    }
-    if require_different_url && detail_url == *url {
-        return false;
-    }
-    *url = detail_url;
-    if !detail.referer_url.is_empty() {
-        *referer = detail.referer_url;
-    }
-    if !detail.quality.is_empty() {
-        *current_quality = detail.quality;
-    }
-    true
+    HlsRefreshOutcome::NotFound(last_reason)
 }
 
 #[derive(Default)]
@@ -3041,7 +3255,7 @@ pub async fn download_hls_to_mp4(options: HlsDownloadOptions) -> DownloadOutcome
             )
             .await;
             match refreshed {
-                None => {
+                None | Some(HlsRefreshOutcome::Cancelled) => {
                     return hls_incomplete(
                         &hls_dir,
                         "已取消".to_owned(),
@@ -3054,11 +3268,11 @@ pub async fn download_hls_to_mp4(options: HlsDownloadOptions) -> DownloadOutcome
                     )
                     .await;
                 }
-                Some(false) => {
-                    last_error = "无法解析 HLS 播放清单".to_owned();
+                Some(HlsRefreshOutcome::NotFound(reason)) => {
+                    last_error = format!("无法解析 HLS 播放清单: {reason}");
                     should_retry = true;
                 }
-                Some(true) => {}
+                Some(HlsRefreshOutcome::Updated) => {}
             }
         }
         if !should_retry {
@@ -3093,6 +3307,8 @@ pub async fn download_hls_to_mp4(options: HlsDownloadOptions) -> DownloadOutcome
                 &hls_dir,
                 &options.viewkey,
                 &current_quality,
+                &options.title,
+                options.on_log.as_ref(),
                 &referer,
                 &options.cookie_str,
                 options.proxy_url.as_deref(),
@@ -3179,7 +3395,7 @@ pub async fn download_hls_to_mp4(options: HlsDownloadOptions) -> DownloadOutcome
                     )
                     .await;
                     match refreshed {
-                        None => {
+                        None | Some(HlsRefreshOutcome::Cancelled) => {
                             return hls_incomplete(
                                 &hls_dir,
                                 "已取消".to_owned(),
@@ -3192,7 +3408,7 @@ pub async fn download_hls_to_mp4(options: HlsDownloadOptions) -> DownloadOutcome
                             )
                             .await;
                         }
-                        Some(true) => {
+                        Some(HlsRefreshOutcome::Updated) => {
                             fallback_switches += 1;
                             if let Some(callback) = options.on_log.as_ref() {
                                 callback(
@@ -3205,7 +3421,9 @@ pub async fn download_hls_to_mp4(options: HlsDownloadOptions) -> DownloadOutcome
                             }
                             continue;
                         }
-                        Some(false) => {}
+                        Some(HlsRefreshOutcome::NotFound(reason)) => {
+                            last_error = format!("{last_error}；备用 HLS 线路切换失败: {reason}");
+                        }
                     }
                 }
                 if outcome.non_retryable {
@@ -3233,7 +3451,7 @@ pub async fn download_hls_to_mp4(options: HlsDownloadOptions) -> DownloadOutcome
                         );
                     }
                     let stop_flag = stop.clone();
-                    let _ = cancellable_future(
+                    let refreshed = cancellable_future(
                         &stop_flag,
                         refresh_playlist_url(
                             &options.parse_ctx,
@@ -3251,6 +3469,25 @@ pub async fn download_hls_to_mp4(options: HlsDownloadOptions) -> DownloadOutcome
                         ),
                     )
                     .await;
+                    match refreshed {
+                        None | Some(HlsRefreshOutcome::Cancelled) => {
+                            return hls_incomplete(
+                                &hls_dir,
+                                "已取消".to_owned(),
+                                true,
+                                0,
+                                false,
+                                true,
+                                &current_quality,
+                                &url,
+                            )
+                            .await;
+                        }
+                        Some(HlsRefreshOutcome::Updated) => {}
+                        Some(HlsRefreshOutcome::NotFound(reason)) => {
+                            last_error = format!("{last_error}；HLS 链接刷新失败: {reason}");
+                        }
+                    }
                 }
                 should_retry = true;
             }
@@ -3608,8 +3845,99 @@ mod tests {
         let body2 = body.replace("token=a", "token=b");
         let parsed2 = parse_hls_media_playlist(&body2, "https://cdn.example/index.m3u8");
         assert_eq!(
-            playlist_fingerprint(&parsed),
-            playlist_fingerprint(&parsed2)
+            playlist_fingerprint(&parsed, "/index.m3u8"),
+            playlist_fingerprint(&parsed2, "/index.m3u8")
+        );
+        let mut versioned = parse_hls_media_playlist(
+            "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:4,\nseg.m4s\n#EXT-X-ENDLIST\n",
+            "https://cdn.example/index.m3u8",
+        );
+        assert_eq!(versioned.media_sequence, 100);
+        assert_ne!(
+            playlist_fingerprint(&versioned, "/index.m3u8"),
+            playlist_fingerprint(&parsed, "/index.m3u8")
+        );
+        versioned.media_sequence = 0;
+        versioned.discontinuity_sequence = 7;
+        assert_ne!(
+            playlist_fingerprint(&versioned, "/index.m3u8"),
+            playlist_fingerprint(&parsed, "/index.m3u8")
+        );
+    }
+
+    #[test]
+    fn classify_media_playlist_distinguishes_on_demand_live_and_truncated() {
+        let base = "https://cdn.example/index.m3u8";
+        let complete = "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:4,\nseg.ts\n#EXT-X-ENDLIST\n";
+        assert_eq!(
+            classify_hls_media_playlist(complete, base),
+            HlsMediaPlaylistClass::Complete
+        );
+        let event_complete =
+            "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXTINF:4,\nseg.ts\n#EXT-X-ENDLIST\n";
+        assert_eq!(
+            classify_hls_media_playlist(event_complete, base),
+            HlsMediaPlaylistClass::Complete
+        );
+        let truncated = "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:4,\nseg.ts\n";
+        assert_eq!(
+            classify_hls_media_playlist(truncated, base),
+            HlsMediaPlaylistClass::TruncatedVod
+        );
+        let event_truncated = "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXTINF:4,\nseg.ts\n";
+        assert_eq!(
+            classify_hls_media_playlist(event_truncated, base),
+            HlsMediaPlaylistClass::TruncatedVod
+        );
+        let live = "#EXTM3U\n#EXTINF:4,\nseg.ts\n";
+        assert_eq!(
+            classify_hls_media_playlist(live, base),
+            HlsMediaPlaylistClass::Live
+        );
+        let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1,RESOLUTION=1280x720\n720p.m3u8\n";
+        assert_eq!(
+            classify_hls_media_playlist(master, base),
+            HlsMediaPlaylistClass::Unsupported
+        );
+        assert_eq!(
+            classify_hls_media_playlist("720p.h264.mp4<html>broken", base),
+            HlsMediaPlaylistClass::Unsupported
+        );
+        let parsed = parse_hls_media_playlist(truncated, base);
+        assert_eq!(parsed.playlist_type, "VOD");
+        assert!(!parsed.is_endlist && parsed.declares_on_demand());
+    }
+
+    #[test]
+    fn refresh_quality_stages_only_relax_without_an_explicit_quality_lock() {
+        let locked_720 = Some(BTreeSet::from(["720".to_owned()]));
+        let allowed_1080_720 = Some(BTreeSet::from(["1080".to_owned(), "720".to_owned()]));
+        let allowed_720_480 = Some(BTreeSet::from(["720".to_owned(), "480".to_owned()]));
+        assert_eq!(
+            hls_refresh_quality_stages(&None, "720p"),
+            vec![Some(BTreeSet::from(["720".to_owned()])), None,]
+        );
+        assert_eq!(
+            hls_refresh_quality_stages(&locked_720, "720p"),
+            vec![Some(BTreeSet::from(["720".to_owned()]))]
+        );
+        assert_eq!(
+            hls_refresh_quality_stages(&locked_720, ""),
+            vec![Some(BTreeSet::from(["720".to_owned()]))]
+        );
+        assert_eq!(
+            hls_refresh_quality_stages(&allowed_1080_720, "1080p"),
+            vec![
+                Some(BTreeSet::from(["1080".to_owned()])),
+                allowed_1080_720.clone(),
+            ]
+        );
+        assert_eq!(
+            hls_refresh_quality_stages(&allowed_720_480, "720p"),
+            vec![
+                Some(BTreeSet::from(["720".to_owned()])),
+                allowed_720_480.clone(),
+            ]
         );
     }
 

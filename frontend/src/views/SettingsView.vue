@@ -29,6 +29,7 @@ import { useAppStore } from '../stores/app'
 import { prepareAvatarDataUrl } from '../utils/avatarImage'
 import { redactedSettingsFields } from '../utils/settingsRedaction'
 import { settingsPatch } from '../utils/settingsPatch'
+import { validateSettingsForm } from '../utils/formLimits'
 import Card from '../components/ui/Card.vue'
 import Button from '../components/ui/Button.vue'
 import Badge from '../components/ui/Badge.vue'
@@ -226,6 +227,13 @@ const hasUnsavedChanges = computed(() => {
   if (!form.value || !savedSnapshot.value) return false
   return Object.keys(settingsPatch(form.value, savedSnapshot.value)).length > 0
 })
+const validationErrors = computed(() => form.value ? validateSettingsForm(form.value) : [])
+function fieldError(field: string) {
+  return validationErrors.value.find((issue) => issue.field === field)?.message || ''
+}
+function groupError(fields: string[]) {
+  return validationErrors.value.find((issue) => fields.includes(issue.field))?.message || ''
+}
 
 watch(activeTab, () => {
   nextTick(() => {
@@ -601,26 +609,9 @@ onBeforeUnmount(() => loginPoll?.abort())
 
 async function saveAll() {
   if (!form.value) return
-  const schedTime = String(form.value.schedule_time || '').trim()
-  if (form.value.schedule_enabled) {
-    const m = /^(\d{2}):(\d{2})$/.exec(schedTime)
-    if (!m || Number(m[1]) > 23 || Number(m[2]) > 59) {
-      store.notify('开启定时追更时必须填写有效时间（HH:MM，如 04:00）', 'error')
-      return
-    }
-  } else if (schedTime) {
-    const m = /^(\d{2}):(\d{2})$/.exec(schedTime)
-    if (!m || Number(m[1]) > 23 || Number(m[2]) > 59) {
-      store.notify('定时追更时间格式无效，应为 HH:MM（如 04:00）', 'error')
-      return
-    }
-  }
-  if (Number(form.value.page_delay_min) > Number(form.value.page_delay_max)) {
-    store.notify('列表翻页最小间隔不能大于最大间隔', 'error')
-    return
-  }
-  if (Number(form.value.retry_delay_base) > Number(form.value.retry_delay_max)) {
-    store.notify('重试基础退避不能大于最大退避', 'error')
+  const errors = validateSettingsForm(form.value)
+  if (errors.length > 0) {
+    store.notify(errors[0].message, 'error')
     return
   }
   saving.value = true
@@ -692,7 +683,7 @@ async function handleImportCookie() {
   try {
     await saveChanges((key) => key === 'ph_logged_in_username')
     const res = await api.importCookie(pasteCookie.value.trim())
-    store.clearSubscriptionsCache()
+    store.clearSubscriptionsCache('pornhub')
     pasteCookie.value = ''
     store.notify(`PornHub Cookie 已保存：${res.message}`, res.valid ? 'success' : 'warning')
     await Promise.all([loadSettings(), store.refreshOverview()])
@@ -717,7 +708,7 @@ async function handleRefreshCookie() {
     const started = await api.refreshCookie()
     const res = started?.running ? await waitForLoginResult(api.cookieRefreshStatus, request.signal) : started
     request.signal.throwIfAborted()
-    if (res.success) store.clearSubscriptionsCache()
+    if (res.success) store.clearSubscriptionsCache('pornhub')
     store.notify(res.message, res.success ? 'success' : 'error')
     await Promise.all([loadSettings(), store.refreshOverview()])
   } catch (err: unknown) {
@@ -746,7 +737,7 @@ async function handleImportXhCookie() {
   busyTool.value = 'xh_cookie_import'
   try {
     const res = await api.importXhCookie(pasteXhCookie.value.trim())
-    store.clearSubscriptionsCache()
+    store.clearSubscriptionsCache('xhamster')
     pasteXhCookie.value = ''
     store.notify(`xHamster Cookie 已保存：${res.message}`, res.valid ? 'success' : 'warning')
     await Promise.all([loadSettings(), store.refreshOverview()])
@@ -771,7 +762,7 @@ async function handleRefreshXhCookie() {
     const started = await api.refreshXhCookie()
     const res = started?.running ? await waitForLoginResult(api.xhCookieRefreshStatus, request.signal) : started
     request.signal.throwIfAborted()
-    if (res.success) store.clearSubscriptionsCache()
+    if (res.success) store.clearSubscriptionsCache('xhamster')
     store.notify(res.message, res.success ? 'success' : 'error')
     await Promise.all([loadSettings(), store.refreshOverview()])
   } catch (err: unknown) {
@@ -866,6 +857,17 @@ async function handleTestNotify() {
         >
           <Tabs v-model="activeTab" :items="tabs" />
         </div>
+      </div>
+
+      <div
+        v-if="validationErrors.length > 0"
+        role="alert"
+        class="rounded-xl border border-red-500/30 bg-red-500/5 px-3.5 py-2.5 text-[11px] leading-5 text-red-600 dark:text-red-400"
+      >
+        <div class="font-medium">以下设置需要修改后才能保存：</div>
+        <ul class="mt-1 list-disc pl-4 space-y-0.5">
+          <li v-for="issue in validationErrors" :key="issue.field">{{ issue.message }}</li>
+        </ul>
       </div>
 
       <!-- Tab 1: Cookie & Account -->
@@ -1251,7 +1253,8 @@ async function handleTestNotify() {
           </div>
           <div class="space-y-1.5">
             <label class="text-xs font-medium text-foreground">VPS 最低保留磁盘空间 (GB)</label>
-            <Input v-model="form.min_free_disk_gb" type="number" :min="0" :step="0.5" />
+            <Input v-model="form.min_free_disk_gb" type="number" :min="0" :max="500" :step="0.5" />
+            <p v-if="fieldError('min_free_disk_gb')" role="alert" class="text-[11px] text-red-500">{{ fieldError('min_free_disk_gb') }}</p>
           </div>
           <div class="space-y-1.5">
             <label class="text-xs font-medium text-foreground">单文件下载重试次数</label>
@@ -1260,9 +1263,10 @@ async function handleTestNotify() {
           <div class="space-y-1.5">
             <label class="text-xs font-medium text-foreground">翻页最小 / 最大间隔 (秒)</label>
             <div class="grid grid-cols-2 gap-2">
-              <Input v-model="form.page_delay_min" type="number" :step="0.1" />
-              <Input v-model="form.page_delay_max" type="number" :step="0.1" />
+              <Input v-model="form.page_delay_min" type="number" :min="0" :max="10" :step="0.1" />
+              <Input v-model="form.page_delay_max" type="number" :min="0" :max="20" :step="0.1" />
             </div>
+            <p v-if="groupError(['page_delay_min', 'page_delay_max'])" role="alert" class="text-[11px] text-red-500">{{ groupError(['page_delay_min', 'page_delay_max']) }}</p>
           </div>
           <div class="space-y-1.5">
             <label class="text-xs font-medium text-foreground">页面请求超时 (秒)</label>
@@ -1275,9 +1279,10 @@ async function handleTestNotify() {
           <div class="space-y-1.5">
             <label class="text-xs font-medium text-foreground">重试延迟基数 / 上限 (秒)</label>
             <div class="grid grid-cols-2 gap-2">
-              <Input v-model="form.retry_delay_base" type="number" :min="0" :step="0.5" />
-              <Input v-model="form.retry_delay_max" type="number" :min="0" :step="0.5" />
+              <Input v-model="form.retry_delay_base" type="number" :min="0" :max="30" :step="0.5" />
+              <Input v-model="form.retry_delay_max" type="number" :min="0" :max="120" :step="0.5" />
             </div>
+            <p v-if="groupError(['retry_delay_base', 'retry_delay_max'])" role="alert" class="text-[11px] text-red-500">{{ groupError(['retry_delay_base', 'retry_delay_max']) }}</p>
           </div>
           <div class="space-y-1.5">
             <label class="text-xs font-medium text-foreground">最小有效视频体积 (字节)</label>
@@ -1530,6 +1535,7 @@ async function handleTestNotify() {
             <div class="space-y-1.5">
               <label class="text-xs font-medium text-foreground">每日定时追更时间</label>
               <Input v-model="form.schedule_time" type="time" />
+              <p v-if="fieldError('schedule_time')" role="alert" class="text-[11px] text-red-500">{{ fieldError('schedule_time') }}</p>
             </div>
             <div class="space-y-1.5">
               <label

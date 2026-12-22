@@ -9,7 +9,7 @@
     clippy::needless_range_loop
 )]
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
@@ -40,12 +40,15 @@ use phdl_backend::parsers::client::{
     CancelFlag, RawHttpRequest, RawHttpResponse, TaskHttpClientConfig, TaskHttpContext,
     TaskTransportFn,
 };
+use phdl_backend::parsers::pornhub::video::DetailFetchOptions;
+use phdl_backend::parsers::xhamster::video::fetch_xhamster_video_detail;
 use phdl_backend::services::avatar_cache::AvatarCacheService;
 use phdl_backend::services::downloader::{
     DownloadCheckpoint, DownloadDiskBudget, DownloadOutcome, Mp4DownloadOptions,
     ProbeDownloadOptions, RANGE_BYTES, add_completed_range, download_mp4_with_resume,
     missing_ranges, playlist_resource, probe_download_size, read_download_checkpoint,
 };
+use phdl_backend::services::filename::video_filename_base;
 use phdl_backend::services::hls::{
     HLS_JOB_BUFFER_BYTES, HlsDownloadOptions, HlsMemoryBudget, download_hls_to_mp4, is_hls_url,
     media_dir_size, parse_hls_media_playlist, read_hls_manifest,
@@ -56,8 +59,8 @@ use phdl_backend::services::subprocesses::{
 use phdl_backend::services::uploader::{
     RcloneRemote, RemoteVerification, UploadBatchOptions, UploadBudget, UploadBudgetError,
     UploadSessionCache, build_rclone_copy_opts, build_remote_dir, classify_rclone_limit_kind,
-    copy_budget_request, detect_remote_type, list_rclone_remotes, resolve_upload_buffer_budget,
-    summarize_rclone_error, test_rclone_remotes, upload_file_batch,
+    copy_budget_request, detect_remote_type, list_rclone_remotes, plan_copy_budget,
+    resolve_upload_buffer_budget, summarize_rclone_error, test_rclone_remotes, upload_file_batch,
 };
 use phdl_backend::state::AppState;
 use serde_json::{Map, Value, json};
@@ -142,6 +145,371 @@ impl Drop for TestServer {
     fn drop(&mut self) {
         self.handle.abort();
     }
+}
+
+// ---------------------------------------------------------------------------
+// Wave 1: HLS manifest version identity (#02)
+// ---------------------------------------------------------------------------
+
+fn write_concat_mock_ffmpeg(dir: &Path, log: &Path) -> PathBuf {
+    let script_path = dir.join("mock-concat-ffmpeg.sh");
+    let script = format!(
+        r#"#!/bin/sh
+prev=""
+out=""
+input=""
+for arg in "$@"; do
+  printf '%s\n' "$arg" >> "{log}"
+  if [ "$prev" = "-i" ]; then
+    input="$arg"
+  fi
+  out="$arg"
+  prev="$arg"
+done
+cp "$input" "$out"
+"#,
+        log = log.display()
+    );
+    std::fs::write(&script_path, script).unwrap();
+    let mut permissions = std::fs::metadata(&script_path).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&script_path, permissions).unwrap();
+    script_path
+}
+
+fn mp4_box(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&((data.len() + 8) as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    out
+}
+
+fn hls_head_segment(version: u8) -> Vec<u8> {
+    let mut out = mp4_box(b"ftyp", b"isom\x00\x00\x02\x00isom");
+    out.extend(mp4_box(b"moov", &[version; 16]));
+    out
+}
+
+fn hls_tail_segment(version: u8) -> Vec<u8> {
+    mp4_box(b"mdat", &[version; 128])
+}
+
+async fn run_hls_phase(
+    _server: &TestServer,
+    dir: &Path,
+    viewkey: &str,
+    title: &str,
+    url: &str,
+    ffmpeg: &Path,
+    partial: Option<PathBuf>,
+    logs: &Arc<Mutex<Vec<String>>>,
+) -> DownloadOutcome {
+    let logs_clone = logs.clone();
+    let mut options = hls_options(dir, viewkey, title, url, "720p", ffmpeg);
+    options.max_attempts = 1;
+    options.segment_concurrency = 1;
+    options.partial_path = partial;
+    options.on_log = Some(Arc::new(move |_level: &str, message: &str| {
+        logs_clone.lock().unwrap().push(message.to_owned());
+    }));
+    download_hls_to_mp4(options).await
+}
+
+#[tokio::test]
+async fn hls_playlist_path_change_discards_old_checkpoint() {
+    let media_dir = temp_dir("hls-identity-media");
+    let ffmpeg = write_concat_mock_ffmpeg(&media_dir, &media_dir.join("ffmpeg.log"));
+    let phase = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::new(Mutex::new(Vec::new()));
+    let server = spawn_handler({
+        let phase = phase.clone();
+        let hits = hits.clone();
+        move |request| {
+            let phase = phase.clone();
+            let hits = hits.clone();
+            Box::pin(async move {
+                let path = request.uri().path().to_owned();
+                hits.lock().unwrap().push(path.clone());
+                let current = phase.load(Ordering::SeqCst);
+                match path.as_str() {
+                    "/video/list0.m3u8" => response(
+                        200,
+                        &[],
+                        b"#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2,\ns0.ts\n#EXTINF:2,\ns1.ts\n#EXT-X-ENDLIST\n".to_vec(),
+                    ),
+                    "/video/list1.m3u8" => response(
+                        200,
+                        &[],
+                        b"#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:2,\ns0.ts\n#EXTINF:2,\ns1.ts\n#EXT-X-ENDLIST\n".to_vec(),
+                    ),
+                    "/video/s0.ts" => response(
+                        200,
+                        &[],
+                        if current == 0 {
+                            hls_head_segment(0x11)
+                        } else {
+                            hls_head_segment(0x22)
+                        },
+                    ),
+                    "/video/s1.ts" => {
+                        if current == 0 {
+                            response(410, &[], Vec::new())
+                        } else {
+                            response(200, &[], hls_tail_segment(0x22))
+                        }
+                    }
+                    _ => response(404, &[], Vec::new()),
+                }
+            })
+        }
+    })
+    .await;
+    let dir = temp_dir("hls-identity");
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let first = run_hls_phase(
+        &server,
+        &dir,
+        "xhIdentity1",
+        "Identity",
+        &format!("{}/video/list0.m3u8", server.base_url),
+        &ffmpeg,
+        None,
+        &logs,
+    )
+    .await;
+    assert!(!first.success, "first phase should stop on HTTP 410");
+    let partial = first.temp_path.expect("partial HLS directory");
+    assert!(partial.exists());
+    phase.store(1, Ordering::SeqCst);
+    hits.lock().unwrap().clear();
+    let second = run_hls_phase(
+        &server,
+        &dir,
+        "xhIdentity1",
+        "Identity",
+        &format!("{}/video/list1.m3u8", server.base_url),
+        &ffmpeg,
+        Some(partial),
+        &logs,
+    )
+    .await;
+    assert!(second.success, "error={}", second.error);
+    let mut expected_new = hls_head_segment(0x22);
+    expected_new.extend(hls_tail_segment(0x22));
+    assert_eq!(
+        std::fs::read(second.local_path.unwrap()).unwrap(),
+        expected_new
+    );
+    let hits = hits.lock().unwrap();
+    assert!(hits.contains(&"/video/list1.m3u8".to_owned()), "{hits:?}");
+    assert!(hits.contains(&"/video/s0.ts".to_owned()), "{hits:?}");
+    assert!(hits.contains(&"/video/s1.ts".to_owned()), "{hits:?}");
+    assert!(!hits.contains(&"/video/list0.m3u8".to_owned()), "{hits:?}");
+    assert!(
+        logs.lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("清单版本变化，放弃旧断点重新下载")),
+        "expected manifest version change log: {:?}",
+        logs.lock().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn hls_media_sequence_change_discards_old_checkpoint() {
+    let media_dir = temp_dir("hls-seq-media");
+    let ffmpeg = write_concat_mock_ffmpeg(&media_dir, &media_dir.join("ffmpeg.log"));
+    let phase = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::new(Mutex::new(Vec::new()));
+    let server = spawn_handler({
+        let phase = phase.clone();
+        let hits = hits.clone();
+        move |request| {
+            let phase = phase.clone();
+            let hits = hits.clone();
+            Box::pin(async move {
+                let path = request.uri().path().to_owned();
+                hits.lock().unwrap().push(path.clone());
+                let current = phase.load(Ordering::SeqCst);
+                match path.as_str() {
+                    "/video/list0.m3u8" => {
+                        let seq = if current == 0 { 0 } else { 100 };
+                        response(
+                            200,
+                            &[],
+                            format!(
+                                "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:{seq}\n#EXTINF:2,\ns0.ts\n#EXTINF:2,\ns1.ts\n#EXT-X-ENDLIST\n"
+                            )
+                            .into_bytes(),
+                        )
+                    }
+                    "/video/s0.ts" => response(
+                        200,
+                        &[],
+                        if current == 0 {
+                            hls_head_segment(0x33)
+                        } else {
+                            hls_head_segment(0x44)
+                        },
+                    ),
+                    "/video/s1.ts" => {
+                        if current == 0 {
+                            response(410, &[], Vec::new())
+                        } else {
+                            response(200, &[], hls_tail_segment(0x44))
+                        }
+                    }
+                    _ => response(404, &[], Vec::new()),
+                }
+            })
+        }
+    })
+    .await;
+    let dir = temp_dir("hls-sequence");
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let url = format!("{}/video/list0.m3u8", server.base_url);
+    let first = run_hls_phase(
+        &server,
+        &dir,
+        "xhSequence1",
+        "Sequence",
+        &url,
+        &ffmpeg,
+        None,
+        &logs,
+    )
+    .await;
+    assert!(!first.success);
+    let partial = first.temp_path.expect("partial HLS directory");
+    phase.store(1, Ordering::SeqCst);
+    hits.lock().unwrap().clear();
+    let second = run_hls_phase(
+        &server,
+        &dir,
+        "xhSequence1",
+        "Sequence",
+        &url,
+        &ffmpeg,
+        Some(partial),
+        &logs,
+    )
+    .await;
+    assert!(second.success, "error={}", second.error);
+    let mut expected_new = hls_head_segment(0x44);
+    expected_new.extend(hls_tail_segment(0x44));
+    assert_eq!(
+        std::fs::read(second.local_path.unwrap()).unwrap(),
+        expected_new
+    );
+    let hits = hits.lock().unwrap();
+    assert!(hits.contains(&"/video/s0.ts".to_owned()), "{hits:?}");
+    assert!(hits.contains(&"/video/s1.ts".to_owned()), "{hits:?}");
+    assert!(
+        logs.lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("清单版本变化，放弃旧断点重新下载")),
+        "expected manifest version change log: {:?}",
+        logs.lock().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn hls_signature_refresh_keeps_resume_checkpoint() {
+    let media_dir = temp_dir("hls-signature-media");
+    let ffmpeg = write_concat_mock_ffmpeg(&media_dir, &media_dir.join("ffmpeg.log"));
+    let phase = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::new(Mutex::new(Vec::new()));
+    let server = spawn_handler({
+        let phase = phase.clone();
+        let hits = hits.clone();
+        move |request| {
+            let phase = phase.clone();
+            let hits = hits.clone();
+            Box::pin(async move {
+                let path = request.uri().path().to_owned();
+                hits.lock().unwrap().push(path.clone());
+                let current = phase.load(Ordering::SeqCst);
+                let token = if request
+                    .uri()
+                    .query()
+                    .is_some_and(|query| query.contains("token=new"))
+                {
+                    "new"
+                } else {
+                    "old"
+                };
+                match path.as_str() {
+                    "/video/list0.m3u8" => response(
+                        200,
+                        &[],
+                        format!(
+                            "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2,\ns0.ts?token={token}\n#EXTINF:2,\ns1.ts?token={token}\n#EXT-X-ENDLIST\n"
+                        )
+                        .into_bytes(),
+                    ),
+                    "/video/s0.ts" => response(200, &[], hls_head_segment(0x55)),
+                    "/video/s1.ts" => {
+                        if current == 0 {
+                            response(410, &[], Vec::new())
+                        } else {
+                            response(200, &[], hls_tail_segment(0x55))
+                        }
+                    }
+                    _ => response(404, &[], Vec::new()),
+                }
+            })
+        }
+    })
+    .await;
+    let dir = temp_dir("hls-signature");
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let first = run_hls_phase(
+        &server,
+        &dir,
+        "xhSignature1",
+        "Signature",
+        &format!("{}/video/list0.m3u8?token=old", server.base_url),
+        &ffmpeg,
+        None,
+        &logs,
+    )
+    .await;
+    assert!(!first.success);
+    let partial = first.temp_path.expect("partial HLS directory");
+    phase.store(1, Ordering::SeqCst);
+    hits.lock().unwrap().clear();
+    let second = run_hls_phase(
+        &server,
+        &dir,
+        "xhSignature1",
+        "Signature",
+        &format!("{}/video/list0.m3u8?token=new", server.base_url),
+        &ffmpeg,
+        Some(partial),
+        &logs,
+    )
+    .await;
+    assert!(second.success, "error={}", second.error);
+    let mut expected = hls_head_segment(0x55);
+    expected.extend(hls_tail_segment(0x55));
+    assert_eq!(std::fs::read(second.local_path.unwrap()).unwrap(), expected);
+    let hits = hits.lock().unwrap();
+    assert!(hits.contains(&"/video/list0.m3u8".to_owned()), "{hits:?}");
+    assert!(hits.contains(&"/video/s1.ts".to_owned()), "{hits:?}");
+    assert!(
+        !hits.contains(&"/video/s0.ts".to_owned()),
+        "signature-only refresh must reuse the completed first segment: {hits:?}"
+    );
+    assert!(
+        !logs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("清单版本变化")),
+        "resume should not report a manifest version change"
+    );
 }
 
 async fn spawn_handler<F>(handler: F) -> TestServer
@@ -554,12 +922,13 @@ async fn downloader_single_stream_and_range_resume() {
     std::fs::write(&part, &media[..64]).unwrap();
     let url2 = format!("{}/video.mp4", resume_server.base_url);
     let checkpoint = json!({
-        "version": 1,
+        "version": 2,
         "viewkey": "vkresume",
         "quality": "1080p",
         "request_fingerprint": fingerprint(&url2),
         "response_fingerprint": fingerprint(&url2),
         "etag": "\"fixture-v1\"",
+        "last_modified": "",
         "total": media.len(),
     });
     std::fs::write(part.with_extension("tmp.json"), checkpoint.to_string()).unwrap();
@@ -1272,8 +1641,19 @@ exit 0
     }
 }
 
-#[tokio::test]
-async fn hls_invalid_playlist_switches_to_fallback_cdn_end_to_end() {
+struct HlsRecoveryRun {
+    outcome: DownloadOutcome,
+    working_url: String,
+    hits: Vec<String>,
+    logs: Vec<String>,
+}
+
+async fn run_hls_recovery_case(
+    broken_body: &'static str,
+    height: u32,
+    has_mp4: bool,
+    allowed_qualities: Option<&[&str]>,
+) -> HlsRecoveryRun {
     let media_dir = temp_dir("hls-fallback-cdn");
     let good_mp4 = media_dir.join("good.mp4");
     let good_bytes = mp4_payload(0xaa);
@@ -1282,11 +1662,15 @@ async fn hls_invalid_playlist_switches_to_fallback_cdn_end_to_end() {
     let ffmpeg_log = media_dir.join("ffmpeg.log");
     let ffmpeg = write_mock_ffmpeg(&media_dir, &good_mp4, &bad_payload, &ffmpeg_log);
 
-    let broken_body = "720p.h264.mp4<html>\r\n720p.h264.mp4/head>\r\n<body></body>\r\n";
     let working_playlist = "#EXTM3U\n#EXTINF:4,\nseg0.ts\n#EXTINF:4,\nseg1.ts\n#EXT-X-ENDLIST\n";
+    let hits = Arc::new(Mutex::new(Vec::<String>::new()));
+    let hits_clone = hits.clone();
     let server = spawn_handler(move |request| {
+        let hits = hits_clone.clone();
         Box::pin(async move {
-            match request.uri().path() {
+            let path = request.uri().path().to_owned();
+            hits.lock().unwrap().push(path.clone());
+            match path.as_str() {
                 "/broken/720p.h264.mp4.m3u8" => response(200, &[], broken_body.as_bytes().to_vec()),
                 "/fallback/index.m3u8" => response(200, &[], working_playlist.as_bytes().to_vec()),
                 "/fallback/seg0.ts" | "/fallback/seg1.ts" => {
@@ -1303,19 +1687,27 @@ async fn hls_invalid_playlist_switches_to_fallback_cdn_end_to_end() {
     let page_url = "https://xhamster.com/videos/broken-primary-xhDJqTn";
     let primary_master = format!("{}/broken/master.m3u8", server.base_url);
     let fallback_master = format!("{}/fallback/master.m3u8", server.base_url);
+    let mut sources =
+        json!({"hls": {"h264": {"url": primary_master, "fallback": fallback_master}}});
+    if has_mp4 {
+        sources["standard"] = json!({"h264": [{
+            "quality": "720p",
+            "url": broken_url,
+            "fallback": format!("{}/direct.mp4", server.base_url)
+        }]});
+    }
     let page_html = format!(
         "<script>window.initials={};</script>",
         json!({
             "videoModel": {"idHashSlug": "xhDJqTn", "title": "Fallback Test"},
-            "xplayerSettings": {"sources": {
-                "hls": {"h264": {"url": primary_master, "fallback": fallback_master}}
-            }}
+            "xplayerSettings": {"sources": sources}
         })
     );
     let primary_master_m3u8 =
         format!("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\n{broken_url}\n");
+    let width = if height == 720 { 1280 } else { 854 };
     let fallback_master_m3u8 = format!(
-        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\n{working_url}\n"
+        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION={width}x{height}\n{working_url}\n"
     );
 
     let broken_url_c = broken_url.clone();
@@ -1358,25 +1750,183 @@ async fn hls_invalid_playlist_switches_to_fallback_cdn_end_to_end() {
     opts.page_url = page_url.to_owned();
     opts.parse_ctx = Some(Arc::new(ctx));
     opts.max_attempts = 1;
+    if let Some(allowed) = allowed_qualities {
+        opts.preferred_qualities = Some(
+            allowed
+                .iter()
+                .map(|quality| (*quality).to_owned())
+                .collect(),
+        );
+    }
     opts.on_log = Some(Arc::new(move |_lvl, msg| {
         logs_c.lock().unwrap().push(msg.to_owned());
     }));
 
     let outcome = download_hls_to_mp4(opts).await;
+    HlsRecoveryRun {
+        outcome,
+        working_url,
+        hits: hits.lock().unwrap().clone(),
+        logs: logs.lock().unwrap().clone(),
+    }
+}
+
+async fn check_hls_recovery(broken_body: &'static str, height: u32, has_mp4: bool) {
+    let run = run_hls_recovery_case(broken_body, height, has_mp4, None).await;
+    let good_bytes = mp4_payload(0xaa);
+    let HlsRecoveryRun {
+        outcome,
+        working_url,
+        hits,
+        logs,
+    } = run;
     assert!(outcome.success, "error={}", outcome.error);
-    assert_eq!(outcome.quality, "720p");
+    assert_eq!(outcome.quality, format!("{height}p"));
     assert_eq!(outcome.download_url, working_url);
     assert_eq!(
         std::fs::read(outcome.local_path.unwrap()).unwrap(),
         good_bytes
     );
     assert!(
-        logs.lock()
-            .unwrap()
-            .iter()
-            .any(|msg| msg.contains("已切换备用线路重试")),
+        hits.contains(&"/fallback/index.m3u8".to_owned()),
+        "fallback HLS line should be downloaded after switching: {hits:?}"
+    );
+    assert!(
+        logs.iter().any(|msg| msg.contains("已切换备用线路重试")),
         "expected fallback switch log"
     );
+}
+
+#[tokio::test]
+async fn hls_invalid_playlist_switches_to_fallback_cdn_end_to_end() {
+    check_hls_recovery(
+        "720p.h264.mp4<html>\r\n720p.h264.mp4/head>\r\n<body></body>\r\n",
+        720,
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn hls_recovery_tries_lower_variant_when_only_hls_source_left() {
+    check_hls_recovery("<html>unavailable</html>", 480, false).await;
+}
+
+#[tokio::test]
+async fn hls_recovery_can_still_use_lower_variant_with_mp4_present() {
+    check_hls_recovery("<html>unavailable</html>", 480, true).await;
+}
+
+#[tokio::test]
+async fn hls_recovery_tries_complete_vod_when_primary_is_truncated() {
+    check_hls_recovery(
+        "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:4,\nseg0.ts\n",
+        720,
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn hls_recovery_keeps_locked_quality_when_only_lower_fallback_exists() {
+    let run = run_hls_recovery_case("<html>unavailable</html>", 480, true, Some(&["720"])).await;
+    let HlsRecoveryRun {
+        outcome,
+        hits,
+        logs,
+        ..
+    } = run;
+    assert!(!outcome.success);
+    assert!(
+        !outcome.retryable,
+        "locked 720p failure must not be retryable"
+    );
+    assert_eq!(outcome.quality, "720p");
+    assert!(
+        outcome.error.contains("非 HLS"),
+        "error should explain that 720p only yielded a non-HLS URL: {}",
+        outcome.error
+    );
+    assert!(
+        !hits.contains(&"/fallback/index.m3u8".to_owned()),
+        "480p fallback must not be requested when 720p is locked: {hits:?}"
+    );
+    assert!(
+        !logs.iter().any(|msg| msg.contains("已切换备用线路重试")),
+        "locked 720p must not switch to the 480p line: {logs:?}"
+    );
+}
+
+#[tokio::test]
+async fn hls_recovery_allows_lower_variant_within_allowed_qualities() {
+    let run =
+        run_hls_recovery_case("<html>unavailable</html>", 480, true, Some(&["720", "480"])).await;
+    let HlsRecoveryRun {
+        outcome,
+        working_url,
+        hits,
+        ..
+    } = run;
+    assert!(outcome.success, "error={}", outcome.error);
+    assert_eq!(outcome.quality, "480p");
+    assert_eq!(outcome.download_url, working_url);
+    assert!(
+        hits.contains(&"/fallback/index.m3u8".to_owned()),
+        "allowed 480p fallback should be downloaded: {hits:?}"
+    );
+}
+
+#[tokio::test]
+async fn xhamster_probe_rejects_truncated_vod_and_live_lines() {
+    let page_url = "https://xhamster.com/videos/probe-fixture-xhProbe1";
+    let master_url = "https://cdn.example/probe/master.m3u8";
+    let truncated_url = "https://cdn.example/probe/720p.m3u8";
+    let live_url = "https://cdn.example/probe/480p.m3u8";
+    let complete_url = "https://cdn.example/probe/360p.m3u8";
+    let page_html = format!(
+        "<script>window.initials={};</script>",
+        json!({
+            "videoModel": {"idHashSlug": "xhProbe1", "title": "Probe Fixture"},
+            "xplayerSettings": {"sources": {
+                "hls": {"h264": {"url": master_url}}
+            }}
+        })
+    );
+    let master = format!(
+        "#EXTM3U\n\
+         #EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720\n{truncated_url}\n\
+         #EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=854x480\n{live_url}\n\
+         #EXT-X-STREAM-INF:BANDWIDTH=500000,RESOLUTION=640x360\n{complete_url}\n"
+    );
+    let ctx = mock_task_context(move |req| match req.url.as_str() {
+        url if url == page_url => raw_ok(req, page_html.clone()),
+        url if url == master_url => raw_ok(req, master.clone()),
+        url if url == truncated_url => raw_ok(
+            req,
+            "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:4,\nseg.ts\n",
+        ),
+        url if url == live_url => raw_ok(req, "#EXTM3U\n#EXTINF:4,\nseg.ts\n"),
+        url if url == complete_url => raw_ok(req, "#EXTM3U\n#EXTINF:4,\nseg.ts\n#EXT-X-ENDLIST\n"),
+        _ => RawHttpResponse {
+            status_code: 404,
+            text: String::new(),
+            final_url: req.url.clone(),
+            location: None,
+            set_cookies: Vec::new(),
+        },
+    });
+    // A non-empty exclusion set turns on variant probing. The truncated VOD
+    // and the live stream must be rejected so the complete 360p line wins.
+    let detail = fetch_xhamster_video_detail(
+        &ctx,
+        page_url,
+        &DetailFetchOptions::default()
+            .excluded_hls_hosts(BTreeSet::from(["cdn.example".to_owned()])),
+    )
+    .await;
+    assert_eq!(detail.video_format, "hls", "error={:?}", detail.error);
+    assert_eq!(detail.quality, "360p");
+    assert_eq!(detail.download_url.as_deref(), Some(complete_url));
 }
 
 #[tokio::test]
@@ -1417,6 +1967,8 @@ async fn hls_resume_spill_and_playlist_rejections() {
     let seg0 = vec![0x47u8; 188 * 3];
     std::fs::write(hls_dir.join("stream.part"), &seg0).unwrap();
     let mut hasher = Sha256::new();
+    hasher.update(playlist_resource(&playlist_url).as_bytes());
+    hasher.update(b"\nmedia_sequence=0\ndiscontinuity_sequence=0\nkey_resource=");
     hasher.update(playlist_resource("").as_bytes());
     for index in 0..3 {
         let segment_url = format!("{}/video/seg{index}.ts", server.base_url);
@@ -1425,12 +1977,15 @@ async fn hls_resume_spill_and_playlist_rejections() {
     let playlist_id = hex::encode(hasher.finalize());
     let manifest = json!({
         "engine": "aiohttp",
-        "version": 5,
+        "version": 6,
         "viewkey": "xhResume",
         "quality": "720",
         "segment_count": 3,
         "playlist_id": playlist_id,
         "playlist_resource": playlist_resource(&playlist_url),
+        "media_sequence": 0,
+        "discontinuity_sequence": 0,
+        "key_resource": "",
         "is_fmp4": false,
         "init_written": false,
         "completed_segments": 1,
@@ -1496,7 +2051,16 @@ async fn hls_resume_spill_and_playlist_rejections() {
             "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Default\",DEFAULT=YES,URI=\"audio.m3u8\"\n#EXTINF:4,\nseg.ts\n#EXT-X-ENDLIST\n",
             "音视频分离",
         ),
+        // No VOD/EVENT declaration and no ENDLIST: an unsupported live stream,
+        // which stays non-retryable and never triggers a fallback switch.
         ("#EXTM3U\n#EXTINF:4,\nseg.ts\n", "结束标记"),
+        // Declared VOD but truncated before ENDLIST: a corrupt on-demand
+        // playlist. Without a parse context there is no line to switch to, so
+        // the download still fails non-retryably with the distinct reason.
+        (
+            "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:4,\nseg.ts\n",
+            "VOD/EVENT",
+        ),
     ] {
         let hits_reject = Arc::new(Mutex::new(Vec::new()));
         let hits_reject_clone = hits_reject.clone();
@@ -2843,18 +3407,20 @@ async fn uploader_unit_helpers_and_downloader_checkpoint_helpers() {
         request_fingerprint: fingerprint("https://cdn.example/a.mp4"),
         response_fingerprint: fingerprint("https://cdn.example/a.mp4"),
         etag: "\"v1\"".to_owned(),
+        last_modified: "Tue, 22 Dec 2026 08:00:00 GMT".to_owned(),
         total: 100,
         completed_ranges: Some(vec![[0, 20], [60, 100]]),
     };
     phdl_backend::services::downloader::write_atomic_json(
         &part.with_file_name("clip.mp4.tmp.json"),
         &json!({
-            "version": 1,
+            "version": 2,
             "viewkey": checkpoint.viewkey,
             "quality": checkpoint.quality,
             "request_fingerprint": checkpoint.request_fingerprint,
             "response_fingerprint": checkpoint.response_fingerprint,
             "etag": checkpoint.etag,
+            "last_modified": checkpoint.last_modified,
             "total": checkpoint.total,
             "completed_ranges": checkpoint.completed_ranges,
         }),
@@ -3210,4 +3776,993 @@ async fn hls_playlist_deadline_and_segment_read_timeout_release_resources() {
         assert_eq!(budget.used_bytes(), 0);
     }
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
+}
+
+// ---------------------------------------------------------------------------
+// Wave 1: MP4 resume validator integrity (#03)
+// ---------------------------------------------------------------------------
+
+fn write_resume_fixture(
+    dir: &Path,
+    viewkey: &str,
+    title: &str,
+    url: &str,
+    part_bytes: &[u8],
+    total: u64,
+    etag: &str,
+    last_modified: &str,
+) -> PathBuf {
+    let temp_dir = dir.join("temp");
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let base_name = video_filename_base(title, viewkey);
+    let part = temp_dir.join(format!("{base_name}.mp4.tmp"));
+    std::fs::write(&part, part_bytes).unwrap();
+    let checkpoint = json!({
+        "version": 2,
+        "viewkey": viewkey,
+        "quality": "1080p",
+        "request_fingerprint": fingerprint(url),
+        "response_fingerprint": fingerprint(url),
+        "etag": etag,
+        "last_modified": last_modified,
+        "total": total,
+    });
+    std::fs::write(part.with_extension("tmp.json"), checkpoint.to_string()).unwrap();
+    part
+}
+
+const TEST_LAST_MODIFIED: &str = "Tue, 22 Dec 2026 08:00:00 GMT";
+
+async fn run_etag_redownload_scenario(
+    label: &str,
+    saved_etag: &str,
+    saved_last_modified: &str,
+    response_etag: &str,
+    response_last_modified: &str,
+) {
+    let old_media = mp4_payload(0x31);
+    let new_media = mp4_payload(0x32);
+    assert_eq!(old_media.len(), new_media.len());
+    let state_media = new_media.clone();
+    let state_etag = response_etag.to_owned();
+    let state_last_modified = response_last_modified.to_owned();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let request_log = requests.clone();
+    let server = spawn_handler(move |request| {
+        let media = state_media.clone();
+        let etag = state_etag.clone();
+        let last_modified = state_last_modified.clone();
+        let request_log = request_log.clone();
+        Box::pin(async move {
+            let range = header_value(&request, "range");
+            let if_range = header_value(&request, "if-range");
+            request_log.lock().unwrap().push((range.clone(), if_range));
+            if let Some(range) = range {
+                let (start, end) = parse_range_bounds(&range, media.len());
+                return response(
+                    206,
+                    &[
+                        ("ETag", etag),
+                        ("Last-Modified", last_modified),
+                        (
+                            "Content-Range",
+                            format!("bytes {start}-{}/{}", end - 1, media.len()),
+                        ),
+                        ("Content-Length", (end - start).to_string()),
+                    ],
+                    media[start..end].to_vec(),
+                );
+            }
+            response(
+                200,
+                &[
+                    ("ETag", etag),
+                    ("Last-Modified", last_modified),
+                    ("Content-Length", media.len().to_string()),
+                ],
+                media,
+            )
+        })
+    })
+    .await;
+    let dir = temp_dir(label);
+    let url = format!("{}/video.mp4", server.base_url);
+    let part = write_resume_fixture(
+        &dir,
+        "vkEtagResume",
+        "Etag Resume",
+        &url,
+        &old_media[..64],
+        old_media.len() as u64,
+        saved_etag,
+        saved_last_modified,
+    );
+    let mut options = mp4_options(&dir, "vkEtagResume", "Etag Resume", &url, "1080p");
+    options.partial_path = Some(part.clone());
+    options.max_attempts = 1;
+    let outcome = download_mp4_with_resume(options).await;
+    assert!(outcome.success, "label={label} error={}", outcome.error);
+    assert_eq!(
+        std::fs::read(outcome.local_path.unwrap()).unwrap(),
+        new_media,
+        "label={label}"
+    );
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 1, "label={label}");
+    assert_eq!(
+        requests[0].0, None,
+        "weak/unknown validators must not range: {label}"
+    );
+    assert_eq!(requests[0].1, None, "{label}");
+}
+
+#[tokio::test]
+async fn mp4_weak_etag_change_with_same_last_modified_redownloads_full() {
+    run_etag_redownload_scenario(
+        "etag-weak-changed",
+        "W/\"one\"",
+        TEST_LAST_MODIFIED,
+        "W/\"two\"",
+        TEST_LAST_MODIFIED,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn mp4_weak_to_strong_etag_switch_redownloads_full() {
+    run_etag_redownload_scenario(
+        "etag-weak-to-strong",
+        "W/\"same\"",
+        TEST_LAST_MODIFIED,
+        "\"same\"",
+        TEST_LAST_MODIFIED,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn mp4_strong_etag_stable_resume_keeps_checkpoint() {
+    let media = mp4_payload(0x41);
+    let state_media = media.clone();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let request_log = requests.clone();
+    let server = spawn_handler(move |request| {
+        let media = state_media.clone();
+        let request_log = request_log.clone();
+        Box::pin(async move {
+            let range = header_value(&request, "range");
+            let if_range = header_value(&request, "if-range");
+            request_log.lock().unwrap().push((range.clone(), if_range));
+            if let Some(range) = range {
+                let (start, end) = parse_range_bounds(&range, media.len());
+                return response(
+                    206,
+                    &[
+                        ("ETag", "\"strong-stable\"".to_owned()),
+                        ("Last-Modified", TEST_LAST_MODIFIED.to_owned()),
+                        (
+                            "Content-Range",
+                            format!("bytes {start}-{}/{}", end - 1, media.len()),
+                        ),
+                        ("Content-Length", (end - start).to_string()),
+                    ],
+                    media[start..end].to_vec(),
+                );
+            }
+            response(
+                200,
+                &[
+                    ("ETag", "\"strong-stable\"".to_owned()),
+                    ("Last-Modified", TEST_LAST_MODIFIED.to_owned()),
+                    ("Content-Length", media.len().to_string()),
+                ],
+                media,
+            )
+        })
+    })
+    .await;
+    let dir = temp_dir("etag-strong-stable");
+    let url = format!("{}/video.mp4", server.base_url);
+    let part = write_resume_fixture(
+        &dir,
+        "vkStrongStable",
+        "Strong Stable",
+        &url,
+        &media[..64],
+        media.len() as u64,
+        "\"strong-stable\"",
+        TEST_LAST_MODIFIED,
+    );
+    let mut options = mp4_options(&dir, "vkStrongStable", "Strong Stable", &url, "1080p");
+    options.partial_path = Some(part);
+    options.max_attempts = 1;
+    let outcome = download_mp4_with_resume(options).await;
+    assert!(outcome.success, "error={}", outcome.error);
+    assert_eq!(std::fs::read(outcome.local_path.unwrap()).unwrap(), media);
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].0.as_deref(), Some("bytes=64-"));
+    assert_eq!(requests[0].1.as_deref(), Some("\"strong-stable\""));
+}
+
+#[tokio::test]
+async fn mp4_range_mismatch_recovers_with_full_redownload() {
+    let media = mp4_payload(0x51);
+    let state_media = media.clone();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let request_log = requests.clone();
+    let server = spawn_handler(move |request| {
+        let media = state_media.clone();
+        let request_log = request_log.clone();
+        Box::pin(async move {
+            let range = header_value(&request, "range");
+            let if_range = header_value(&request, "if-range");
+            request_log.lock().unwrap().push((range.clone(), if_range));
+            if let Some(range) = range {
+                let (start, end) = parse_range_bounds(&range, media.len());
+                let wrong_start = if start > 16 { 16 } else { start };
+                let wrong_end = (wrong_start + (end - start)).min(media.len());
+                return response(
+                    206,
+                    &[
+                        ("ETag", "\"range-guard\"".to_owned()),
+                        ("Last-Modified", TEST_LAST_MODIFIED.to_owned()),
+                        (
+                            "Content-Range",
+                            format!("bytes {wrong_start}-{}/{}", wrong_end - 1, media.len()),
+                        ),
+                        ("Content-Length", (wrong_end - wrong_start).to_string()),
+                    ],
+                    media[wrong_start..wrong_end].to_vec(),
+                );
+            }
+            response(
+                200,
+                &[
+                    ("ETag", "\"range-guard\"".to_owned()),
+                    ("Last-Modified", TEST_LAST_MODIFIED.to_owned()),
+                    ("Content-Length", media.len().to_string()),
+                ],
+                media,
+            )
+        })
+    })
+    .await;
+    let dir = temp_dir("etag-range-mismatch");
+    let url = format!("{}/video.mp4", server.base_url);
+    let part = write_resume_fixture(
+        &dir,
+        "vkRangeMismatch",
+        "Range Mismatch",
+        &url,
+        &media[..64],
+        media.len() as u64,
+        "\"range-guard\"",
+        TEST_LAST_MODIFIED,
+    );
+    let mut options = mp4_options(&dir, "vkRangeMismatch", "Range Mismatch", &url, "1080p");
+    options.partial_path = Some(part);
+    options.max_attempts = 2;
+    options.retry_delay_base = 0.0;
+    options.retry_delay_max = 0.0;
+    let outcome = download_mp4_with_resume(options).await;
+    assert!(outcome.success, "error={}", outcome.error);
+    assert_eq!(std::fs::read(outcome.local_path.unwrap()).unwrap(), media);
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].0.as_deref(), Some("bytes=64-"));
+    assert_eq!(requests[0].1.as_deref(), Some("\"range-guard\""));
+    assert_eq!(requests[1].0, None, "second attempt must restart from zero");
+}
+
+#[tokio::test]
+async fn mp4_unsatisfied_range_completed_file_is_accepted() {
+    let media = mp4_payload(0x61);
+    let state_media = media.clone();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let request_log = requests.clone();
+    let server = spawn_handler(move |request| {
+        let media = state_media.clone();
+        let request_log = request_log.clone();
+        Box::pin(async move {
+            let range = header_value(&request, "range");
+            let if_range = header_value(&request, "if-range");
+            request_log.lock().unwrap().push((range.clone(), if_range));
+            if range.is_some() {
+                return response(
+                    416,
+                    &[
+                        ("ETag", "\"done\"".to_owned()),
+                        ("Last-Modified", TEST_LAST_MODIFIED.to_owned()),
+                        ("Content-Range", format!("bytes */{}", media.len())),
+                    ],
+                    Vec::new(),
+                );
+            }
+            response(
+                200,
+                &[
+                    ("ETag", "\"done\"".to_owned()),
+                    ("Last-Modified", TEST_LAST_MODIFIED.to_owned()),
+                    ("Content-Length", media.len().to_string()),
+                ],
+                media,
+            )
+        })
+    })
+    .await;
+    let dir = temp_dir("etag-416-complete");
+    let url = format!("{}/video.mp4", server.base_url);
+    let part = write_resume_fixture(
+        &dir,
+        "vkDoneCheck",
+        "Done Check",
+        &url,
+        &media,
+        media.len() as u64,
+        "\"done\"",
+        TEST_LAST_MODIFIED,
+    );
+    let mut options = mp4_options(&dir, "vkDoneCheck", "Done Check", &url, "1080p");
+    options.partial_path = Some(part);
+    options.max_attempts = 1;
+    let outcome = download_mp4_with_resume(options).await;
+    assert!(outcome.success, "error={}", outcome.error);
+    assert_eq!(std::fs::read(outcome.local_path.unwrap()).unwrap(), media);
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let expected_range = format!("bytes={}-", media.len());
+    assert_eq!(requests[0].0.as_deref(), Some(expected_range.as_str()));
+    assert_eq!(requests[0].1.as_deref(), Some("\"done\""));
+}
+
+#[tokio::test]
+async fn mp4_legacy_or_incomplete_checkpoint_redownloads_full() {
+    let old_media = mp4_payload(0x71);
+    let new_media = mp4_payload(0x72);
+    let state_media = new_media.clone();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let request_log = requests.clone();
+    let server = spawn_handler(move |request| {
+        let media = state_media.clone();
+        let request_log = request_log.clone();
+        Box::pin(async move {
+            let range = header_value(&request, "range");
+            let if_range = header_value(&request, "if-range");
+            request_log.lock().unwrap().push((range, if_range));
+            response(
+                200,
+                &[
+                    ("ETag", "\"legacy-new\"".to_owned()),
+                    ("Last-Modified", TEST_LAST_MODIFIED.to_owned()),
+                    ("Content-Length", media.len().to_string()),
+                ],
+                media,
+            )
+        })
+    })
+    .await;
+    let variants = [
+        json!({
+            "version": 1,
+            "viewkey": "vkLegacyOld",
+            "quality": "1080p",
+            "request_fingerprint": fingerprint(&format!("{}/video.mp4", server.base_url)),
+            "response_fingerprint": fingerprint(&format!("{}/video.mp4", server.base_url)),
+            "etag": TEST_LAST_MODIFIED,
+            "total": old_media.len(),
+        }),
+        json!({
+            "version": 2,
+            "viewkey": "vkLegacyOld",
+            "quality": "1080p",
+            "request_fingerprint": fingerprint(&format!("{}/video.mp4", server.base_url)),
+            "response_fingerprint": fingerprint(&format!("{}/video.mp4", server.base_url)),
+            "etag": "\"legacy-old\"",
+            "total": old_media.len(),
+        }),
+    ];
+    for (index, sidecar) in variants.into_iter().enumerate() {
+        let dir = temp_dir(&format!("etag-legacy-{index}"));
+        let url = format!("{}/video.mp4", server.base_url);
+        let temp_dir = dir.join("temp");
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let base_name = video_filename_base("Legacy Old", "vkLegacyOld");
+        let part = temp_dir.join(format!("{base_name}.mp4.tmp"));
+        std::fs::write(&part, &old_media[..64]).unwrap();
+        std::fs::write(part.with_extension("tmp.json"), sidecar.to_string()).unwrap();
+        let mut options = mp4_options(&dir, "vkLegacyOld", "Legacy Old", &url, "1080p");
+        options.partial_path = Some(part);
+        options.max_attempts = 1;
+        let outcome = download_mp4_with_resume(options).await;
+        assert!(outcome.success, "error={}", outcome.error);
+        assert_eq!(
+            std::fs::read(outcome.local_path.unwrap()).unwrap(),
+            new_media
+        );
+    }
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for (range, if_range) in requests.iter() {
+        assert_eq!(
+            range, &None,
+            "old/incomplete checkpoints must not send Range"
+        );
+        assert_eq!(if_range, &None);
+    }
+}
+
+#[tokio::test]
+async fn uploader_batch_rejects_case_folded_remote_path_collision() {
+    let root = temp_dir("ul-conflict");
+    let script = write_mock_rclone(&root);
+    let state = rclone_state(&root);
+    let downloads = root.join("downloads");
+    std::fs::create_dir_all(&downloads).unwrap();
+    let file_a = downloads.join("Same [VKConflictA].mp4");
+    let file_b = downloads.join("Same [vkconflicta].mp4");
+    std::fs::write(&file_a, mp4_payload(0xaa)).unwrap();
+    std::fs::write(&file_b, mp4_payload(0xbb)).unwrap();
+    let settings = upload_settings("pikpak", &script);
+    let options = UploadBatchOptions {
+        remote_names_by_viewkey: Some(HashMap::from([
+            (
+                "VKConflictA".to_owned(),
+                "2026-10-01_Same [VKConflictA].mp4".to_owned(),
+            ),
+            (
+                "vkconflicta".to_owned(),
+                "2026-10-01_Same [vkconflicta].mp4".to_owned(),
+            ),
+        ])),
+        ..UploadBatchOptions::default()
+    };
+    let result = upload_file_batch(
+        &downloads,
+        "alice",
+        &[
+            ("VKConflictA".to_owned(), file_a.clone()),
+            ("vkconflicta".to_owned(), file_b.clone()),
+        ],
+        &settings,
+        None,
+        &options,
+    )
+    .await;
+    assert!(result.uploaded_viewkeys.is_empty(), "{result:?}");
+    let mut failed = result.failed_viewkeys.clone();
+    failed.sort();
+    assert_eq!(failed, vec!["VKConflictA", "vkconflicta"]);
+    assert!(
+        result.error.contains("远端路径冲突"),
+        "error={}",
+        result.error
+    );
+    assert!(file_a.exists() && file_b.exists());
+    let remote_dir = state.join("remote").join("Pornhub").join("alice");
+    let remote_count = std::fs::read_dir(&remote_dir)
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    assert_eq!(remote_count, 0, "conflicting entries must not be uploaded");
+    let commands = std::fs::read_to_string(state.join("commands.log")).unwrap_or_default();
+    assert!(
+        !commands.lines().any(|line| line.starts_with("copy")),
+        "commands={commands}"
+    );
+}
+
+fn budget_plan_command(settings: &RuntimeSettings, remote_type: &str) -> Vec<String> {
+    let mut cmd = vec![
+        "rclone".to_owned(),
+        "copy".to_owned(),
+        "/tmp/downloads".to_owned(),
+        format!("{remote_type}:Pornhub/alice"),
+    ];
+    cmd.extend(build_rclone_copy_opts(
+        settings,
+        Some(remote_type),
+        false,
+        false,
+    ));
+    cmd
+}
+
+fn last_recorded_copy_command(state: &Path) -> String {
+    let commands = std::fs::read_to_string(state.join("commands.log")).unwrap_or_default();
+    commands
+        .lines()
+        .rfind(|line| line.split_whitespace().next() == Some("copy"))
+        .map(str::to_owned)
+        .unwrap_or_else(|| panic!("no copy command recorded; commands={commands}"))
+}
+
+fn last_recorded_flag(line: &str, flag: &str) -> Option<String> {
+    let prefix = format!("{flag}=");
+    line.split_whitespace()
+        .filter_map(|token| token.strip_prefix(&prefix))
+        .next_back()
+        .map(str::to_owned)
+}
+
+fn count_recorded_flag(line: &str, flag: &str) -> usize {
+    let prefix = format!("{flag}=");
+    line.split_whitespace()
+        .filter(|token| token.starts_with(&prefix))
+        .count()
+}
+
+#[test]
+fn uploader_budget_plan_caps_chunk_concurrency_for_large_files() {
+    let mib = 1024 * 1024u64;
+    let large_file = 2 * 1024 * mib;
+    let mut settings = upload_settings("pikpak", Path::new("rclone"));
+    settings.rclone_pikpak_upload_concurrency = 32;
+    settings.rclone_pikpak_chunk_size = "32Mi".to_owned();
+    settings.rclone_transfers = 4;
+    let cmd = budget_plan_command(&settings, "pikpak");
+    for (budget_mib, expected) in [(64u64, 2usize), (256, 8), (512, 16)] {
+        let budget = budget_mib * mib;
+        let plan = plan_copy_budget(&cmd, Some("pikpak"), &HashMap::new(), 2, large_file, budget);
+        assert_eq!(plan.chunk_bytes, 32 * mib, "budget={budget_mib}");
+        assert_eq!(plan.configured_chunk_concurrency, 32);
+        assert_eq!(
+            plan.effective_chunk_concurrency, expected,
+            "budget={budget_mib}"
+        );
+        assert_eq!(plan.estimated_bytes_per_file, budget);
+        assert!(plan.bytes_per_file <= budget);
+        assert!(plan.downgraded);
+        assert!(!plan.over_budget);
+        assert!(!plan.chunk_exceeds_budget);
+        assert_eq!(plan.concurrency_flag, Some("--pikpak-upload-concurrency"));
+        let message = plan.adjustment_message().expect("downgrade log line");
+        assert!(message.contains("[上传预算]"), "message={message}");
+        assert!(
+            message.contains(&format!("配置 32 → 生效 {expected}")),
+            "message={message}"
+        );
+        assert!(
+            message.contains(&format!("预算 {budget_mib} MiB")),
+            "message={message}"
+        );
+        assert!(message.contains("分块 32 MiB"), "message={message}");
+        assert!(
+            message.contains(&format!("估算单文件内存 {budget_mib} MiB")),
+            "message={message}"
+        );
+        // The charged weight handed to the budget derives from the effective
+        // concurrency and never exceeds the budget.
+        let (transfers, weight) =
+            copy_budget_request(&cmd, Some("pikpak"), &HashMap::new(), 2, large_file, budget);
+        assert_eq!(transfers, 2);
+        assert_eq!(weight, budget);
+        assert!(weight <= budget);
+    }
+
+    // S3 uses its own upload concurrency flag and also honours the same cap.
+    let mut s3_settings = upload_settings("fixture", Path::new("rclone"));
+    s3_settings.rclone_extra_flags =
+        "--s3-chunk-size=32Mi --s3-upload-concurrency=32 --transfers=4".to_owned();
+    let s3_cmd = budget_plan_command(&s3_settings, "s3");
+    let s3_plan = plan_copy_budget(
+        &s3_cmd,
+        Some("s3"),
+        &HashMap::new(),
+        2,
+        large_file,
+        64 * mib,
+    );
+    assert_eq!(s3_plan.chunk_bytes, 32 * mib);
+    assert_eq!(s3_plan.configured_chunk_concurrency, 32);
+    assert_eq!(s3_plan.effective_chunk_concurrency, 2);
+    assert_eq!(s3_plan.concurrency_flag, Some("--s3-upload-concurrency"));
+    assert!(s3_plan.estimated_bytes_per_file <= 64 * mib);
+}
+
+#[test]
+fn uploader_budget_plan_defaults_and_over_budget_configs() {
+    let mib = 1024 * 1024u64;
+    let large_file = 2 * 1024 * mib;
+    let default_settings = upload_settings("pikpak", Path::new("rclone"));
+    assert_eq!(default_settings.rclone_pikpak_upload_concurrency, 4);
+    assert_eq!(default_settings.rclone_pikpak_chunk_size, "32Mi");
+    let cmd = budget_plan_command(&default_settings, "pikpak");
+
+    let at_64 = plan_copy_budget(
+        &cmd,
+        Some("pikpak"),
+        &HashMap::new(),
+        1,
+        large_file,
+        64 * mib,
+    );
+    assert_eq!(at_64.configured_chunk_concurrency, 4);
+    assert_eq!(at_64.effective_chunk_concurrency, 2);
+    assert_eq!(at_64.estimated_bytes_per_file, 64 * mib);
+    assert!(at_64.downgraded);
+    assert!(at_64.adjustment_message().is_some());
+
+    for budget_mib in [256u64, 512] {
+        let plan = plan_copy_budget(
+            &cmd,
+            Some("pikpak"),
+            &HashMap::new(),
+            1,
+            large_file,
+            budget_mib * mib,
+        );
+        assert_eq!(plan.effective_chunk_concurrency, 4);
+        assert!(
+            !plan.downgraded,
+            "default concurrency fits {budget_mib} MiB"
+        );
+        assert_eq!(plan.estimated_bytes_per_file, 128 * mib);
+        assert!(plan.estimated_bytes_per_file <= budget_mib * mib);
+        assert!(plan.adjustment_message().is_none());
+    }
+
+    // A single PikPak chunk larger than the whole budget cannot be satisfied:
+    // pin both file transfers and chunk concurrency to one and warn.
+    let mut oversized_settings = upload_settings("pikpak", Path::new("rclone"));
+    oversized_settings.rclone_pikpak_upload_concurrency = 32;
+    oversized_settings.rclone_pikpak_chunk_size = "128Mi".to_owned();
+    oversized_settings.rclone_transfers = 4;
+    let oversized_cmd = budget_plan_command(&oversized_settings, "pikpak");
+    let oversized = plan_copy_budget(
+        &oversized_cmd,
+        Some("pikpak"),
+        &HashMap::new(),
+        3,
+        large_file,
+        64 * mib,
+    );
+    assert_eq!(oversized.chunk_bytes, 128 * mib);
+    assert!(oversized.chunk_exceeds_budget);
+    assert!(oversized.over_budget);
+    assert_eq!(oversized.configured_chunk_concurrency, 32);
+    assert_eq!(oversized.effective_chunk_concurrency, 1);
+    assert_eq!(oversized.transfers, 1);
+    assert_eq!(oversized.bytes_per_file, 64 * mib);
+    assert_eq!(oversized.estimated_bytes_per_file, 128 * mib);
+    let message = oversized.adjustment_message().expect("over-budget warning");
+    assert!(message.contains("配置超出内存预算"), "message={message}");
+    assert!(message.contains("预算 64 MiB"), "message={message}");
+    assert!(message.contains("分块 128 MiB"), "message={message}");
+    assert!(
+        message.contains("配置分块并发 32 → 生效 1"),
+        "message={message}"
+    );
+    assert!(
+        message.contains("--pikpak-upload-concurrency=1"),
+        "message={message}"
+    );
+    assert!(
+        message.contains("--transfers 限制为 1"),
+        "message={message}"
+    );
+
+    // Drive has no per-file chunk concurrency flag; its chunk size is charged
+    // through --transfers, which the budget caps per granted file.
+    let mut drive_settings = upload_settings("gdrive", Path::new("rclone"));
+    drive_settings.rclone_drive_chunk_size = "64Mi".to_owned();
+    drive_settings.rclone_transfers = 8;
+    let drive_cmd = budget_plan_command(&drive_settings, "drive");
+    let drive = plan_copy_budget(
+        &drive_cmd,
+        Some("drive"),
+        &HashMap::new(),
+        8,
+        large_file,
+        64 * mib,
+    );
+    assert_eq!(drive.chunk_bytes, 64 * mib);
+    assert_eq!(drive.configured_chunk_concurrency, 1);
+    assert_eq!(drive.effective_chunk_concurrency, 1);
+    assert_eq!(drive.estimated_bytes_per_file, 64 * mib);
+    assert_eq!(drive.transfers, 8);
+    assert!(!drive.over_budget);
+    assert!(!drive.downgraded);
+    assert_eq!(drive.concurrency_flag, None);
+    assert!(drive.adjustment_message().is_none());
+
+    drive_settings.rclone_drive_chunk_size = "128Mi".to_owned();
+    let oversized_drive_cmd = budget_plan_command(&drive_settings, "drive");
+    let oversized_drive = plan_copy_budget(
+        &oversized_drive_cmd,
+        Some("drive"),
+        &HashMap::new(),
+        8,
+        large_file,
+        64 * mib,
+    );
+    assert!(oversized_drive.chunk_exceeds_budget);
+    assert!(oversized_drive.over_budget);
+    assert_eq!(oversized_drive.effective_chunk_concurrency, 1);
+    assert_eq!(oversized_drive.transfers, 1);
+    assert_eq!(oversized_drive.bytes_per_file, 64 * mib);
+    let drive_message = oversized_drive
+        .adjustment_message()
+        .expect("drive over-budget warning");
+    assert!(
+        drive_message.contains("配置超出内存预算"),
+        "message={drive_message}"
+    );
+    assert!(
+        drive_message.contains("--transfers 限制为 1"),
+        "message={drive_message}"
+    );
+}
+
+#[tokio::test]
+async fn uploader_mock_applies_budget_chunk_concurrency_without_deadlock() {
+    let mib = 1024 * 1024u64;
+    let root = temp_dir("ul-budget-high");
+    let script = write_mock_rclone(&root);
+    let state = rclone_state(&root);
+    let downloads = root.join("downloads");
+    std::fs::create_dir_all(&downloads).unwrap();
+    let file1 = downloads.join("High [vh1].mp4");
+    let file2 = downloads.join("High [vh2].mp4");
+    let payload = mp4_payload(0xac);
+    std::fs::write(&file1, &payload).unwrap();
+    std::fs::write(&file2, &payload).unwrap();
+    let mut settings = upload_settings("pikpak", &script);
+    settings.rclone_pikpak_upload_concurrency = 32;
+    settings.rclone_pikpak_chunk_size = "32Mi".to_owned();
+    settings.rclone_transfers = 4;
+    let entries = vec![
+        ("vh1".to_owned(), file1.clone()),
+        ("vh2".to_owned(), file2.clone()),
+    ];
+    for (budget_mib, expected_concurrency, expected_flag) in
+        [(64u64, 2usize, "2"), (256, 8, "8"), (512, 16, "16")]
+    {
+        let _ = std::fs::remove_file(state.join("commands.log"));
+        let cache = UploadSessionCache::with_cancel_event(None);
+        cache.set_budget(UploadBudget::new(4, budget_mib * mib));
+        let options = UploadBatchOptions {
+            session_cache: Some(cache.clone()),
+            ..UploadBatchOptions::default()
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(30),
+            upload_file_batch(&downloads, "alice", &entries, &settings, None, &options),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("upload under {budget_mib} MiB budget deadlocked"));
+        assert!(
+            result.error.is_empty(),
+            "budget={budget_mib} error={}",
+            result.error
+        );
+        assert_eq!(result.uploaded_viewkeys.len(), 2);
+        let copy_line = last_recorded_copy_command(&state);
+        assert_eq!(
+            last_recorded_flag(&copy_line, "--pikpak-upload-concurrency").as_deref(),
+            Some(expected_flag),
+            "budget={budget_mib} line={copy_line}"
+        );
+        assert_eq!(
+            last_recorded_flag(&copy_line, "--transfers").as_deref(),
+            Some("1"),
+            "budget={budget_mib} line={copy_line}"
+        );
+        assert_eq!(
+            count_recorded_flag(&copy_line, "--pikpak-upload-concurrency"),
+            2,
+            "downgraded command must override the configured flag; line={copy_line}"
+        );
+        assert!(
+            expected_concurrency as u64 * 32 * mib <= budget_mib * mib,
+            "effective concurrency must fit the budget"
+        );
+        // A second upload on the same cache proves the single-file guard was
+        // released and the next reservation does not deadlock.
+        let follow_up = tokio::time::timeout(
+            Duration::from_secs(30),
+            upload_file_batch(
+                &downloads,
+                "alice",
+                &[("vh1".to_owned(), file1.clone())],
+                &settings,
+                None,
+                &options,
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("follow-up upload under {budget_mib} MiB deadlocked"));
+        assert!(
+            follow_up.error.is_empty(),
+            "budget={budget_mib} follow-up error={}",
+            follow_up.error
+        );
+        assert_eq!(follow_up.uploaded_viewkeys, vec!["vh1".to_owned()]);
+    }
+}
+
+#[tokio::test]
+async fn uploader_mock_over_budget_chunk_pins_single_transfer() {
+    let mib = 1024 * 1024u64;
+    let root = temp_dir("ul-budget-over");
+    let script = write_mock_rclone(&root);
+    let state = rclone_state(&root);
+    let downloads = root.join("downloads");
+    std::fs::create_dir_all(&downloads).unwrap();
+    let file1 = downloads.join("Over [vo1].mp4");
+    let file2 = downloads.join("Over [vo2].mp4");
+    let payload = mp4_payload(0xad);
+    std::fs::write(&file1, &payload).unwrap();
+    std::fs::write(&file2, &payload).unwrap();
+    let mut settings = upload_settings("pikpak", &script);
+    settings.rclone_pikpak_upload_concurrency = 32;
+    settings.rclone_pikpak_chunk_size = "128Mi".to_owned();
+    settings.rclone_transfers = 4;
+    let cache = UploadSessionCache::with_cancel_event(None);
+    cache.set_budget(UploadBudget::new(4, 64 * mib));
+    let options = UploadBatchOptions {
+        session_cache: Some(cache.clone()),
+        ..UploadBatchOptions::default()
+    };
+    let result = tokio::time::timeout(
+        Duration::from_secs(30),
+        upload_file_batch(
+            &downloads,
+            "alice",
+            &[
+                ("vo1".to_owned(), file1.clone()),
+                ("vo2".to_owned(), file2.clone()),
+            ],
+            &settings,
+            None,
+            &options,
+        ),
+    )
+    .await
+    .expect("over-budget upload must not deadlock");
+    assert!(result.error.is_empty(), "error={}", result.error);
+    assert_eq!(result.uploaded_viewkeys.len(), 2);
+    let copy_line = last_recorded_copy_command(&state);
+    assert_eq!(
+        last_recorded_flag(&copy_line, "--pikpak-upload-concurrency").as_deref(),
+        Some("1"),
+        "line={copy_line}"
+    );
+    assert_eq!(
+        last_recorded_flag(&copy_line, "--transfers").as_deref(),
+        Some("1"),
+        "line={copy_line}"
+    );
+    assert_eq!(
+        last_recorded_flag(&copy_line, "--pikpak-chunk-size").as_deref(),
+        Some("128Mi"),
+        "line={copy_line}"
+    );
+    // The guard must be released after the over-budget copy; a reservation
+    // whose weight is above the budget still resolves instead of hanging.
+    let budget = cache.budget().expect("budget installed");
+    let guard = tokio::time::timeout(
+        Duration::from_secs(2),
+        budget.reserve(1, 128 * mib, None, None),
+    )
+    .await
+    .expect("budget guard was not released")
+    .expect("reserve");
+    assert_eq!(guard.granted(), 1);
+    drop(guard);
+}
+
+#[tokio::test]
+async fn uploader_mock_default_pikpak_config_scales_with_budget() {
+    let mib = 1024 * 1024u64;
+    let root = temp_dir("ul-budget-default");
+    let script = write_mock_rclone(&root);
+    let state = rclone_state(&root);
+    let downloads = root.join("downloads");
+    std::fs::create_dir_all(&downloads).unwrap();
+    let mut entries = Vec::new();
+    for index in 0..3 {
+        let path = downloads.join(format!("Default {index} [vd{index}].mp4"));
+        std::fs::write(&path, mp4_payload(0xae)).unwrap();
+        entries.push((format!("vd{index}"), path));
+    }
+    let mut settings = upload_settings("pikpak", &script);
+    assert_eq!(settings.rclone_pikpak_upload_concurrency, 4);
+    assert_eq!(settings.rclone_pikpak_chunk_size, "32Mi");
+    settings.rclone_transfers = 4;
+    for (budget_mib, expected_concurrency, expected_transfers) in
+        [(64u64, "2", "1"), (256, "4", "2"), (512, "4", "3")]
+    {
+        let _ = std::fs::remove_file(state.join("commands.log"));
+        let cache = UploadSessionCache::with_cancel_event(None);
+        cache.set_budget(UploadBudget::new(4, budget_mib * mib));
+        let options = UploadBatchOptions {
+            session_cache: Some(cache),
+            ..UploadBatchOptions::default()
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(30),
+            upload_file_batch(&downloads, "alice", &entries, &settings, None, &options),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("default upload under {budget_mib} MiB deadlocked"));
+        assert!(
+            result.error.is_empty(),
+            "budget={budget_mib} error={}",
+            result.error
+        );
+        assert_eq!(result.uploaded_viewkeys.len(), 3);
+        let copy_line = last_recorded_copy_command(&state);
+        assert_eq!(
+            last_recorded_flag(&copy_line, "--pikpak-upload-concurrency").as_deref(),
+            Some(expected_concurrency),
+            "budget={budget_mib} line={copy_line}"
+        );
+        assert_eq!(
+            last_recorded_flag(&copy_line, "--transfers").as_deref(),
+            Some(expected_transfers),
+            "budget={budget_mib} line={copy_line}"
+        );
+        let expected_occurrences = if expected_concurrency == "4" { 1 } else { 2 };
+        assert_eq!(
+            count_recorded_flag(&copy_line, "--pikpak-upload-concurrency"),
+            expected_occurrences,
+            "budget={budget_mib} line={copy_line}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn uploader_mock_drive_transfers_are_capped_by_budget() {
+    let mib = 1024 * 1024u64;
+    let root = temp_dir("ul-budget-drive");
+    let script = write_mock_rclone(&root);
+    let state = rclone_state(&root);
+    let downloads = root.join("downloads");
+    std::fs::create_dir_all(&downloads).unwrap();
+    let mut entries = Vec::new();
+    for index in 0..4 {
+        let path = downloads.join(format!("Drive {index} [vg{index}].mp4"));
+        std::fs::write(&path, mp4_payload(0xaf)).unwrap();
+        entries.push((format!("vg{index}"), path));
+    }
+    let mut settings = upload_settings("gdrive", &script);
+    settings.rclone_drive_chunk_size = "64Mi".to_owned();
+    settings.rclone_transfers = 8;
+    for (budget_mib, expected_transfers) in [(64u64, "1"), (256, "4")] {
+        let _ = std::fs::remove_file(state.join("commands.log"));
+        let cache = UploadSessionCache::with_cancel_event(None);
+        cache.set_budget(UploadBudget::new(8, budget_mib * mib));
+        let options = UploadBatchOptions {
+            session_cache: Some(cache),
+            ..UploadBatchOptions::default()
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(30),
+            upload_file_batch(&downloads, "alice", &entries, &settings, None, &options),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("drive upload under {budget_mib} MiB deadlocked"));
+        assert!(
+            result.error.is_empty(),
+            "budget={budget_mib} error={}",
+            result.error
+        );
+        assert_eq!(result.uploaded_viewkeys.len(), 4);
+        let copy_line = last_recorded_copy_command(&state);
+        assert_eq!(
+            last_recorded_flag(&copy_line, "--drive-chunk-size").as_deref(),
+            Some("64Mi"),
+            "line={copy_line}"
+        );
+        assert_eq!(
+            last_recorded_flag(&copy_line, "--transfers").as_deref(),
+            Some(expected_transfers),
+            "budget={budget_mib} line={copy_line}"
+        );
+        assert_eq!(
+            last_recorded_flag(&copy_line, "--pikpak-upload-concurrency"),
+            None,
+            "line={copy_line}"
+        );
+    }
 }

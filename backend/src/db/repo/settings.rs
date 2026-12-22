@@ -5,8 +5,8 @@ use rand::Rng;
 use rusqlite::Connection;
 use serde_json::{Map, Value};
 
-use super::{Repository, json_str_or_empty, json_truthy, python_str_value, utc_now_iso};
-use crate::config::{RuntimeSettings, parse_hhmm};
+use super::{Repository, json_truthy, python_str_value, utc_now_iso};
+use crate::config::RuntimeSettings;
 use crate::db::pool::{Row, execute_sql, query_opt};
 
 fn default_settings(rclone_bin: &str) -> RuntimeSettings {
@@ -16,57 +16,48 @@ fn default_settings(rclone_bin: &str) -> RuntimeSettings {
     }
 }
 
-fn python_float(value: &Value) -> Option<f64> {
-    match value {
-        Value::Number(number) => number.as_f64(),
-        Value::String(text) => text.trim().parse::<f64>().ok(),
-        Value::Bool(value) => Some(if *value { 1.0 } else { 0.0 }),
-        _ => None,
-    }
+/// Result of loading the persisted runtime settings row.
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
+pub enum SettingsLoadState {
+    /// No row exists yet (fresh installation); defaults may be used.
+    Missing,
+    /// The row decoded and validated successfully.
+    Valid(RuntimeSettings),
+    /// The row exists but cannot be decoded. `raw` keeps the original value so
+    /// callers can repair it through a patch without replacing unrelated fields.
+    Corrupted { raw: Value, error: String },
 }
 
-fn decode_settings_row(row: Option<&Row>, rclone_bin: &str) -> Option<RuntimeSettings> {
-    let row = row?;
-    let raw = row.get("value_json").and_then(Value::as_str).unwrap_or("");
-    let parsed: Value = serde_json::from_str(raw).ok()?;
-    let Value::Object(mut data) = parsed else {
-        return None;
+fn decode_settings_row(row: Option<&Row>, rclone_bin: &str) -> SettingsLoadState {
+    let Some(row) = row else {
+        return SettingsLoadState::Missing;
     };
+    let raw = row.get("value_json").and_then(Value::as_str).unwrap_or("");
+    let parsed: Value = match serde_json::from_str(raw) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return SettingsLoadState::Corrupted {
+                raw: Value::String(raw.to_owned()),
+                error: format!("配置 JSON 解析失败: {error}"),
+            };
+        }
+    };
+    let Value::Object(mut data) = parsed.clone() else {
+        return SettingsLoadState::Corrupted {
+            raw: parsed,
+            error: "配置必须是 JSON 对象".to_owned(),
+        };
+    };
+    RuntimeSettings::normalize_legacy_object(&mut data);
     data.insert(
         "rclone_bin".to_owned(),
         Value::String(rclone_bin.to_owned()),
     );
-    if data.contains_key("schedule_time") {
-        let raw_time = data
-            .get("schedule_time")
-            .map(json_str_or_empty)
-            .unwrap_or_default();
-        if parse_hhmm(&raw_time).is_none() {
-            data.insert("schedule_enabled".to_owned(), Value::Bool(false));
-            data.insert("schedule_time".to_owned(), Value::String(String::new()));
-        }
+    match RuntimeSettings::from_json_value(&Value::Object(data)) {
+        Ok(settings) => SettingsLoadState::Valid(settings),
+        Err(error) => SettingsLoadState::Corrupted { raw: parsed, error },
     }
-    if data.contains_key("page_delay_min")
-        && data.contains_key("page_delay_max")
-        && let (Some(min), Some(max)) = (
-            data.get("page_delay_min").and_then(python_float),
-            data.get("page_delay_max").and_then(python_float),
-        )
-        && min > max
-    {
-        data.insert("page_delay_min".to_owned(), Value::from(max));
-    }
-    if data.contains_key("retry_delay_base")
-        && data.contains_key("retry_delay_max")
-        && let (Some(base), Some(max)) = (
-            data.get("retry_delay_base").and_then(python_float),
-            data.get("retry_delay_max").and_then(python_float),
-        )
-        && base > max
-    {
-        data.insert("retry_delay_base".to_owned(), Value::from(max));
-    }
-    RuntimeSettings::from_json_value(&Value::Object(data)).ok()
 }
 
 fn settings_payload_json(settings: &RuntimeSettings) -> String {
@@ -77,15 +68,13 @@ fn settings_payload_json(settings: &RuntimeSettings) -> String {
     serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_owned())
 }
 
-fn load_settings_in(conn: &Connection, rclone_bin: &str) -> RuntimeSettings {
+fn load_settings_in(conn: &Connection, rclone_bin: &str) -> anyhow::Result<SettingsLoadState> {
     let row = query_opt(
         conn,
         "SELECT value_json FROM settings WHERE key = ?",
         ("runtime",),
-    )
-    .ok()
-    .flatten();
-    decode_settings_row(row.as_ref(), rclone_bin).unwrap_or_else(|| default_settings(rclone_bin))
+    )?;
+    Ok(decode_settings_row(row.as_ref(), rclone_bin))
 }
 
 fn save_runtime_settings_in(conn: &Connection, settings: &RuntimeSettings) -> anyhow::Result<()> {
@@ -153,10 +142,14 @@ impl Repository {
                 ("runtime",),
             )
             .await?;
-        match decode_settings_row(row.as_ref(), &self.rclone_bin) {
-            Some(settings) => Ok(self.remember_settings(settings)),
-            None => Ok(default_settings(&self.rclone_bin)),
-        }
+        let settings = match decode_settings_row(row.as_ref(), &self.rclone_bin) {
+            SettingsLoadState::Missing => default_settings(&self.rclone_bin),
+            SettingsLoadState::Valid(settings) => settings,
+            SettingsLoadState::Corrupted { raw, .. } => {
+                RuntimeSettings::salvage_from_raw(&raw, &self.rclone_bin)
+            }
+        };
+        Ok(self.remember_settings(settings))
     }
 
     pub async fn save_settings(
@@ -195,10 +188,35 @@ impl Repository {
             .db
             .with_write_tx_opts(
                 move |conn| -> anyhow::Result<(RuntimeSettings, RuntimeSettings)> {
-                    let current = load_settings_in(conn, &rclone_bin);
-                    let updated = current.merge_update(&patch).map_err(anyhow::Error::msg)?;
-                    save_runtime_settings_in(conn, &updated)?;
-                    Ok((current, updated))
+                    match load_settings_in(conn, &rclone_bin)? {
+                        SettingsLoadState::Missing => {
+                            let current = default_settings(&rclone_bin);
+                            let updated =
+                                current.merge_update(&patch).map_err(anyhow::Error::msg)?;
+                            save_runtime_settings_in(conn, &updated)?;
+                            Ok((current, updated))
+                        }
+                        SettingsLoadState::Valid(current) => {
+                            let updated =
+                                current.merge_update(&patch).map_err(anyhow::Error::msg)?;
+                            save_runtime_settings_in(conn, &updated)?;
+                            Ok((current, updated))
+                        }
+                        SettingsLoadState::Corrupted { raw, error } => {
+                            let updated = RuntimeSettings::merge_update_from_raw(
+                                &raw, &patch, &rclone_bin,
+                            )
+                            .map_err(|merge_error| {
+                                anyhow!(
+                                    "配置数据损坏，无法应用更新: {merge_error}（当前配置错误: {error}）"
+                                )
+                            })?;
+                            save_runtime_settings_in(conn, &updated)?;
+                            let current =
+                                RuntimeSettings::salvage_from_raw(&raw, &rclone_bin);
+                            Ok((current, updated))
+                        }
+                    }
                 },
                 false,
                 false,
@@ -228,7 +246,15 @@ impl Repository {
             .db
             .with_write_tx_opts(
                 move |conn| -> anyhow::Result<Outcome> {
-                    let current = load_settings_in(conn, &rclone_bin);
+                    let current = match load_settings_in(conn, &rclone_bin)? {
+                        SettingsLoadState::Missing => default_settings(&rclone_bin),
+                        SettingsLoadState::Valid(current) => current,
+                        SettingsLoadState::Corrupted { error, .. } => {
+                            return Err(anyhow!(
+                                "配置数据损坏，已拒绝写入 Cookie 以免覆盖原设置: {error}"
+                            ));
+                        }
+                    };
                     let username_key = format!("{prefix}_logged_in_username");
                     let mismatch_cookie = cookie_field(&current, &prefix, "cookie").unwrap_or("")
                         != cookie_field(&original, &prefix, "cookie").unwrap_or("");
@@ -283,7 +309,15 @@ impl Repository {
             .db
             .with_write_tx_opts(
                 move |conn| -> anyhow::Result<Option<(RuntimeSettings, RuntimeSettings)>> {
-                    let current = load_settings_in(conn, &rclone_bin);
+                    let current = match load_settings_in(conn, &rclone_bin)? {
+                        SettingsLoadState::Missing => default_settings(&rclone_bin),
+                        SettingsLoadState::Valid(current) => current,
+                        SettingsLoadState::Corrupted { error, .. } => {
+                            return Err(anyhow!(
+                                "配置数据损坏，已拒绝写入 Cookie 以免覆盖原设置: {error}"
+                            ));
+                        }
+                    };
                     let current_cookie = cookie_field(&current, &prefix, "cookie").unwrap_or("");
                     let original_cookie = cookie_field(&original, &prefix, "cookie").unwrap_or("");
                     let username_mismatch = cookie_field(&current, &prefix, "username")

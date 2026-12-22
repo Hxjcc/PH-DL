@@ -461,6 +461,7 @@ impl Database {
         let conns = self.connections()?;
         let writer = conns.writer.clone();
         let mut guard: OwnedMutexGuard<Connection> = writer.lock_owned().await;
+        let db = self.clone();
         let outcome = tokio::task::spawn_blocking(move || -> anyhow::Result<T> {
             let behavior = if deferred {
                 TransactionBehavior::Deferred
@@ -471,12 +472,15 @@ impl Database {
             let conn: &Connection = &tx;
             let value = f(conn)?;
             tx.commit()?;
+            // Bump the cache version while the writer connection lock is still
+            // held, after COMMIT succeeded. If the awaiting task is cancelled
+            // here, the blocking closure still finishes and invalidates caches.
+            if touches_video_meta {
+                db.bump_video_meta_version();
+            }
             Ok(value)
         })
         .await;
-        if touches_video_meta {
-            self.bump_video_meta_version();
-        }
         flatten_blocking(outcome)
     }
 
@@ -616,18 +620,18 @@ impl Database {
         let writer = conns.writer.clone();
         let guard = writer.lock_owned().await;
         let sql = sql.to_owned();
+        let db = self.clone();
         let outcome = tokio::task::spawn_blocking(move || -> anyhow::Result<(usize, i64)> {
             let conn: &Connection = &guard;
-            execute_sql(conn, &sql, params)
+            let (rowcount, last_id) = execute_sql(conn, &sql, params)?;
+            // Only invalidate after the statement succeeded and changed rows,
+            // before the writer lock is released (cancellation-safe).
+            if should_bump && rowcount != 0 {
+                db.bump_video_meta_version();
+            }
+            Ok((rowcount, last_id))
         })
         .await;
-        let mut changed = true;
-        if let Ok(Ok((rowcount, _))) = &outcome {
-            changed = *rowcount != 0;
-        }
-        if should_bump && changed {
-            self.bump_video_meta_version();
-        }
         let (rowcount, last_id) = flatten_blocking(outcome)?;
         Ok(if return_rowcount {
             rowcount as i64
@@ -651,14 +655,19 @@ impl Database {
         let writer = conns.writer.clone();
         let guard = writer.lock_owned().await;
         let sql = sql.to_owned();
+        let db = self.clone();
         let outcome = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<Row>> {
             let conn: &Connection = &guard;
-            query_opt(conn, &sql, params)
+            let row = query_opt(conn, &sql, params)?;
+            // Keep the historical invalidation condition (any successful
+            // statement mentioning videos/targets) but bump while still
+            // holding the writer lock so cancellation cannot lose it.
+            if touches_meta {
+                db.bump_video_meta_version();
+            }
+            Ok(row)
         })
         .await;
-        if touches_meta {
-            self.bump_video_meta_version();
-        }
         flatten_blocking(outcome)
     }
 

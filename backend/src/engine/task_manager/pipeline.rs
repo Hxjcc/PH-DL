@@ -22,13 +22,15 @@ use crate::engine::disk_scheduler::{
 use crate::parsers::client::{CancelFlag, TaskHttpContext};
 use crate::parsers::pornhub::video::{
     DetailFetchOptions, VideoDetail, extract_viewkey_from_url, fetch_single_video_detail,
+    matches_keywords,
 };
 use crate::services::downloader::{
     DownloadDiskBudget, Mp4DownloadOptions, download_mp4_with_resume, remove_download_checkpoint,
 };
 use crate::services::file_ops::{delete_verified_source, file_snapshot};
 use crate::services::filename::{
-    format_remote_video_filename, is_within_directory, normalized_quality,
+    format_remote_video_filename, is_within_directory, normalize_remote_path_key,
+    normalized_quality,
 };
 use crate::services::hls::{
     HLS_JOB_BUFFER_BYTES, HlsDownloadOptions, HlsMemoryBudget, download_hls_to_mp4, is_hls_url,
@@ -36,15 +38,16 @@ use crate::services::hls::{
 use crate::services::uploader::{
     FileSnapshot, UploadBatchOptions, UploadBudget, UploadProgressCallback, UploadSessionCache,
     UploadVerifiedCallback, build_remote_dir, detect_available_memory_bytes,
-    parse_upload_buffer_budget_override, resolve_upload_buffer_budget, upload_file_batch,
+    parse_upload_buffer_budget_override, resolve_upload_buffer_budget, resolve_upload_remote_rel,
+    upload_file_batch,
 };
 
-use super::TaskManager;
 use super::helpers::{
     LocalFileError, PendingParseSpec, existing_local_file, expected_file_size, item_site, json_i64,
     json_str, ledger_quality_satisfies_request, prune_empty_parents,
     resolve_download_and_temp_dirs, target_folder_name, uploaded_ledger_satisfies_request,
 };
+use super::{RcloneChainPreparation, TaskManager};
 
 pub type OnDetailParsedCallback =
     Arc<dyn Fn(VideoDetail) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
@@ -92,9 +95,53 @@ struct PipelineShared {
     configured_remote_chain: Vec<String>,
     known_display_names: HashMap<String, String>,
     item_display_names: Mutex<HashMap<i64, String>>,
+    /// Item IDs whose detail page was parsed (and keyword-filtered) in this run.
+    detail_parsed_items: Mutex<HashSet<i64>>,
     uploaded_by_uploader: Mutex<HashMap<String, i64>>,
     failed_urls_by_uploader: Mutex<HashMap<String, Vec<String>>>,
     refresh_lock: tokio::sync::Mutex<Option<Instant>>,
+}
+
+/// Placeholder titles carry no usable title for keyword filtering: the viewkey
+/// fallback used for queued manual links, full URLs, and parser "unknown
+/// title" fallbacks must all be treated as missing.
+fn is_placeholder_video_title(title: &str, viewkey: &str, page_url: &str) -> bool {
+    let title = title.trim();
+    if title.is_empty() {
+        return true;
+    }
+    let lower = title.to_lowercase();
+    if lower.contains("://") || lower.contains("view_video.php") {
+        return true;
+    }
+    if title.starts_with("未知标题") {
+        return true;
+    }
+    if !viewkey.is_empty() && title.eq_ignore_ascii_case(viewkey) {
+        return true;
+    }
+    !page_url.is_empty() && title == page_url.trim()
+}
+
+/// Resolve the most trustworthy title available before any local-file reuse:
+/// the job item title wins when it is not a placeholder, then the ledger title.
+fn reliable_item_title(
+    item: &Map<String, Value>,
+    ledger: Option<&Map<String, Value>>,
+    viewkey: &str,
+    page_url: &str,
+) -> Option<String> {
+    let item_title = json_str(item, "title");
+    if !is_placeholder_video_title(item_title, viewkey, page_url) {
+        return Some(item_title.trim().to_owned());
+    }
+    if let Some(row) = ledger {
+        let ledger_title = json_str(row, "title");
+        if !is_placeholder_video_title(ledger_title, viewkey, page_url) {
+            return Some(ledger_title.trim().to_owned());
+        }
+    }
+    None
 }
 
 impl PipelineShared {
@@ -156,6 +203,52 @@ impl PipelineShared {
         self.options.preferred_qualities.clone()
     }
 
+    fn keywords_active(&self) -> bool {
+        self.options
+            .include_keywords
+            .as_ref()
+            .is_some_and(|set| !set.is_empty())
+            || self
+                .options
+                .exclude_keywords
+                .as_ref()
+                .is_some_and(|set| !set.is_empty())
+    }
+
+    fn keyword_filter_reason(&self, title: &str) -> Option<String> {
+        matches_keywords(
+            title,
+            self.options.include_keywords.as_ref(),
+            self.options.exclude_keywords.as_ref(),
+        )
+    }
+
+    /// Mark an item skipped because its reliable title matched the keyword
+    /// filter. The local file and ledger row are deliberately left untouched
+    /// and nothing is queued for upload.
+    async fn skip_item_for_keyword_filter(&self, item_id: i64, title: &str, reason: &str) {
+        self.mgr.events().emit_log(
+            "INFO",
+            &format!(
+                "{title}: 命中关键词筛选，跳过本地复用与上传（{reason}），已保留本地文件与账本"
+            ),
+            Some(self.job_id),
+        );
+        let patch = Map::from_iter([
+            ("status".to_owned(), json!("skipped")),
+            ("error_message".to_owned(), json!(reason)),
+        ]);
+        let updated = self
+            .mgr
+            .repo()
+            .update_job_item(item_id, &patch)
+            .await
+            .ok()
+            .flatten();
+        self.emit_item_updated(updated);
+        self.refresh_job_progress(false).await;
+    }
+
     fn emit_item_updated(&self, item: Option<Map<String, Value>>) {
         if let Some(item) = item
             && !self.cancel.is_cancelled()
@@ -199,17 +292,33 @@ impl PipelineShared {
         } else {
             "上传已取消，保留本地文件"
         };
+        let (level, label) = if halted {
+            ("WARNING", "上传暂停")
+        } else {
+            ("INFO", "上传已取消")
+        };
+        self.mark_entries_with_reason(entries, reason, level, label)
+            .await;
+    }
+
+    /// Mark upload entries as cancelled/failed with a custom reason while
+    /// leaving their local files and pending-upload ledger rows intact.
+    async fn mark_entries_with_reason(
+        &self,
+        entries: &[UploadQueuedItem],
+        reason: &str,
+        level: &str,
+        label: &str,
+    ) {
+        if entries.is_empty() {
+            return;
+        }
         let ids: Vec<i64> = entries.iter().map(|e| e.item_id).collect();
         let _ = self
             .mgr
             .repo()
             .cancel_job_uploads(self.job_id, &ids, reason)
             .await;
-        let (level, label) = if halted {
-            ("WARNING", "上传暂停")
-        } else {
-            ("INFO", "上传已取消")
-        };
         for entry in entries {
             self.mgr.events().clear_item_progress(entry.item_id);
             let name = entry
@@ -223,6 +332,45 @@ impl PipelineShared {
                 Some(self.job_id),
             );
         }
+    }
+
+    /// Whole-chain cooldown handling for a chunk that has not attempted any
+    /// remote yet. No `rclone copy` is issued: every entry is preserved as a
+    /// pending upload and the job is parked with a clear halt reason without
+    /// cancelling the still-running downloads.
+    async fn skip_chunk_for_remote_cooldown(
+        &self,
+        chunk: &[UploadQueuedItem],
+        prep: &RcloneChainPreparation,
+    ) {
+        if chunk.is_empty() {
+            return;
+        }
+        if self.cancel.is_cancelled() {
+            self.mark_entries_cancelled(chunk).await;
+        } else {
+            let message = prep.all_cooled_down_message();
+            if self.mgr.current_halt_reason().is_empty() {
+                self.mgr.set_current_halt_reason(message.clone());
+            }
+            self.mgr.events().emit_log(
+                "WARNING",
+                &format!(
+                    "[上传暂停] 网盘链（{}）全部处于限额冷却中，最早解封时间：{}；已跳过 {} 个视频，本地文件保留为待补传状态",
+                    prep.chain_label(),
+                    prep.recovery_hint(),
+                    chunk.len()
+                ),
+                Some(self.job_id),
+            );
+            self.mark_entries_with_reason(chunk, &message, "WARNING", "上传暂停")
+                .await;
+        }
+        let chunk_bytes: u64 = chunk.iter().map(|e| e.file_size).sum();
+        self.scheduler
+            .on_upload_discarded(chunk.len() as u32, chunk_bytes)
+            .await;
+        self.refresh_job_progress(false).await;
     }
 
     fn halt_for_all_remotes_exhausted(&self, remote_chain: &[String], fatal_limit: &str) {
@@ -327,6 +475,16 @@ impl PipelineShared {
         } else {
             self.mgr.effective_rclone_chain(&self.settings)
         };
+        // Distinguish "the whole chain was already cooling down when this
+        // chunk started" from "all remotes were exhausted by quota failures
+        // during this attempt". Only the latter halts/cancels the job; the
+        // former keeps local files as pending uploads and lets downloads run.
+        let chain_prep = self.mgr.prepare_rclone_chain_for_job(&self.settings);
+        if chain_prep.all_cooled_down {
+            self.skip_chunk_for_remote_cooldown(&chunk, &chain_prep)
+                .await;
+            return;
+        }
 
         let upload_active = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let commit_lock = Arc::new(tokio::sync::Mutex::new(()));
@@ -389,6 +547,11 @@ impl PipelineShared {
                     self.mgr
                         .pick_upload_remote(&self.settings, Some(&tried_remotes), true);
                 let Some(active_remote) = active_remote else {
+                    // A whole-chain cooldown that already existed when the
+                    // chunk started was handled before this loop. Reaching
+                    // this branch means every remote was exhausted by quota
+                    // failures during this attempt: keep the existing
+                    // hard-limit halt/cancel semantics.
                     let snapshot = self.mgr.get_remote_cooldowns_snapshot();
                     let fallback_reason = remote_chain
                         .iter()
@@ -413,6 +576,16 @@ impl PipelineShared {
                 let remote_target =
                     build_remote_dir(&effective_settings, &uploader_folder, &chunk_site)
                         .unwrap_or_else(|_| format!("{active_remote}:{uploader_folder}"));
+                self.reject_conflicting_uploads(
+                    &mut remaining_entries,
+                    &remote_target,
+                    &download_dir,
+                    &remote_names_map,
+                )
+                .await;
+                if remaining_entries.is_empty() {
+                    break;
+                }
                 let files_vec: Vec<(String, PathBuf)> = remaining_entries
                     .iter()
                     .map(|e| (e.viewkey.clone(), e.local_path.clone()))
@@ -838,6 +1011,133 @@ impl PipelineShared {
         }
     }
 
+    /// Reject upload entries whose planned remote path would collide with
+    /// another video in the same batch or with a different viewkey already
+    /// recorded in the ledger. Conflicting entries are marked failed and their
+    /// local files are preserved; nothing is uploaded or cleaned up for them.
+    async fn reject_conflicting_uploads(
+        &self,
+        entries: &mut Vec<UploadQueuedItem>,
+        remote_target: &str,
+        download_dir: &Path,
+        remote_names: &HashMap<String, String>,
+    ) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut planned: Vec<(String, String, String)> = Vec::new();
+        for entry in entries.iter() {
+            let local_rel = entry
+                .local_path
+                .strip_prefix(download_dir)
+                .map(|path| path.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| {
+                    entry
+                        .local_path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                });
+            let custom = remote_names.get(&entry.viewkey).map(String::as_str);
+            let remote_rel = resolve_upload_remote_rel(&local_rel, custom);
+            let full_path = format!("{remote_target}/{remote_rel}");
+            planned.push((
+                entry.viewkey.clone(),
+                full_path.clone(),
+                normalize_remote_path_key(&full_path),
+            ));
+        }
+        let mut conflicts: HashMap<String, String> = HashMap::new();
+        let mut by_key: HashMap<String, Vec<String>> = HashMap::new();
+        for (viewkey, _path, key) in &planned {
+            by_key.entry(key.clone()).or_default().push(viewkey.clone());
+        }
+        for (key, viewkeys) in &by_key {
+            let distinct: HashSet<&str> = viewkeys.iter().map(String::as_str).collect();
+            if distinct.len() > 1 {
+                let reason = format!(
+                    "远端路径冲突: 同一批次的不同视频映射到同一路径（{key}），已拒绝覆盖并保留本地文件"
+                );
+                for viewkey in viewkeys {
+                    conflicts
+                        .entry(viewkey.clone())
+                        .or_insert_with(|| reason.clone());
+                }
+            }
+        }
+        match self.mgr.repo().list_video_remote_paths().await {
+            Ok(existing) => {
+                let mut existing_by_key: HashMap<String, Vec<(String, String)>> = HashMap::new();
+                for (viewkey, remote_path) in existing {
+                    existing_by_key
+                        .entry(normalize_remote_path_key(&remote_path))
+                        .or_default()
+                        .push((viewkey, remote_path));
+                }
+                for (viewkey, _path, key) in &planned {
+                    if conflicts.contains_key(viewkey) {
+                        continue;
+                    }
+                    let Some(owners) = existing_by_key.get(key) else {
+                        continue;
+                    };
+                    let other = owners.iter().find(|(owner, _)| owner != viewkey).cloned();
+                    if let Some((owner, remote_path)) = other {
+                        conflicts.entry(viewkey.clone()).or_insert_with(|| {
+                            format!(
+                                "远端路径冲突: 与已上传视频 {owner} 的远端文件 {remote_path} 冲突，已拒绝覆盖并保留本地文件"
+                            )
+                        });
+                    }
+                }
+            }
+            Err(error) => {
+                let reason = format!("无法读取已有远端路径记录，已拒绝上传以避免覆盖（{error}）");
+                for (viewkey, _path, _key) in &planned {
+                    conflicts
+                        .entry(viewkey.clone())
+                        .or_insert_with(|| reason.clone());
+                }
+            }
+        }
+        if conflicts.is_empty() {
+            return;
+        }
+        for entry in entries.iter() {
+            let Some(reason) = conflicts.get(&entry.viewkey) else {
+                continue;
+            };
+            let mut fields = Map::new();
+            fields.insert("status".to_owned(), Value::String("failed".to_owned()));
+            fields.insert(
+                "error_message".to_owned(),
+                Value::String(format!("上传失败: {reason}")),
+            );
+            let it = self
+                .mgr
+                .repo()
+                .update_job_item(entry.item_id, &fields)
+                .await
+                .ok()
+                .flatten();
+            self.mgr.events().clear_item_progress(entry.item_id);
+            self.emit_item_updated(it);
+            self.record_failed_url(&entry.uploader_folder, &entry.page_url);
+            let fname = entry
+                .local_path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            self.mgr.events().emit_log(
+                "WARNING",
+                &format!("[上传冲突] {fname}: {reason}"),
+                Some(self.job_id),
+            );
+        }
+        entries.retain(|entry| !conflicts.contains_key(&entry.viewkey));
+        self.refresh_job_progress(false).await;
+    }
+
     async fn download_one(
         self: &Arc<Self>,
         item_id: i64,
@@ -966,6 +1266,15 @@ impl PipelineShared {
             self.emit_item_updated(it);
             return;
         }
+        // #06: keyword filtering must happen before any local reuse, upload or
+        // cleanup. Keep the pre-redownload ledger title as a fallback source so
+        // a redownload run still sees the last known reliable title.
+        let keyword_active = self.keywords_active();
+        let reliable_for_keywords = if keyword_active {
+            reliable_item_title(&item, ledger.as_ref(), &vkey, &page_url)
+        } else {
+            None
+        };
         if self.options.redownload {
             ledger = None;
         }
@@ -1046,6 +1355,15 @@ impl PipelineShared {
             return;
         }
 
+        if keyword_active
+            && let Some(title) = reliable_for_keywords.as_deref()
+            && let Some(reason) = self.keyword_filter_reason(title)
+        {
+            self.skip_item_for_keyword_filter(item_id, title, &reason)
+                .await;
+            return;
+        }
+
         // Check existing valid local file on disk
         let downloads_root = self.mgr.env().downloads_dir();
         let min_size = self.settings.min_file_size_bytes.max(0) as u64;
@@ -1086,6 +1404,20 @@ impl PipelineShared {
                         return;
                     }
                 }
+            }
+        }
+        if keyword_active && reliable_for_keywords.is_none() {
+            // No reliable title to verify the include/exclude rules. The fast
+            // reuse path is only allowed when this run already parsed the
+            // detail page (which applied the very same keyword filter) and the
+            // parser still ended up with a placeholder title.
+            let detail_parsed_this_run = self
+                .detail_parsed_items
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(&item_id);
+            if !detail_parsed_this_run {
+                local_file = None;
             }
         }
         if self.cancel.is_cancelled() {
@@ -1944,6 +2276,7 @@ impl PipelineShared {
         let temp_root = self.mgr.env().temp_dir();
         let downloads_root = self.mgr.env().downloads_dir();
         let min_size = self.settings.min_file_size_bytes.max(0) as u64;
+        let keyword_active = self.keywords_active();
 
         for &iid in ids {
             if self.cancel.is_cancelled() {
@@ -1965,6 +2298,17 @@ impl PipelineShared {
             let item_quality = row
                 .map(|r| normalized_quality(json_str(r, "quality")))
                 .unwrap_or_default();
+            let item_page_url = row
+                .map(|r| json_str(r, "page_url").trim().to_owned())
+                .unwrap_or_default();
+            let filter_page_url = if item_page_url.is_empty() {
+                active_parse_specs
+                    .get(&iid)
+                    .map(|s| s.page_url.clone())
+                    .unwrap_or_default()
+            } else {
+                item_page_url
+            };
 
             if let Some(r) = row
                 && uploaded_ledger_satisfies_request(ledger, requested.as_ref(), &item_quality)
@@ -2023,9 +2367,47 @@ impl PipelineShared {
                     })
                     .await;
                     if matches!(found, Ok(Ok(_))) {
-                        active_parse_specs.remove(&iid);
+                        // #06: only skip the detail fetch when the keyword
+                        // filter can be applied to a reliable title; otherwise
+                        // keep the parse spec so the detail page provides the
+                        // title and applies the same include/exclude rules.
+                        let reliable_title =
+                            row.and_then(|r| reliable_item_title(r, Some(l), vk, &filter_page_url));
+                        if !keyword_active || reliable_title.is_some() {
+                            active_parse_specs.remove(&iid);
+                        }
                     }
                 }
+            }
+            // A local/ledger file without any pending parse spec must still go
+            // through detail parsing when keywords are configured and no
+            // reliable title is available yet.
+            if keyword_active
+                && let Some(r) = row
+                && !active_parse_specs.contains_key(&iid)
+                && !filter_page_url.is_empty()
+                && reliable_item_title(r, ledger, vk, &filter_page_url).is_none()
+            {
+                let uploader = json_str(r, "uploader").to_owned();
+                let target_type = json_str(r, "target_type").to_owned();
+                active_parse_specs.insert(
+                    iid,
+                    PendingParseSpec {
+                        item_id: iid,
+                        page_url: filter_page_url.clone(),
+                        page_num: 0,
+                        item_num: 0,
+                        default_uploader: uploader.clone(),
+                        default_type: target_type.clone(),
+                        group_by_uploader: false,
+                        uploader_hint: if uploader.is_empty() {
+                            None
+                        } else {
+                            Some((uploader, target_type))
+                        },
+                        site: item_site(r),
+                    },
+                );
             }
             remaining_ids.push(iid);
         }
@@ -2072,6 +2454,7 @@ impl PipelineShared {
             uploader_hint: spec.uploader_hint.clone(),
             skip_dom: false,
             include_mp4_sources: false,
+            download_context: true,
             xh_preferred_codec: self.settings.xh_preferred_codec.clone(),
             page_num: spec.page_num,
             item_num: spec.item_num,
@@ -2223,6 +2606,10 @@ impl PipelineShared {
             .ok()
             .flatten();
         self.emit_item_updated(it);
+        self.detail_parsed_items
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(spec.item_id);
         true
     }
 }
@@ -2538,24 +2925,35 @@ impl TaskManager {
                 ),
                 Some(job_id),
             );
-            let (chain, skipped) = self.prepare_rclone_chain_for_job(settings);
-            if !skipped.is_empty() {
-                let remaining: Vec<String> = chain
+            let prep = self.prepare_rclone_chain_for_job(settings);
+            if prep.all_cooled_down {
+                self.events().emit_log(
+                    "WARNING",
+                    &format!(
+                        "[上传策略] 网盘链（{}）全部处于限额冷却中，最早解封时间：{}；本次任务不会发起无效上传，已下载文件将保留为待补传状态",
+                        prep.chain_label(),
+                        prep.recovery_hint()
+                    ),
+                    Some(job_id),
+                );
+            } else if !prep.skipped.is_empty() {
+                let remaining: Vec<String> = prep
+                    .chain
                     .iter()
-                    .filter(|r| !skipped.contains(r))
+                    .filter(|r| !prep.skipped.contains(r))
                     .cloned()
                     .collect();
                 self.events().emit_log(
                     "INFO",
                     &format!(
                         "[上传策略] 已跳过冷却中的限额网盘 ({})，本次优先使用: {}",
-                        skipped.join(", "),
+                        prep.skipped.join(", "),
                         remaining.join(", ")
                     ),
                     Some(job_id),
                 );
             }
-            configured_remote_chain = chain;
+            configured_remote_chain = prep.chain;
         }
         scheduler.emit_status(true);
 
@@ -2588,6 +2986,7 @@ impl TaskManager {
             configured_remote_chain,
             known_display_names,
             item_display_names: Mutex::new(HashMap::new()),
+            detail_parsed_items: Mutex::new(HashSet::new()),
             uploaded_by_uploader: Mutex::new(HashMap::new()),
             failed_urls_by_uploader: Mutex::new(HashMap::new()),
             refresh_lock: tokio::sync::Mutex::new(None),

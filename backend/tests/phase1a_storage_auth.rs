@@ -13,7 +13,7 @@ use phdl_backend::config::{
     normalize_serverchan_api_url, parse_hhmm,
 };
 use phdl_backend::db::Database;
-use phdl_backend::db::pool::{Row, query_opt};
+use phdl_backend::db::pool::{Row, execute_sql, query_opt};
 use phdl_backend::db::repo::{
     BaselineCandidateQuery, BaselineMetadataUpdate, JobItemInput, Repository, TargetUpsert,
     VideoMetadataUpdate, VideoQuery, VideoUpsert, detect_site_from_url, normalize_site,
@@ -498,6 +498,490 @@ async fn wal_allows_concurrent_history_read_and_writer_commit_with_snapshot() {
     );
     let fresh = repo.get_video_stats("").await.unwrap();
     assert_eq!(i64_field(&fresh, "total"), 2);
+    db.close().await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn cancelled_write_waiter_still_bumps_version_and_refreshes_stats() {
+    let (db, repo, dir) = open_repo("cancelled-write").await;
+    // Warm the statistics cache with the empty snapshot.
+    let (empty_stats, _) = repo.get_video_stats_with_cache_info("").await.unwrap();
+    assert_eq!(i64_field(&empty_stats, "total"), 0);
+    let (_, cached) = repo.get_video_stats_with_cache_info("").await.unwrap();
+    assert!(cached, "stats cache should be warm before the write");
+    let version_before = db.video_meta_version();
+
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let db_writer = db.clone();
+    let waiter = tokio::spawn(async move {
+        db_writer
+            .with_write_tx(move |conn| -> anyhow::Result<()> {
+                execute_sql(
+                    conn,
+                    "INSERT INTO videos (viewkey, title, uploader, target_type, quality, \
+                     video_page_url, status, local_path, remote_path, file_size, created_at) \
+                     VALUES ('cancelled-write', 'Cancelled', 'alice', 'model', '', '', \
+                     'downloaded', '', '', 0, '2026-01-01T00:00:00Z')",
+                    (),
+                )?;
+                entered_tx.send(()).unwrap();
+                release_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("release write closure");
+                Ok(())
+            })
+            .await
+    });
+    tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Cancel the async waiter while the blocking closure still holds the
+    // writer lock; the transaction is not committed yet.
+    waiter.abort();
+    let join_error = waiter.await.expect_err("cancelled waiter");
+    assert!(join_error.is_cancelled());
+
+    // Let the closure commit. Waiting for the writer connection guarantees the
+    // blocking closure has finished, including its in-lock cache bump.
+    release_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if db.schema_version().await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("writer connection must be released after commit");
+
+    assert_eq!(
+        db.video_meta_version(),
+        version_before + 1,
+        "committed write must bump the version even when the waiter was cancelled"
+    );
+    let (stats, cached) = repo.get_video_stats_with_cache_info("").await.unwrap();
+    assert!(
+        !cached,
+        "stats cache must be recomputed after the committed write"
+    );
+    assert_eq!(i64_field(&stats, "total"), 1);
+    assert_eq!(i64_field(&stats, "downloaded"), 1);
+    let row = repo.get_video("cancelled-write").await.unwrap().unwrap();
+    assert_eq!(str_field(&row, "status"), "downloaded");
+    db.close().await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn failed_and_noop_writes_do_not_bump_video_meta_version() {
+    let (db, repo, dir) = open_repo("failed-writes").await;
+    repo.upsert_video(
+        "existing",
+        &VideoUpsert::new("existing")
+            .with_site("pornhub")
+            .with_uploader("alice")
+            .with_status("downloaded"),
+    )
+    .await
+    .unwrap();
+    let (stats, _) = repo.get_video_stats_with_cache_info("").await.unwrap();
+    assert_eq!(i64_field(&stats, "total"), 1);
+    let (_, cached) = repo.get_video_stats_with_cache_info("").await.unwrap();
+    assert!(cached);
+    let version = db.video_meta_version();
+
+    // A closure error rolls the transaction back and must not bump.
+    let error = db
+        .with_write_tx(|conn| -> anyhow::Result<()> {
+            execute_sql(
+                conn,
+                "INSERT INTO videos (viewkey, title, uploader, target_type, status, created_at) \
+                 VALUES ('rolled-back', 'Rolled Back', 'alice', 'model', 'downloaded', \
+                 '2026-01-01T00:00:00Z')",
+                (),
+            )?;
+            anyhow::bail!("abort this write");
+        })
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("abort this write"));
+    assert_eq!(db.video_meta_version(), version);
+    assert!(repo.get_video("rolled-back").await.unwrap().is_none());
+    let (stats, cached) = repo.get_video_stats_with_cache_info("").await.unwrap();
+    assert!(cached);
+    assert_eq!(i64_field(&stats, "total"), 1);
+
+    // A failing single statement must not bump either.
+    assert!(
+        db.execute(
+            "INSERT INTO videos (viewkey, title, uploader, target_type, status, created_at) \
+             VALUES ('existing', 'Duplicate', 'alice', 'model', 'downloaded', \
+             '2026-01-01T00:00:00Z')",
+            (),
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(db.video_meta_version(), version);
+
+    // A successful statement that changes no rows must not bump.
+    let changed = db
+        .execute_with_options(
+            "UPDATE videos SET title='noop' WHERE viewkey='missing'",
+            (),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(changed, 0);
+    assert_eq!(db.video_meta_version(), version);
+
+    // A failing RETURNING statement must not bump.
+    assert!(
+        db.execute_returning(
+            "UPDATE videos SET missing_column=1 WHERE viewkey='existing' RETURNING *",
+            (),
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(db.video_meta_version(), version);
+    let (_, cached) = repo.get_video_stats_with_cache_info("").await.unwrap();
+    assert!(cached);
+
+    // Successful writes still bump and refresh the stats cache.
+    let returned = db
+        .execute_returning(
+            "UPDATE videos SET title='Renamed' WHERE viewkey='existing' RETURNING *",
+            (),
+        )
+        .await
+        .unwrap();
+    assert_eq!(str_field(&returned.unwrap(), "title"), "Renamed");
+    assert_eq!(db.video_meta_version(), version + 1);
+
+    repo.upsert_video(
+        "second",
+        &VideoUpsert::new("second")
+            .with_site("pornhub")
+            .with_uploader("alice")
+            .with_status("downloaded"),
+    )
+    .await
+    .unwrap();
+    assert!(db.video_meta_version() > version + 1);
+    let (stats, cached) = repo.get_video_stats_with_cache_info("").await.unwrap();
+    assert!(!cached);
+    assert_eq!(i64_field(&stats, "total"), 2);
+    db.close().await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn noop_target_profile_and_known_pages_writes_keep_video_caches_hot() {
+    let (db, repo, dir) = open_repo("noop-target-writes").await;
+    let mut targets = Vec::new();
+    for index in 0..230 {
+        let username = format!("cache-user-{index:03}");
+        // Keep the first target on the automatic default display name (equal to
+        // the username) so a later real rename is still allowed to replace it.
+        let display = if index == 0 {
+            username.clone()
+        } else {
+            format!("Cache User {index:03}")
+        };
+        let avatar = format!("https://img.example/{index:03}.jpg");
+        let created = repo
+            .upsert_target(
+                &TargetUpsert::new(&username)
+                    .with_target_type("model")
+                    .with_display_name(&display)
+                    .with_avatar_url(&avatar),
+            )
+            .await
+            .unwrap();
+        targets.push((i64_field(&created, "id"), username, avatar, display));
+    }
+    let (first_id, first_user, first_avatar, first_display) = targets[0].clone();
+    repo.upsert_video(
+        "cache-video",
+        &VideoUpsert::new("cache-video")
+            .with_site("pornhub")
+            .with_uploader(&first_user)
+            .with_target_type("model")
+            .with_status("downloaded"),
+    )
+    .await
+    .unwrap();
+
+    // Warm the video statistics and target video-count caches.
+    let (stats, _) = repo.get_video_stats_with_cache_info("").await.unwrap();
+    assert_eq!(i64_field(&stats, "total"), 1);
+    let (_, cached) = repo.get_video_stats_with_cache_info("").await.unwrap();
+    assert!(cached, "stats cache should be warm");
+    let listed = repo.list_targets().await.unwrap();
+    let cache_target = listed
+        .iter()
+        .find(|row| i64_field(row, "id") == first_id)
+        .unwrap();
+    assert_eq!(i64_field(cache_target, "video_total_count"), 1);
+    assert_eq!(i64_field(cache_target, "video_saved_count"), 1);
+
+    // Changing known_pages stores the value but must not invalidate video caches.
+    let version_before = db.video_meta_version();
+    for (target_id, ..) in &targets {
+        repo.update_target_known_pages(*target_id, 7).await.unwrap();
+    }
+    assert_eq!(db.video_meta_version(), version_before);
+    assert_eq!(
+        i64_field(
+            &repo.get_target(first_id).await.unwrap().unwrap(),
+            "known_pages"
+        ),
+        7
+    );
+
+    // 230 identical rewrites of the same profile and known_pages (the classic
+    // update-check pattern) plus one no-op pass over every target.
+    for _ in 0..230 {
+        repo.update_target_profile(first_id, &first_avatar, &first_display)
+            .await
+            .unwrap();
+        repo.update_target_known_pages(first_id, 7).await.unwrap();
+        repo.update_target_profile_by_username(
+            &first_user,
+            "model",
+            &first_avatar,
+            &first_display,
+            "pornhub",
+        )
+        .await
+        .unwrap();
+    }
+    for (target_id, username, avatar, display) in &targets {
+        repo.update_target_profile(*target_id, avatar, display)
+            .await
+            .unwrap();
+        repo.update_target_known_pages(*target_id, 7).await.unwrap();
+        repo.update_target_profile_by_username(username, "model", avatar, display, "pornhub")
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        db.video_meta_version(),
+        version_before,
+        "no-op target writes must not invalidate the shared cache version"
+    );
+    let (_, cached) = repo.get_video_stats_with_cache_info("").await.unwrap();
+    assert!(cached, "video stats cache must stay warm");
+
+    // Prove the target video-count cache is still hit: an out-of-band insert
+    // (which bypasses the version bump) stays invisible to list_targets().
+    let external = rusqlite::Connection::open(dir.join("phdl.db")).unwrap();
+    external
+        .execute(
+            "INSERT INTO videos (viewkey, title, uploader, target_type, site, status, created_at) \
+             VALUES ('external-video', 'External', ?1, 'model', 'pornhub', 'downloaded', \
+             '2026-01-01T00:00:00Z')",
+            [&first_user],
+        )
+        .unwrap();
+    drop(external);
+    let listed = repo.list_targets().await.unwrap();
+    let cache_target = listed
+        .iter()
+        .find(|row| i64_field(row, "id") == first_id)
+        .unwrap();
+    assert_eq!(
+        i64_field(cache_target, "video_total_count"),
+        1,
+        "target video counts must come from the still-valid cache"
+    );
+    let (stats, cached) = repo.get_video_stats_with_cache_info("").await.unwrap();
+    assert!(cached);
+    assert_eq!(i64_field(&stats, "total"), 1);
+    let external = rusqlite::Connection::open(dir.join("phdl.db")).unwrap();
+    external
+        .execute("DELETE FROM videos WHERE viewkey='external-video'", [])
+        .unwrap();
+    drop(external);
+
+    // A real display-name change invalidates the cache and updates the display map.
+    repo.update_target_profile(first_id, "", "Renamed Display")
+        .await
+        .unwrap();
+    assert!(db.video_meta_version() > version_before);
+    let renamed_version = db.video_meta_version();
+    let (_, cached) = repo.get_video_stats_with_cache_info("").await.unwrap();
+    assert!(
+        !cached,
+        "real profile change must invalidate the stats cache"
+    );
+    let query = VideoQuery {
+        uploader: first_user.clone(),
+        ..VideoQuery::default()
+    };
+    let (items, _) = repo.query_videos(&query).await.unwrap();
+    assert!(
+        items
+            .iter()
+            .all(|row| str_field(row, "uploader_display_name") == "Renamed Display")
+    );
+
+    // A real new video bumps again and refreshes stats and target counts.
+    repo.upsert_video(
+        "cache-video-2",
+        &VideoUpsert::new("cache-video-2")
+            .with_site("pornhub")
+            .with_uploader(&first_user)
+            .with_target_type("model")
+            .with_status("uploaded"),
+    )
+    .await
+    .unwrap();
+    assert!(db.video_meta_version() > renamed_version);
+    let (stats, cached) = repo.get_video_stats_with_cache_info("").await.unwrap();
+    assert!(!cached);
+    assert_eq!(i64_field(&stats, "total"), 2);
+    assert_eq!(i64_field(&stats, "uploaded"), 1);
+    let listed = repo.list_targets().await.unwrap();
+    let cache_target = listed
+        .iter()
+        .find(|row| i64_field(row, "id") == first_id)
+        .unwrap();
+    assert_eq!(i64_field(cache_target, "video_total_count"), 2);
+    assert_eq!(i64_field(cache_target, "video_saved_count"), 2);
+    db.close().await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn scan_profile_updates_preserve_custom_target_display_alias() {
+    let (db, repo, dir) = open_repo("display-alias").await;
+
+    // A user-defined alias must survive full/baseline/manual scan backfills,
+    // while the scanned avatar is still refreshed.
+    let custom = repo
+        .upsert_target(
+            &TargetUpsert::new("alice")
+                .with_target_type("model")
+                .with_display_name("Local Label"),
+        )
+        .await
+        .unwrap();
+    let custom_id = i64_field(&custom, "id");
+    repo.update_target_profile(custom_id, "https://img.example/a1.jpg", "Remote Label")
+        .await
+        .unwrap();
+    let row = repo.get_target(custom_id).await.unwrap().unwrap();
+    assert_eq!(str_field(&row, "display_name"), "Local Label");
+    assert_eq!(str_field(&row, "avatar_url"), "https://img.example/a1.jpg");
+
+    // The manual scan entry point matches the canonical identity (including
+    // PornHub pornstar <-> model) and applies the same alias rule.
+    repo.update_target_profile_by_username(
+        "ALICE",
+        "pornstar",
+        "https://img.example/a2.jpg",
+        "Remote Label 2",
+        "pornhub",
+    )
+    .await
+    .unwrap();
+    let row = repo.get_target(custom_id).await.unwrap().unwrap();
+    assert_eq!(str_field(&row, "display_name"), "Local Label");
+    assert_eq!(str_field(&row, "avatar_url"), "https://img.example/a2.jpg");
+
+    // A blocked alias backfill with no avatar change performs no write and
+    // therefore does not invalidate the shared video cache version.
+    let version = db.video_meta_version();
+    repo.update_target_profile(custom_id, "", "Yet Another Remote")
+        .await
+        .unwrap();
+    repo.update_target_profile_by_username("alice", "model", "", "Yet Another Remote", "pornhub")
+        .await
+        .unwrap();
+    assert_eq!(db.video_meta_version(), version);
+    let row = repo.get_target(custom_id).await.unwrap().unwrap();
+    assert_eq!(str_field(&row, "display_name"), "Local Label");
+
+    // Empty stored display name is filled by the scan.
+    let blank = repo
+        .upsert_target(&TargetUpsert::new("bob").with_target_type("model"))
+        .await
+        .unwrap();
+    let blank_id = i64_field(&blank, "id");
+    repo.update_target_profile(blank_id, "https://img.example/b1.jpg", "Remote Bob")
+        .await
+        .unwrap();
+    let row = repo.get_target(blank_id).await.unwrap().unwrap();
+    assert_eq!(str_field(&row, "display_name"), "Remote Bob");
+    assert_eq!(str_field(&row, "avatar_url"), "https://img.example/b1.jpg");
+
+    let blank_by_user = repo
+        .upsert_target(&TargetUpsert::new("erin").with_target_type("model"))
+        .await
+        .unwrap();
+    let erin_id = i64_field(&blank_by_user, "id");
+    repo.update_target_profile_by_username("erin", "model", "", "Remote Erin", "pornhub")
+        .await
+        .unwrap();
+    assert_eq!(
+        str_field(
+            &repo.get_target(erin_id).await.unwrap().unwrap(),
+            "display_name"
+        ),
+        "Remote Erin"
+    );
+
+    // The automatic default name (equal to the username, case-insensitive) is
+    // still replaceable through both entry points.
+    let default_named = repo
+        .upsert_target(
+            &TargetUpsert::new("carol")
+                .with_target_type("model")
+                .with_display_name("CAROL"),
+        )
+        .await
+        .unwrap();
+    let carol_id = i64_field(&default_named, "id");
+    repo.update_target_profile_by_username("carol", "model", "", "Remote Carol", "pornhub")
+        .await
+        .unwrap();
+    assert_eq!(
+        str_field(
+            &repo.get_target(carol_id).await.unwrap().unwrap(),
+            "display_name"
+        ),
+        "Remote Carol"
+    );
+
+    let default_by_id = repo
+        .upsert_target(
+            &TargetUpsert::new("dave")
+                .with_target_type("model")
+                .with_display_name("dave"),
+        )
+        .await
+        .unwrap();
+    let dave_id = i64_field(&default_by_id, "id");
+    repo.update_target_profile(dave_id, "", "Remote Dave")
+        .await
+        .unwrap();
+    assert_eq!(
+        str_field(
+            &repo.get_target(dave_id).await.unwrap().unwrap(),
+            "display_name"
+        ),
+        "Remote Dave"
+    );
+
     db.close().await.unwrap();
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -1588,6 +2072,7 @@ async fn targets_repository_crud_identity_counts_rename_and_gaps() {
     let mut target_by_key = HashMap::new();
     target_by_key.insert("gap-key".to_owned(), rename_id);
     let empty_set = HashSet::new();
+    let gap_version = db.video_meta_version();
     repo.reconcile_download_gaps(gap_job_id, &target_by_key, &empty_set, true, None)
         .await
         .unwrap();
@@ -1598,6 +2083,11 @@ async fn targets_repository_crud_identity_counts_rename_and_gaps() {
         ),
         1
     );
+    assert_eq!(
+        db.video_meta_version(),
+        gap_version,
+        "download gap writes must not invalidate video caches"
+    );
     repo.set_target_download_gap(rename_id, 5).await.unwrap();
     assert_eq!(
         i64_field(
@@ -1606,6 +2096,7 @@ async fn targets_repository_crud_identity_counts_rename_and_gaps() {
         ),
         5
     );
+    assert_eq!(db.video_meta_version(), gap_version);
     repo.upsert_video(
         "gap-key",
         &VideoUpsert::new("gap-key")
@@ -1614,6 +2105,8 @@ async fn targets_repository_crud_identity_counts_rename_and_gaps() {
     )
     .await
     .unwrap();
+    let gap_video_version = db.video_meta_version();
+    assert!(gap_video_version > gap_version);
     let mut previously = HashSet::new();
     previously.insert(rename_id);
     repo.reconcile_download_gaps(gap_job_id, &target_by_key, &previously, true, None)
@@ -1626,6 +2119,7 @@ async fn targets_repository_crud_identity_counts_rename_and_gaps() {
         ),
         0
     );
+    assert_eq!(db.video_meta_version(), gap_video_version);
 
     assert!(repo.delete_target(rename_id).await.unwrap());
     assert!(!repo.delete_target(rename_id).await.unwrap());
@@ -2066,7 +2560,9 @@ async fn videos_repository_query_filters_facets_stats_and_upsert_guards() {
         .upsert_target(
             &TargetUpsert::new("bob")
                 .with_target_type("model")
-                .with_display_name("Bob Old"),
+                // Automatic default name (equal to the username): scans may
+                // replace it, unlike a user-defined alias.
+                .with_display_name("bob"),
         )
         .await
         .unwrap();
@@ -2079,7 +2575,7 @@ async fn videos_repository_query_filters_facets_stats_and_upsert_guards() {
     assert!(
         items
             .iter()
-            .all(|row| str_field(row, "uploader_display_name") == "Bob Old")
+            .all(|row| str_field(row, "uploader_display_name") == "bob")
     );
     repo.update_target_profile(bob_id, "", "Bob New")
         .await
@@ -3902,4 +4398,185 @@ async fn memory_database_and_extra_repository_aliases() {
     assert_eq!(i64_field(&counts, "uploaded_items"), 1);
     db.shrink_memory().await.unwrap();
     db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn prune_old_jobs_protects_latest_unresolved_baseline_failure() {
+    let (db, repo, dir) = open_repo("prune-baseline").await;
+
+    let mut first_job_id = 0_i64;
+    let mut first_target_id = 0_i64;
+    for index in 0..230_i64 {
+        let spec = TargetUpsert::new(format!("baseline-guard-{index}"))
+            .with_target_type("model")
+            .with_init_baseline(true);
+        let (target, job) = repo
+            .upsert_target_with_baseline_job(&spec, "", "1", "manual")
+            .await
+            .unwrap();
+        let target_id = i64_field(&target, "id");
+        let job = job.expect("baseline job should be created");
+        let job_id = i64_field(&job, "id");
+        if index == 0 {
+            first_target_id = target_id;
+            first_job_id = job_id;
+        }
+        assert_eq!(str_field(&job, "kind"), "baseline_sync");
+        assert_eq!(str_field(&job, "status"), "queued");
+        let params = job
+            .get("params")
+            .and_then(Value::as_object)
+            .expect("job params");
+        assert_eq!(i64_field(params, "target_id"), target_id);
+        assert_eq!(str_field(params, "pages"), "1");
+
+        repo.claim_queued_job(job_id)
+            .await
+            .unwrap()
+            .expect("claim baseline job");
+        if index == 0 {
+            repo.finish_job(job_id, "failed", "injected baseline failure", false)
+                .await
+                .unwrap()
+                .expect("finish failed baseline job");
+        } else {
+            repo.finish_job(job_id, "completed", "", false)
+                .await
+                .unwrap()
+                .expect("finish completed baseline job");
+        }
+    }
+
+    let pending_count = db
+        .fetch_one(
+            "SELECT COUNT(*) AS cnt FROM targets WHERE baseline_pending = 1",
+            (),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(i64_field(&pending_count, "cnt"), 1);
+    let first_target = repo.get_target(first_target_id).await.unwrap().unwrap();
+    assert_eq!(first_target["baseline_pending"], json!(true));
+    let terminal_count = db
+        .fetch_one(
+            "SELECT COUNT(*) AS cnt FROM jobs WHERE status NOT IN ('queued','scanning','running')",
+            (),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(i64_field(&terminal_count, "cnt"), 230);
+
+    // The failed baseline job for the still-pending target is protected and is
+    // kept in addition to the newest 200 ordinary terminal jobs.
+    let pruned = repo.prune_old_jobs(200).await.unwrap();
+    assert_eq!(pruned, 29);
+    let terminal_after = db
+        .fetch_one(
+            "SELECT COUNT(*) AS cnt FROM jobs WHERE status NOT IN ('queued','scanning','running')",
+            (),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(i64_field(&terminal_after, "cnt"), 201);
+    let protected = repo.get_job(first_job_id).await.unwrap().unwrap();
+    assert_eq!(str_field(&protected, "kind"), "baseline_sync");
+    assert_eq!(str_field(&protected, "status"), "failed");
+
+    // Once the target resolves its pending baseline, the old failure is
+    // eligible for normal pruning again.
+    db.execute(
+        "UPDATE targets SET baseline_pending = 0 WHERE id = ?",
+        (first_target_id,),
+    )
+    .await
+    .unwrap();
+    assert_eq!(repo.prune_old_jobs(200).await.unwrap(), 1);
+    assert!(repo.get_job(first_job_id).await.unwrap().is_none());
+    let terminal_final = db
+        .fetch_one(
+            "SELECT COUNT(*) AS cnt FROM jobs WHERE status NOT IN ('queued','scanning','running')",
+            (),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(i64_field(&terminal_final, "cnt"), 200);
+
+    db.close().await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn prune_old_jobs_protects_only_latest_baseline_failure() {
+    let (db, repo, dir) = open_repo("prune-baseline-latest").await;
+    let spec = TargetUpsert::new("multi-fail")
+        .with_target_type("model")
+        .with_init_baseline(true);
+    let (target, first) = repo
+        .upsert_target_with_baseline_job(&spec, "", "1", "manual")
+        .await
+        .unwrap();
+    let target_id = i64_field(&target, "id");
+    let first_job_id = i64_field(&first.expect("first baseline job"), "id");
+    repo.claim_queued_job(first_job_id)
+        .await
+        .unwrap()
+        .expect("claim first baseline job");
+    repo.finish_job(first_job_id, "failed", "first failure", false)
+        .await
+        .unwrap()
+        .expect("finish first failed baseline");
+
+    let (_, second) = repo
+        .upsert_target_with_baseline_job(&spec, "", "1", "manual")
+        .await
+        .unwrap();
+    let second_job_id = i64_field(&second.expect("second baseline job"), "id");
+    repo.claim_queued_job(second_job_id)
+        .await
+        .unwrap()
+        .expect("claim second baseline job");
+    repo.finish_job(second_job_id, "failed", "second failure", false)
+        .await
+        .unwrap()
+        .expect("finish second failed baseline");
+
+    let normal = repo
+        .create_job("manual_urls", "normal", &Map::new())
+        .await
+        .unwrap();
+    let normal_id = i64_field(&normal, "id");
+    repo.claim_queued_job(normal_id)
+        .await
+        .unwrap()
+        .expect("claim normal job");
+    repo.finish_job(normal_id, "completed", "", false)
+        .await
+        .unwrap()
+        .expect("finish normal job");
+
+    let target = repo.get_target(target_id).await.unwrap().unwrap();
+    assert_eq!(target["baseline_pending"], json!(true));
+
+    // Only the newest failed baseline job for a pending target is protected.
+    assert_eq!(repo.prune_old_jobs(1).await.unwrap(), 1);
+    assert!(repo.get_job(first_job_id).await.unwrap().is_none());
+    assert!(repo.get_job(second_job_id).await.unwrap().is_some());
+    assert!(repo.get_job(normal_id).await.unwrap().is_some());
+
+    db.execute(
+        "UPDATE targets SET baseline_pending = 0 WHERE id = ?",
+        (target_id,),
+    )
+    .await
+    .unwrap();
+    assert_eq!(repo.prune_old_jobs(1).await.unwrap(), 1);
+    assert!(repo.get_job(second_job_id).await.unwrap().is_none());
+    assert!(repo.get_job(normal_id).await.unwrap().is_some());
+
+    db.close().await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
 }

@@ -340,7 +340,10 @@ pub struct DownloadCheckpoint {
     pub quality: String,
     pub request_fingerprint: String,
     pub response_fingerprint: String,
+    /// Raw ETag header value, preserving strong or weak form (`W/"..."`).
     pub etag: String,
+    /// Raw HTTP-date Last-Modified validator, stored independently from `etag`.
+    pub last_modified: String,
     pub total: u64,
     pub completed_ranges: Option<Vec<[u64; 2]>>,
 }
@@ -362,6 +365,18 @@ impl DownloadCheckpoint {
             .iter()
             .map(|[start, end]| end.saturating_sub(*start))
             .sum()
+    }
+
+    /// True when the checkpoint carries a validator that can safely be used
+    /// for a byte-range resume. A weak or malformed ETag is deliberately not
+    /// sufficient on its own; a strong ETag or a valid HTTP-date is required.
+    pub fn has_usable_validator(&self) -> bool {
+        if !self.etag.is_empty() {
+            return !strong_etag(&self.etag).is_empty()
+                && (self.last_modified.is_empty()
+                    || !http_date_validator(&self.last_modified).is_empty());
+        }
+        !http_date_validator(&self.last_modified).is_empty()
     }
 }
 
@@ -478,6 +493,40 @@ pub fn valid_validator(value: &str) -> String {
     http_date_validator(value)
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResponseValidators {
+    /// Raw ETag header (strong or weak) when syntactically usable.
+    pub etag: String,
+    pub weak_etag: bool,
+    /// True when an ETag header existed but could not be parsed.
+    pub etag_rejected: bool,
+    pub last_modified: String,
+}
+
+fn parse_etag(raw: &str) -> (String, bool, bool) {
+    let candidate = raw.trim();
+    if candidate.is_empty() {
+        return (String::new(), false, false);
+    }
+    let weak = candidate.starts_with("W/") || candidate.starts_with("w/");
+    let inner = if weak { &candidate[2..] } else { candidate };
+    if strong_etag(inner).is_empty() {
+        return (String::new(), false, true);
+    }
+    (candidate.to_owned(), weak, false)
+}
+
+/// Parse the response validators without collapsing a weak ETag into a date.
+pub fn response_validators(headers: &wreq::header::HeaderMap) -> ResponseValidators {
+    let (etag, weak_etag, etag_rejected) = parse_etag(header_str(headers, "ETag"));
+    ResponseValidators {
+        etag,
+        weak_etag,
+        etag_rejected,
+        last_modified: http_date_validator(header_str(headers, "Last-Modified")),
+    }
+}
+
 fn header_str<'a>(headers: &'a wreq::header::HeaderMap, name: &str) -> &'a str {
     headers
         .get(name)
@@ -486,16 +535,75 @@ fn header_str<'a>(headers: &'a wreq::header::HeaderMap, name: &str) -> &'a str {
 }
 
 pub fn response_validator(headers: &wreq::header::HeaderMap) -> (String, bool) {
-    let raw_etag = header_str(headers, "ETag").trim().to_owned();
-    let strong = strong_etag(&raw_etag);
+    let validators = response_validators(headers);
+    if !validators.etag.is_empty() {
+        (validators.etag, validators.weak_etag)
+    } else {
+        (validators.last_modified, validators.etag_rejected)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntityRelation {
+    Same,
+    Changed,
+    Unverifiable,
+}
+
+/// Compare the independently stored checkpoint validators with a response.
+/// A recorded ETag always takes precedence over Last-Modified; a weak ETag
+/// (or a weak/strong switch) never confirms byte identity.
+fn checkpoint_entity_relation(
+    checkpoint: &DownloadCheckpoint,
+    response: &ResponseValidators,
+) -> EntityRelation {
+    let saved_etag = checkpoint.etag.trim();
+    let saved_last_modified = checkpoint.last_modified.trim();
+    let new_etag = response.etag.trim();
+    let new_last_modified = response.last_modified.trim();
+    if !saved_etag.is_empty() {
+        if strong_etag(saved_etag).is_empty() {
+            return EntityRelation::Unverifiable;
+        }
+        if new_etag.is_empty() || response.weak_etag || response.etag_rejected {
+            return EntityRelation::Unverifiable;
+        }
+        if strong_etag(new_etag).is_empty() {
+            return EntityRelation::Unverifiable;
+        }
+        if saved_etag != new_etag {
+            return EntityRelation::Changed;
+        }
+        if !saved_last_modified.is_empty()
+            && !new_last_modified.is_empty()
+            && saved_last_modified != new_last_modified
+        {
+            return EntityRelation::Changed;
+        }
+        return EntityRelation::Same;
+    }
+    if http_date_validator(saved_last_modified).is_empty() {
+        return EntityRelation::Unverifiable;
+    }
+    if !new_etag.is_empty() || response.etag_rejected {
+        return EntityRelation::Unverifiable;
+    }
+    if new_last_modified.is_empty() {
+        return EntityRelation::Unverifiable;
+    }
+    if saved_last_modified != new_last_modified {
+        return EntityRelation::Changed;
+    }
+    EntityRelation::Same
+}
+
+/// Build an RFC-compatible `If-Range` value. Weak ETags are never sent.
+fn checkpoint_if_range(checkpoint: &DownloadCheckpoint) -> String {
+    let strong = strong_etag(&checkpoint.etag);
     if !strong.is_empty() {
-        return (strong, false);
+        return strong;
     }
-    let last_modified = http_date_validator(header_str(headers, "Last-Modified"));
-    if !last_modified.is_empty() {
-        return (last_modified, false);
-    }
-    (String::new(), !raw_etag.is_empty())
+    http_date_validator(&checkpoint.last_modified)
 }
 
 fn checkpoint_path(path: &Path) -> PathBuf {
@@ -549,7 +657,7 @@ pub fn write_atomic_json(path: &Path, data: &Value) -> std::io::Result<()> {
 
 fn write_checkpoint(path: &Path, checkpoint: &DownloadCheckpoint) -> std::io::Result<()> {
     let mut data = Map::new();
-    data.insert("version".to_owned(), Value::from(1));
+    data.insert("version".to_owned(), Value::from(2));
     data.insert(
         "viewkey".to_owned(),
         Value::String(checkpoint.viewkey.clone()),
@@ -567,6 +675,10 @@ fn write_checkpoint(path: &Path, checkpoint: &DownloadCheckpoint) -> std::io::Re
         Value::String(checkpoint.response_fingerprint.clone()),
     );
     data.insert("etag".to_owned(), Value::String(checkpoint.etag.clone()));
+    data.insert(
+        "last_modified".to_owned(),
+        Value::String(checkpoint.last_modified.clone()),
+    );
     data.insert("total".to_owned(), Value::from(checkpoint.total));
     if let Some(ranges) = checkpoint.completed_ranges.as_ref() {
         let encoded: Vec<Value> = ranges
@@ -604,7 +716,7 @@ pub fn read_download_checkpoint(path: &Path) -> Option<DownloadCheckpoint> {
     let text = String::from_utf8(raw).ok()?;
     let data: Value = serde_json::from_str(&text).ok()?;
     let object = data.as_object()?;
-    if object.get("version").and_then(Value::as_i64) != Some(1) {
+    if object.get("version").and_then(Value::as_i64) != Some(2) {
         return None;
     }
     for key in object.keys() {
@@ -616,6 +728,7 @@ pub fn read_download_checkpoint(path: &Path) -> Option<DownloadCheckpoint> {
                 | "request_fingerprint"
                 | "response_fingerprint"
                 | "etag"
+                | "last_modified"
                 | "total"
                 | "completed_ranges"
         ) {
@@ -627,6 +740,7 @@ pub fn read_download_checkpoint(path: &Path) -> Option<DownloadCheckpoint> {
     let request_fingerprint = object.get("request_fingerprint")?.as_str()?.to_owned();
     let response_fingerprint = object.get("response_fingerprint")?.as_str()?.to_owned();
     let etag = object.get("etag")?.as_str()?.to_owned();
+    let last_modified = object.get("last_modified")?.as_str()?.to_owned();
     let total = object.get("total")?.as_u64()?;
     if total > MAX_FILE_BYTES {
         return None;
@@ -663,6 +777,7 @@ pub fn read_download_checkpoint(path: &Path) -> Option<DownloadCheckpoint> {
         request_fingerprint,
         response_fingerprint,
         etag,
+        last_modified,
         total,
         completed_ranges,
     })
@@ -852,6 +967,8 @@ enum DownloadError {
     RangeMismatch(String),
     #[error("{0}")]
     RetrySingleStream(String),
+    #[error("{0}")]
+    StaleCheckpoint(String),
     #[error("{0}")]
     Policy(String),
     #[error("{0}")]
@@ -1352,8 +1469,9 @@ async fn media_request(
             None => String::new(),
         };
         headers.push(("Range".to_owned(), format!("bytes={start}-{range_end}")));
-        if !etag.is_empty() {
-            headers.push(("If-Range".to_owned(), etag.to_owned()));
+        let if_range = valid_validator(etag);
+        if !if_range.is_empty() {
+            headers.push(("If-Range".to_owned(), if_range));
         }
     }
     media_http::open_media_response(client, url, &headers, site, timeout).await
@@ -1811,7 +1929,7 @@ impl Mp4DownloadContext {
             let valid = cp.viewkey == self.options.viewkey
                 && normalized_quality(&cp.quality) == normalized_quality(&self.current_quality)
                 && (cp.request_fingerprint == request_fingerprint || renewed)
-                && !valid_validator(&cp.etag).is_empty()
+                && cp.has_usable_validator()
                 && offset > 0
                 && offset <= cp.total
                 && cp
@@ -1819,6 +1937,13 @@ impl Mp4DownloadContext {
                     .as_ref()
                     .is_none_or(|ranges| ranges.last().is_none_or(|last| last[1] <= offset));
             if !valid {
+                self.emit(
+                    "INFO",
+                    &format!(
+                        "{}: 断点校验标记缺失或不可用于续传，丢弃旧进度重新下载",
+                        self.options.title
+                    ),
+                );
                 checkpoint = None;
                 offset = 0;
             }
@@ -1859,7 +1984,7 @@ impl Mp4DownloadContext {
         };
         let etag_for_request = checkpoint
             .as_ref()
-            .map(|cp| cp.etag.clone())
+            .map(checkpoint_if_range)
             .unwrap_or_default();
         let semaphore_permit = if start.is_some() {
             acquire_range_slot(self.options.range_semaphore.as_ref(), &self.stop).await?
@@ -1896,17 +2021,17 @@ impl Mp4DownloadContext {
                     DownloadError::RangeMismatch(message)
                 });
             }
-            let (etag, rejected_weak_etag) = response_validator(response.headers());
+            let response_meta = response_validators(response.headers());
             let resolved = fingerprint(&response_url);
             let same_entity = checkpoint.as_ref().is_some_and(|cp| {
-                !etag.is_empty()
-                    && etag == cp.etag
+                checkpoint_entity_relation(cp, &response_meta) == EntityRelation::Same
                     && (resolved == cp.response_fingerprint
                         || (renewed
                             && self.renewed_from.as_ref().is_some_and(|(_, old)| {
                                 media_resource(old) == media_resource(&response_url)
                             })))
             });
+            let stale = |message: String| DownloadError::StaleCheckpoint(message);
             let mismatch = |message: String| {
                 if bounded {
                     DownloadError::RetrySingleStream(message)
@@ -1926,6 +2051,13 @@ impl Mp4DownloadContext {
                     && completed == vec![[0, cp.total]]
                 {
                     return Ok(ReceiveStep::Size(cp.total));
+                }
+                if let Some(cp) = checkpoint.as_ref()
+                    && checkpoint_entity_relation(cp, &response_meta) != EntityRelation::Same
+                {
+                    return Err(stale(
+                        "HTTP 416 表明断点对应的资源版本已变化，放弃旧区间重新下载".to_owned(),
+                    ));
                 }
                 return Err(mismatch("HTTP 416 无法确认断点对应同一完整文件".to_owned()));
             }
@@ -1950,22 +2082,30 @@ impl Mp4DownloadContext {
                 };
                 write_from = from;
                 total = range_total;
+                if let Some(cp) = checkpoint.as_ref() {
+                    if checkpoint_entity_relation(cp, &response_meta) != EntityRelation::Same {
+                        return Err(stale(
+                            "HTTP 206 返回的校验标记与断点不一致，资源版本已变化".to_owned(),
+                        ));
+                    }
+                    if total != cp.total {
+                        return Err(stale(
+                            "HTTP 206 返回的文件总长度与断点不一致，资源版本已变化".to_owned(),
+                        ));
+                    }
+                }
                 let endpoint_mismatch = start.is_none()
                     || write_from != start.unwrap_or(0)
-                    || checkpoint
-                        .as_ref()
-                        .is_some_and(|cp| !same_entity || total != cp.total)
                     || end.is_some_and(|end| write_end != end.min(total));
                 if endpoint_mismatch {
                     return Err(mismatch(
                         "HTTP 206 返回的字节区间或校验标记与断点不符".to_owned(),
                     ));
                 }
-                let unvalidated_cdn = total >= self.options.min_multi_range_bytes
-                    && is_immutable_media_cdn(&response_url, self.site.as_deref());
-                if write_end < total
-                    && (rejected_weak_etag || (etag.is_empty() && !unvalidated_cdn))
-                {
+                let missing_usable_validator = response_meta.weak_etag
+                    || response_meta.etag_rejected
+                    || (response_meta.etag.is_empty() && response_meta.last_modified.is_empty());
+                if write_end < total && missing_usable_validator {
                     return Err(mismatch(
                         "HTTP 206 缺少可用于续接的原文件校验标记".to_owned(),
                     ));
@@ -1979,7 +2119,8 @@ impl Mp4DownloadContext {
                         quality: self.current_quality.clone(),
                         request_fingerprint: request_fingerprint.clone(),
                         response_fingerprint: resolved.clone(),
-                        etag: etag.clone(),
+                        etag: response_meta.etag.clone(),
+                        last_modified: response_meta.last_modified.clone(),
                         total,
                         completed_ranges: Some(completed.clone()),
                     });
@@ -2011,7 +2152,8 @@ impl Mp4DownloadContext {
                         quality: self.current_quality.clone(),
                         request_fingerprint: request_fingerprint.clone(),
                         response_fingerprint: resolved.clone(),
-                        etag: etag.clone(),
+                        etag: response_meta.etag.clone(),
+                        last_modified: response_meta.last_modified.clone(),
                         total,
                         completed_ranges: None,
                     },
@@ -2107,6 +2249,12 @@ impl Mp4DownloadContext {
                 self.parallel_enabled = false;
                 self.receive(false).await
             }
+            Err(DownloadError::StaleCheckpoint(message)) => {
+                self.emit("INFO", &format!("{}: {message}", self.options.title));
+                self.force_fresh = true;
+                self.parallel_enabled = false;
+                self.receive(false).await
+            }
             Err(error) => Err(error),
         }
     }
@@ -2134,6 +2282,7 @@ async fn range_worker_with_completed(
             break;
         };
         let permit = acquire_range_slot(config.semaphore.as_ref(), &config.stop).await?;
+        let if_range = checkpoint_if_range(&config.checkpoint);
         let request = media_request(
             &config.client,
             &config.url,
@@ -2143,7 +2292,7 @@ async fn range_worker_with_completed(
             config.timeout,
             Some(start),
             Some(end),
-            &config.checkpoint.etag,
+            &if_range,
         );
         let media = cancellable_future(&config.stop, request)
             .await
@@ -2160,11 +2309,11 @@ async fn range_worker_with_completed(
                 "意外的下载响应 HTTP {status}"
             )));
         }
-        let (resp_validator, resp_weak) = response_validator(response.headers());
+        let response_meta = response_validators(response.headers());
         let valid = status == 206
             && identity_encoding(response.headers())
-            && !resp_weak
-            && resp_validator == config.checkpoint.etag
+            && checkpoint_entity_relation(&config.checkpoint, &response_meta)
+                == EntityRelation::Same
             && fingerprint(&response_url) == config.checkpoint.response_fingerprint
             && response_range(response.headers())
                 .is_ok_and(|range| range == (start, end, config.checkpoint.total));
@@ -2499,6 +2648,10 @@ pub async fn download_mp4_with_resume(options: Mp4DownloadOptions) -> DownloadOu
                     last_error = message;
                     ctx.force_fresh = true;
                 }
+                Err(DownloadError::StaleCheckpoint(message)) => {
+                    last_error = message;
+                    ctx.force_fresh = true;
+                }
                 Err(DownloadError::HttpStatus(status)) => {
                     last_error = format!("HTTP {status}");
                     if matches!(status, 404 | 410) {
@@ -2625,6 +2778,7 @@ mod tests {
             request_fingerprint: fingerprint("https://cdn.example/a.mp4"),
             response_fingerprint: fingerprint("https://cdn.example/a.mp4"),
             etag: "\"v1\"".to_owned(),
+            last_modified: "Tue, 22 Dec 2026 08:00:00 GMT".to_owned(),
             total: 100,
             completed_ranges: Some(vec![[0, 20], [60, 100]]),
         };

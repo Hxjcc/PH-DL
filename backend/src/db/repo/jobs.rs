@@ -314,6 +314,29 @@ fn job_exceeds_item_limit_in(conn: &Connection, job_id: i64, limit: i64) -> anyh
     .is_some())
 }
 
+/// Insert a queued job row inside an existing write transaction.
+///
+/// Shared by the regular enqueue path and the target + initial-baseline
+/// atomic creation path so both produce identical rows and summaries.
+pub(super) fn insert_queued_job_in(
+    conn: &Connection,
+    kind: &str,
+    trigger: &str,
+    label: &str,
+    params: &Map<String, Value>,
+    diag: &DiagnosticHandle,
+) -> anyhow::Result<Map<String, Value>> {
+    let params_json = serde_json::to_string(params)?;
+    let summary = job_params_summary_json(params);
+    let (_, job_id) = execute_sql(
+        conn,
+        "INSERT INTO jobs (kind, trigger, status, label, params_json, params_summary_json, created_at)
+         VALUES (?, ?, 'queued', ?, ?, ?, ?)",
+        (kind, trigger, label, params_json, summary, utc_now_iso()),
+    )?;
+    get_job_in(conn, job_id, diag)?.ok_or_else(|| anyhow!("created job could not be read back"))
+}
+
 impl Repository {
     pub async fn create_job(
         &self,
@@ -332,22 +355,12 @@ impl Repository {
         params: &Map<String, Value>,
         trigger: &str,
     ) -> anyhow::Result<Map<String, Value>> {
-        let params_json = serde_json::to_string(params)?;
-        let summary = job_params_summary_json(params);
         let (kind, label, trigger) = (kind.to_owned(), label.to_owned(), trigger.to_owned());
+        let params = params.clone();
         let diag = self.diagnostic.clone();
         self.db
             .with_write_tx_opts(
-                move |conn| {
-                    let (_, job_id) = execute_sql(
-                        conn,
-                        "INSERT INTO jobs (kind, trigger, status, label, params_json, params_summary_json, created_at)
-                         VALUES (?, ?, 'queued', ?, ?, ?, ?)",
-                        (kind, trigger, label, params_json, summary, utc_now_iso()),
-                    )?;
-                    get_job_in(conn, job_id, &diag)?
-                        .ok_or_else(|| anyhow!("created job could not be read back"))
-                },
+                move |conn| insert_queued_job_in(conn, &kind, &trigger, &label, &params, &diag),
                 false,
                 false,
             )
@@ -557,11 +570,21 @@ impl Repository {
                 move |conn| -> anyhow::Result<Option<Map<String, Value>>> {
                     let Some(row) = query_opt(
                         conn,
-                        "SELECT params_json FROM jobs WHERE id = ?",
+                        "SELECT params_json, kind FROM jobs WHERE id = ?",
                         (job_id,),
                     )? else {
                         return Ok(None);
                     };
+                    // #30: replaying a check_updates job is a brand-new scan, so
+                    // the previous export links and derived counts are stale.
+                    // Other job kinds keep their counts (e.g. manual_urls
+                    // requeue must preserve total_items/done_items).
+                    let kind = row
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let clear_export = clear_export_text || kind == "check_updates";
                     let mut params = parse_job_params(
                         row.get("params_json").and_then(Value::as_str),
                     );
@@ -573,14 +596,19 @@ impl Repository {
                         "resume_count".to_owned(),
                         Value::from(resume_count + 1),
                     );
-                    let export_reset = if clear_export_text {
+                    let export_reset = if clear_export {
                         ", export_text = ''"
+                    } else {
+                        ""
+                    };
+                    let counts_reset = if kind == "check_updates" {
+                        ", total_items = 0, done_items = 0, failed_items = 0"
                     } else {
                         ""
                     };
                     let sql = format!(
                         "UPDATE jobs SET status = 'queued', error_message = '', started_at = NULL, finished_at = NULL,
-                                params_json = ?, params_summary_json = ? {export_reset}
+                                params_json = ?, params_summary_json = ? {export_reset}{counts_reset}
                            WHERE id = ? AND status NOT IN ('queued', 'scanning', 'running') RETURNING id"
                     );
                     let params_json =
@@ -828,7 +856,39 @@ impl Repository {
                         conn,
                         "
                         DELETE FROM jobs WHERE id IN (
-                            SELECT id FROM jobs WHERE status NOT IN ('queued', 'scanning', 'running')
+                            SELECT id FROM jobs
+                            WHERE status NOT IN ('queued', 'scanning', 'running')
+                              AND id NOT IN (
+                                  SELECT latest.id
+                                  FROM jobs AS latest
+                                  JOIN targets AS t
+                                    ON t.baseline_pending = 1
+                                   AND t.id = CAST(
+                                       json_extract(
+                                           CASE WHEN json_valid(latest.params_json)
+                                                THEN latest.params_json ELSE '{}' END,
+                                           '$.target_id'
+                                       ) AS INTEGER
+                                   )
+                                  WHERE latest.kind = 'baseline_sync'
+                                    AND latest.status IN ('failed', 'cancelled')
+                                    AND latest.id = (
+                                        SELECT candidate.id
+                                        FROM jobs AS candidate
+                                        WHERE candidate.kind = 'baseline_sync'
+                                          AND candidate.status IN ('failed', 'cancelled')
+                                          AND CAST(
+                                              json_extract(
+                                                  CASE WHEN json_valid(candidate.params_json)
+                                                       THEN candidate.params_json ELSE '{}' END,
+                                                  '$.target_id'
+                                              ) AS INTEGER
+                                          ) = t.id
+                                        ORDER BY COALESCE(candidate.finished_at, candidate.created_at) DESC,
+                                                 candidate.id DESC
+                                        LIMIT 1
+                                    )
+                              )
                             ORDER BY COALESCE(finished_at, created_at) DESC, id DESC LIMIT -1 OFFSET ?
                         )
                         ",

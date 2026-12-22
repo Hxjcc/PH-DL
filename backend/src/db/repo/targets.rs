@@ -6,6 +6,7 @@ use anyhow::anyhow;
 use rusqlite::Connection;
 use serde_json::{Map, Value};
 
+use super::jobs::insert_queued_job_in;
 use super::{
     Counts, DiagnosticHandle, Repository, TargetVideoCounts, json_i64_field, json_str_field,
     json_str_or_empty, json_truthy, local_day_start_utc, local_today_date, normalize_site,
@@ -25,6 +26,23 @@ pub struct TargetUpsert {
     pub display_name: String,
     pub site: String,
     pub init_baseline: bool,
+}
+
+/// Result of atomically upserting a target together with its optional
+/// initial baseline job.
+pub type TargetWithBaselineJob = (Map<String, Value>, Option<Map<String, Value>>);
+
+/// Internal metadata keys attached to the target map returned by the atomic
+/// upsert path. API handlers use them to report whether the target row was
+/// created and whether an already active baseline job was reused without a
+/// second query. The keys are never persisted and are stripped before the
+/// target is serialized.
+pub const TARGET_META_CREATED: &str = "__phdl_created";
+pub const TARGET_META_BASELINE_REUSED: &str = "__phdl_baseline_reused";
+
+struct TargetUpsertOutcome {
+    target: Map<String, Value>,
+    created: bool,
 }
 
 impl Default for TargetUpsert {
@@ -112,21 +130,46 @@ fn get_target_in(
     }))
 }
 
+fn target_identity_type(norm_site: &str, norm_type: &str) -> String {
+    if norm_type == "pornstar" {
+        match norm_site {
+            "pornhub" => "model".to_owned(),
+            "xhamster" => "creator".to_owned(),
+            _ => norm_type.to_owned(),
+        }
+    } else {
+        norm_type.to_owned()
+    }
+}
+
+/// Resolve the canonical target identity used by every lookup: normalized
+/// site, normalized username (`_currentUser_` for self collections), normalized
+/// target type and the type-insensitive identity bucket (PornHub
+/// `model`/`pornstar`, xHamster `creator`/`pornstar`).
+fn resolve_target_identity(
+    site: &str,
+    username: &str,
+    target_type: &str,
+) -> (String, String, String, String) {
+    let norm_site = normalize_site(site);
+    let norm_type = normalized_target_type(target_type, &norm_site);
+    let is_current_user =
+        norm_type == "liked" || (norm_site == "xhamster" && norm_type == "favorites");
+    let norm_user = if is_current_user {
+        "_currentUser_".to_owned()
+    } else {
+        username.trim().to_owned()
+    };
+    let identity_type = target_identity_type(&norm_site, &norm_type);
+    (norm_site, norm_user, norm_type, identity_type)
+}
+
 fn find_target_by_identity(
     conn: &Connection,
     norm_site: &str,
     norm_user: &str,
-    norm_type: &str,
+    identity_type: &str,
 ) -> anyhow::Result<Option<Map<String, Value>>> {
-    let identity_type = if norm_type == "pornstar" {
-        match norm_site {
-            "pornhub" => "model",
-            "xhamster" => "creator",
-            _ => norm_type,
-        }
-    } else {
-        norm_type
-    };
     query_opt(
         conn,
         &format!(
@@ -184,6 +227,146 @@ fn normalized_target_type(raw: &str, norm_site: &str) -> String {
     } else {
         raw.trim().to_lowercase()
     }
+}
+
+fn baseline_sync_label(target: &Map<String, Value>) -> String {
+    let label_name = target
+        .get("display_name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .or_else(|| target.get("username").and_then(Value::as_str))
+        .unwrap_or("");
+    let target_type = target
+        .get("target_type")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    format!("初始化基线: {label_name} ({target_type})")
+}
+
+/// Upsert a target inside an existing write transaction.
+fn upsert_target_in(
+    conn: &Connection,
+    spec: &TargetUpsert,
+    diag: &DiagnosticHandle,
+) -> anyhow::Result<TargetUpsertOutcome> {
+    let (norm_site, norm_user, norm_type, identity_type) =
+        resolve_target_identity(&spec.site, &spec.username, &spec.target_type);
+    if let Some(existing) = find_target_by_identity(conn, &norm_site, &norm_user, &identity_type)? {
+        let existing_id = json_i64_field(&existing, "id");
+        // Importing an existing target must not reset user preferences:
+        // enabled is only changed through an explicit PATCH, quality and
+        // profile fields are updated only when a non-empty value is supplied.
+        execute_sql(
+            conn,
+            "
+            UPDATE targets
+            SET preferred_quality = CASE WHEN ? != '' THEN ? ELSE preferred_quality END,
+                avatar_url = CASE WHEN ? != '' THEN ? ELSE avatar_url END,
+                display_name = CASE WHEN ? != '' THEN ? ELSE display_name END,
+                baseline_pending = CASE WHEN ? AND last_checked_at IS NULL THEN 1 ELSE baseline_pending END
+            WHERE id = ?
+            ",
+            (
+                spec.preferred_quality.trim(),
+                spec.preferred_quality.trim(),
+                spec.avatar_url.trim(),
+                spec.avatar_url.trim(),
+                spec.display_name.trim(),
+                spec.display_name.trim(),
+                i64::from(spec.init_baseline),
+                existing_id,
+            ),
+        )?;
+        let target = get_target_in(conn, existing_id, diag)?
+            .ok_or_else(|| anyhow!("updated target missing"))?;
+        return Ok(TargetUpsertOutcome {
+            target,
+            created: false,
+        });
+    }
+    let target = insert_target_in(
+        conn,
+        &norm_site,
+        &norm_user,
+        &norm_type,
+        spec.enabled,
+        &spec.preferred_quality,
+        &spec.avatar_url,
+        &spec.display_name,
+        spec.init_baseline,
+        diag,
+    )?;
+    Ok(TargetUpsertOutcome {
+        target,
+        created: true,
+    })
+}
+
+/// True when the target already has a queued, scanning or running baseline job.
+fn active_baseline_job_exists_in(conn: &Connection, target_id: i64) -> anyhow::Result<bool> {
+    Ok(query_opt(
+        conn,
+        "
+        SELECT 1 FROM jobs
+        WHERE kind = 'baseline_sync'
+          AND status IN ('queued', 'scanning', 'running')
+          AND CASE WHEN json_valid(params_json)
+              THEN CAST(json_extract(params_json, '$.target_id') AS INTEGER) END = ?
+        LIMIT 1
+        ",
+        (target_id,),
+    )?
+    .is_some())
+}
+
+/// Build the conditional update clauses shared by `update_target_profile` and
+/// `update_target_profile_by_username`.
+///
+/// - `avatar_url` is updated only for a non-empty value.
+/// - `display_name` is updated only for a non-empty value AND when the stored
+///   name is empty or still the automatic default (equal to the username after
+///   trimming and lowercasing). A non-empty custom alias is never overwritten by
+///   a scan result.
+/// - Empty inputs never clear stored values.
+///
+/// Returns `(set_clauses, guard_clauses, set_params, guard_params,
+/// touches_display)`.
+fn profile_update_parts(
+    avatar: &str,
+    display: &str,
+) -> (
+    Vec<&'static str>,
+    Vec<&'static str>,
+    Vec<SqlValue>,
+    Vec<SqlValue>,
+    bool,
+) {
+    let mut sets: Vec<&'static str> = Vec::new();
+    let mut guards: Vec<&'static str> = Vec::new();
+    let mut set_params: Vec<SqlValue> = Vec::new();
+    let mut guard_params: Vec<SqlValue> = Vec::new();
+    if !avatar.is_empty() {
+        sets.push("avatar_url = ?");
+        set_params.push(SqlValue::Text(avatar.to_owned()));
+        guards.push("avatar_url IS NOT ?");
+        guard_params.push(SqlValue::Text(avatar.to_owned()));
+    }
+    if !display.is_empty() {
+        sets.push(
+            "display_name = CASE WHEN COALESCE(TRIM(display_name), '') = '' \
+             OR LOWER(TRIM(display_name)) = LOWER(TRIM(username)) \
+             THEN ? ELSE display_name END",
+        );
+        set_params.push(SqlValue::Text(display.to_owned()));
+        guards.push(
+            "((COALESCE(TRIM(display_name), '') = '' \
+              OR LOWER(TRIM(display_name)) = LOWER(TRIM(username))) \
+              AND display_name IS NOT ?)",
+        );
+        guard_params.push(SqlValue::Text(display.to_owned()));
+    }
+    let touches_display = !display.is_empty();
+    (sets, guards, set_params, guard_params, touches_display)
 }
 
 impl Repository {
@@ -417,64 +600,81 @@ impl Repository {
     }
 
     pub async fn upsert_target(&self, spec: &TargetUpsert) -> anyhow::Result<Map<String, Value>> {
-        let norm_site = normalize_site(&spec.site);
-        let norm_type = normalized_target_type(&spec.target_type, &norm_site);
-        let is_current_user =
-            norm_type == "liked" || (norm_site == "xhamster" && norm_type == "favorites");
-        let norm_user = if is_current_user {
-            "_currentUser_".to_owned()
-        } else {
-            spec.username.trim().to_owned()
-        };
-        let enabled = spec.enabled;
-        let preferred_quality = spec.preferred_quality.clone();
-        let avatar_url = spec.avatar_url.clone();
-        let display_name = spec.display_name.clone();
-        let init_baseline = spec.init_baseline;
+        let spec = spec.clone();
         let diag = self.diagnostic.clone();
         self.db
             .with_write_tx(move |conn| -> anyhow::Result<Map<String, Value>> {
-                if let Some(existing) =
-                    find_target_by_identity(conn, &norm_site, &norm_user, &norm_type)?
-                {
-                    let existing_id = json_i64_field(&existing, "id");
-                    execute_sql(
-                        conn,
-                        "
-                        UPDATE targets
-                        SET enabled = ?, preferred_quality = ?,
-                            avatar_url = CASE WHEN ? != '' THEN ? ELSE avatar_url END,
-                            display_name = CASE WHEN ? != '' THEN ? ELSE display_name END,
-                            baseline_pending = CASE WHEN ? AND last_checked_at IS NULL THEN 1 ELSE baseline_pending END
-                        WHERE id = ?
-                        ",
-                        (
-                            i64::from(enabled),
-                            preferred_quality.trim(),
-                            avatar_url.trim(),
-                            avatar_url.trim(),
-                            display_name.trim(),
-                            display_name.trim(),
-                            i64::from(init_baseline),
-                            existing_id,
-                        ),
-                    )?;
-                    return get_target_in(conn, existing_id, &diag)?
-                        .ok_or_else(|| anyhow!("updated target missing"));
-                }
-                insert_target_in(
-                    conn,
-                    &norm_site,
-                    &norm_user,
-                    &norm_type,
-                    enabled,
-                    &preferred_quality,
-                    &avatar_url,
-                    &display_name,
-                    init_baseline,
-                    &diag,
-                )
+                Ok(upsert_target_in(conn, &spec, &diag)?.target)
             })
+            .await
+    }
+
+    /// Atomically upsert a target and, when `spec.init_baseline` is set, insert
+    /// its initial queued `baseline_sync` job in the same SQLite transaction.
+    ///
+    /// Either both rows commit or neither does. Pass an empty `label` to derive
+    /// the standard `初始化基线: <name> (<type>)` label from the persisted target;
+    /// `pages` and `trigger` mirror the regular enqueue path.
+    pub async fn upsert_target_with_baseline_job(
+        &self,
+        spec: &TargetUpsert,
+        label: &str,
+        pages: &str,
+        trigger: &str,
+    ) -> anyhow::Result<TargetWithBaselineJob> {
+        let spec = spec.clone();
+        let label = label.to_owned();
+        let pages = pages.to_owned();
+        let trigger = trigger.to_owned();
+        let diag = self.diagnostic.clone();
+        self.db
+            .with_write_tx_opts(
+                move |conn| -> anyhow::Result<TargetWithBaselineJob> {
+                    let TargetUpsertOutcome {
+                        mut target,
+                        created,
+                    } = upsert_target_in(conn, &spec, &diag)?;
+                    let target_id = json_i64_field(&target, "id");
+                    let mut baseline_reused = false;
+                    let job = if spec.init_baseline {
+                        if active_baseline_job_exists_in(conn, target_id)? {
+                            // Reuse the in-flight baseline instead of queueing a
+                            // duplicate job for the same target.
+                            baseline_reused = true;
+                            None
+                        } else {
+                            let label = if label.is_empty() {
+                                baseline_sync_label(&target)
+                            } else {
+                                label
+                            };
+                            let mut params = Map::new();
+                            params.insert("target_id".to_owned(), Value::from(target_id));
+                            params.insert("pages".to_owned(), Value::String(pages));
+                            Some(insert_queued_job_in(
+                                conn,
+                                "baseline_sync",
+                                &trigger,
+                                &label,
+                                &params,
+                                &diag,
+                            )?)
+                        }
+                    } else {
+                        None
+                    };
+                    // Outcome markers are stripped by the API before serializing
+                    // the target; they are never written to SQLite.
+                    target.insert(TARGET_META_CREATED.to_owned(), Value::Bool(created));
+                    target.insert(
+                        TARGET_META_BASELINE_REUSED.to_owned(),
+                        Value::Bool(baseline_reused),
+                    );
+                    Ok((target, job))
+                },
+                true,
+                false,
+            )
             .await
     }
 
@@ -483,22 +683,15 @@ impl Repository {
         &self,
         spec: &TargetUpsert,
     ) -> anyhow::Result<(Map<String, Value>, bool)> {
-        let norm_site = normalize_site(&spec.site);
-        let norm_type = normalized_target_type(&spec.target_type, &norm_site);
-        let is_current_user =
-            norm_type == "liked" || (norm_site == "xhamster" && norm_type == "favorites");
-        let norm_user = if is_current_user {
-            "_currentUser_".to_owned()
-        } else {
-            spec.username.trim().to_owned()
-        };
+        let (norm_site, norm_user, norm_type, identity_type) =
+            resolve_target_identity(&spec.site, &spec.username, &spec.target_type);
         let avatar_url = spec.avatar_url.clone();
         let display_name = spec.display_name.clone();
         let diag = self.diagnostic.clone();
         self.db
             .with_write_tx(move |conn| -> anyhow::Result<(Map<String, Value>, bool)> {
                 if let Some(existing) =
-                    find_target_by_identity(conn, &norm_site, &norm_user, &norm_type)?
+                    find_target_by_identity(conn, &norm_site, &norm_user, &identity_type)?
                 {
                     let existing_id = json_i64_field(&existing, "id");
                     let clean_avatar = avatar_url.trim();
@@ -552,24 +745,26 @@ impl Repository {
         avatar_url: &str,
         display_name: &str,
     ) -> anyhow::Result<()> {
-        let mut sets = Vec::new();
-        let mut params: Vec<SqlValue> = Vec::new();
-        if !avatar_url.trim().is_empty() {
-            sets.push("avatar_url = ?");
-            params.push(SqlValue::Text(avatar_url.trim().to_owned()));
-        }
-        if !display_name.trim().is_empty() {
-            sets.push("display_name = ?");
-            params.push(SqlValue::Text(display_name.trim().to_owned()));
-        }
-        if sets.is_empty() {
+        let avatar = avatar_url.trim();
+        let display = display_name.trim();
+        if avatar.is_empty() && display.is_empty() {
             return Ok(());
         }
+        let (sets, guards, set_params, guard_params, touches_display) =
+            profile_update_parts(avatar, display);
+        // Only touch rows whose stored values actually differ and whose
+        // display name is still the automatic default. Repeating the same
+        // profile during a scan must not invalidate video caches.
+        let mut params = set_params;
         params.push(SqlValue::Integer(target_id));
-        let touches_display = !display_name.trim().is_empty();
+        params.extend(guard_params);
         self.db
             .execute_with_options(
-                &format!("UPDATE targets SET {} WHERE id = ?", sets.join(", ")),
+                &format!(
+                    "UPDATE targets SET {} WHERE id = ? AND ({})",
+                    sets.join(", "),
+                    guards.join(" OR ")
+                ),
                 params,
                 Some(touches_display),
                 false,
@@ -601,35 +796,31 @@ impl Repository {
         display_name: &str,
         site: &str,
     ) -> anyhow::Result<()> {
-        let mut sets = Vec::new();
-        let mut params: Vec<SqlValue> = Vec::new();
-        if !avatar_url.trim().is_empty() {
-            sets.push("avatar_url = ?");
-            params.push(SqlValue::Text(avatar_url.trim().to_owned()));
-        }
-        if !display_name.trim().is_empty() {
-            sets.push("display_name = ?");
-            params.push(SqlValue::Text(display_name.trim().to_owned()));
-        }
-        if sets.is_empty() {
+        let avatar = avatar_url.trim();
+        let display = display_name.trim();
+        if avatar.is_empty() && display.is_empty() {
             return Ok(());
         }
-        let norm_site = normalize_site(site);
-        let norm_type = if target_type.is_empty() {
-            "model".to_owned()
-        } else {
-            target_type.trim().to_lowercase()
-        };
+        let (norm_site, norm_user, _norm_type, identity_type) =
+            resolve_target_identity(site, username, target_type);
+        let (sets, guards, set_params, guard_params, touches_display) =
+            profile_update_parts(avatar, display);
+        let mut params = set_params;
         params.push(SqlValue::Text(norm_site));
-        params.push(SqlValue::Text(username.trim().to_owned()));
-        params.push(SqlValue::Text(norm_type));
+        params.push(SqlValue::Text(norm_user));
+        params.push(SqlValue::Text(identity_type));
+        params.extend(guard_params);
+        // Only update when at least one provided field differs from the row.
         self.db
-            .execute(
+            .execute_with_options(
                 &format!(
-                    "UPDATE targets SET {} WHERE site = ? AND LOWER(username) = LOWER(?) AND target_type = ?",
-                    sets.join(", ")
+                    "UPDATE targets SET {} WHERE site = ? AND LOWER(TRIM(username)) = LOWER(?) AND ({TARGET_IDENTITY_TYPE}) = ? AND ({})",
+                    sets.join(", "),
+                    guards.join(" OR ")
                 ),
                 params,
+                Some(touches_display),
+                false,
             )
             .await?;
         Ok(())
@@ -952,7 +1143,19 @@ impl Repository {
         };
         if !updates.is_empty() {
             self.db
-                .executemany("UPDATE targets SET download_gap=? WHERE id=?", updates)
+                .with_write_tx_opts(
+                    move |conn| -> anyhow::Result<()> {
+                        let mut stmt = conn.prepare(
+                            "UPDATE targets SET download_gap=? WHERE id=? AND download_gap != ?",
+                        )?;
+                        for (gap, target_id) in updates {
+                            stmt.execute((gap, target_id, gap))?;
+                        }
+                        Ok(())
+                    },
+                    false,
+                    false,
+                )
                 .await?;
         }
         Ok(())
@@ -960,9 +1163,11 @@ impl Repository {
 
     pub async fn set_target_download_gap(&self, target_id: i64, gap: i64) -> anyhow::Result<()> {
         self.db
-            .execute(
-                "UPDATE targets SET download_gap=? WHERE id=?",
-                (gap, target_id),
+            .execute_with_options(
+                "UPDATE targets SET download_gap=? WHERE id=? AND download_gap != ?",
+                (gap, target_id, gap),
+                Some(false),
+                false,
             )
             .await?;
         Ok(())
@@ -975,9 +1180,11 @@ impl Repository {
     ) -> anyhow::Result<()> {
         let clamped = known_pages.max(0);
         self.db
-            .execute(
-                "UPDATE targets SET known_pages=? WHERE id=?",
-                (clamped, target_id),
+            .execute_with_options(
+                "UPDATE targets SET known_pages=? WHERE id=? AND known_pages != ?",
+                (clamped, target_id, clamped),
+                Some(false),
+                false,
             )
             .await?;
         Ok(())

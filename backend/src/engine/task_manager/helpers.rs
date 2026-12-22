@@ -488,7 +488,7 @@ pub fn list_temp_files_in(temp_root: &Path) -> Vec<TempFileEntry> {
             .unwrap_or_default();
         let verified = checkpoint
             .as_ref()
-            .is_some_and(|cp| !cp.etag.is_empty() && size <= cp.total);
+            .is_some_and(|cp| cp.has_usable_validator() && size <= cp.total);
         results.push(TempFileEntry {
             site: infer_temp_site(temp_root, &tmp),
             name,
@@ -689,7 +689,7 @@ pub fn retry_checkpoint(
             }
         }
         let quality = cp
-            .filter(|c| !c.etag.is_empty())
+            .filter(|c| c.has_usable_validator())
             .map(|c| c.quality)
             .unwrap_or_default();
         return (raw.to_owned(), saved as i64, quality, false);

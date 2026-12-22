@@ -869,6 +869,7 @@ watch(overviewVideosSignature, (next, prev) => {
 
 watch(() => store.historyRevision, () => {
   invalidateQueryCache()
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
   if (!routeActive || isDefaultFilters()) return
   clearTimeout(historyRefreshTimer ?? undefined)
   historyRefreshTimer = setTimeout(() => {
@@ -965,6 +966,9 @@ watch(
 onViewActivated(() => {
   updateDesktopLayout()
   desktopMedia?.addEventListener('change', updateDesktopLayout)
+  if (typeof document !== 'undefined') {
+    document.addEventListener?.('visibilitychange', handleHistoryVisibilityChange)
+  }
   routeActive = true
   scheduleFullMobileItems()
   const staleMs = store.wsConnected ? 30_000 : 5_000
@@ -987,11 +991,17 @@ onViewActivated(() => {
       return
     }
     if (store.hydratedFromCache) {
-      if (store.hasRouteCache('history')) scheduleAdjacentPrefetch()
+      if (store.hasRouteCache('history')) {
+        scheduleAdjacentPrefetch()
+      } else if (store.historyDirty) {
+        if (isDefaultFilters()) void store.ensureHistory()
+        else loadVideos({ silent: initialHydratedList, includeMeta: true })
+      }
       return
     }
     if (!store.hasRouteCache('history')) {
-      loadVideos({ silent: false, includeMeta: true })
+      if (store.historyDirty && store.historyCache !== null) void store.ensureHistory()
+      else loadVideos({ silent: false, includeMeta: true })
     } else if (Date.now() - store.historyLoadedAt > staleMs) {
       loadVideos({ silent: true, includeMeta: true })
     } else {
@@ -1011,12 +1021,31 @@ onViewActivated(() => {
     return
   }
   if (!appliedMatchesCurrent || !store.hasRouteCache('history') || Date.now() - store.historyLoadedAt > staleMs) {
-    loadVideos({ silent: items.value.length > 0, includeMeta: true })
+    if (store.historyDirty && store.historyCache !== null) void store.ensureHistory()
+    else loadVideos({ silent: items.value.length > 0, includeMeta: true })
   }
 })
 
+function handleHistoryVisibilityChange() {
+  if (typeof document === 'undefined' || document.visibilityState === 'hidden' || !routeActive) return
+  const applied = lastApplied
+  const needsRefresh =
+    applied === null ||
+    applied.key !== currentQueryCacheKey() ||
+    applied.revision !== store.historyRevision
+  if (!needsRefresh) return
+  if (isDefaultFilters()) {
+    void store.ensureHistory()
+  } else {
+    void loadVideos({ silent: items.value.length > 0, includeMeta: true })
+  }
+}
+
 function stopHistoryRequests() {
   desktopMedia?.removeEventListener('change', updateDesktopLayout)
+  if (typeof document !== 'undefined') {
+    document.removeEventListener?.('visibilitychange', handleHistoryVisibilityChange)
+  }
   cancelMobileHydrate?.()
   cancelMobileHydrate = null
   routeActive = false

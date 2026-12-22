@@ -235,6 +235,7 @@ type CachedClient = Mutex<Option<(Option<String>, wreq::Client)>>;
 struct AvatarCacheInner {
     semaphore: Arc<Semaphore>,
     inflight: InflightMap,
+    target_locks: Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
     fetcher: AvatarFetcher,
 }
 
@@ -273,9 +274,38 @@ impl AvatarCacheService {
             inner: Arc::new(AvatarCacheInner {
                 semaphore: Arc::new(Semaphore::new(max_concurrent_fetches.max(1))),
                 inflight: Mutex::new(HashMap::new()),
+                target_locks: Mutex::new(HashMap::new()),
                 fetcher,
             }),
         }
+    }
+
+    fn target_lock(&self, target_id: i64) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .inner
+            .target_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        locks
+            .entry(target_id)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    /// Serialize cached-avatar removal with in-flight cache writes for one
+    /// target, so a late fetch cannot recreate files after the target is
+    /// deleted or its avatar version changed.
+    pub async fn remove_target_avatar_files(&self, data_dir: &Path, target_id: i64) {
+        if target_id <= 0 {
+            return;
+        }
+        let lock = self.target_lock(target_id);
+        let _guard = lock.lock().await;
+        let dir = data_dir.to_path_buf();
+        let _ = tokio::task::spawn_blocking(move || {
+            remove_target_avatar_files(&dir, target_id, None);
+        })
+        .await;
     }
 
     pub async fn get_target_avatar(
@@ -396,6 +426,36 @@ async fn fetch_and_cache(
         return None;
     }
     let (ext, mime) = detect_avatar_image(&raw)?;
+    // Publish under a per-target lock and re-check that the target still
+    // exists with the same avatar version. Deletion and version changes use
+    // the same lock, so a fetch that outlived the target cannot leave an
+    // orphaned cache file behind.
+    let lock = {
+        let mut locks = inner
+            .target_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        locks
+            .entry(target_id)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    };
+    let _guard = lock.lock().await;
+    let current = repo.get_target(target_id).await.ok().flatten()?;
+    let current_url = current
+        .get("avatar_url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let current_site = normalize_site(
+        current
+            .get("site")
+            .and_then(Value::as_str)
+            .unwrap_or("pornhub"),
+    );
+    if avatar_cache_version(current_url, &current_site) != version {
+        return None;
+    }
     let dir = data_dir.to_path_buf();
     let ver = version.to_owned();
     let raw_for_write = raw.clone();

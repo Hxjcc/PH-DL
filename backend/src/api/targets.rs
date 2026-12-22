@@ -15,15 +15,15 @@ use serde_json::{Map, Value, json};
 use super::{parse_query, query_get};
 
 use crate::config::RuntimeSettings;
+use crate::db::repo::targets::{TARGET_META_BASELINE_REUSED, TARGET_META_CREATED};
 use crate::db::repo::{TargetUpsert, normalize_site};
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, is_sqlite_integrity_error};
 use crate::parsers::client::{TaskHttpClientConfig, TaskHttpContext};
 use crate::parsers::list_scanner::parse_page_specs;
 use crate::parsers::pornhub::target::resolve_target_type;
 use crate::parsers::xhamster::profile::resolve_xhamster_target_with_profile;
 use crate::services::avatar_cache::{
     attach_avatar_cache_url, find_cached_target_avatar, is_valid_avatar_version,
-    remove_target_avatar_files,
 };
 use crate::state::{AppState, TargetProbeMode, TargetProbeResult};
 
@@ -177,7 +177,31 @@ async fn enqueue_baseline_job(
 }
 
 fn target_json(target: &Map<String, Value>) -> Value {
-    Value::Object(attach_avatar_cache_url(target))
+    let mut attached = attach_avatar_cache_url(target);
+    // Upsert outcome markers are internal to the request and never serialized.
+    attached.remove(TARGET_META_CREATED);
+    attached.remove(TARGET_META_BASELINE_REUSED);
+    Value::Object(attached)
+}
+
+/// Type-insensitive identity bucket matching `TARGET_IDENTITY_TYPE` in the
+/// database schema: PornHub `model`/`pornstar` collapse to `model`, xHamster
+/// `creator`/`pornstar` collapse to `creator`.
+fn canonical_identity_type(site: &str, target_type: &str) -> String {
+    match (site, target_type.trim().to_lowercase().as_str()) {
+        ("pornhub", "model" | "pornstar") => "model".to_owned(),
+        ("xhamster", "creator" | "pornstar") => "creator".to_owned(),
+        (_, other) => other.to_owned(),
+    }
+}
+
+struct PreparedBatchTarget {
+    site: String,
+    username: String,
+    target_type: String,
+    display_name: String,
+    avatar_url: String,
+    preferred_quality: String,
 }
 
 fn build_probe_context(
@@ -446,13 +470,11 @@ pub async fn create_target(
         site: norm_site,
         init_baseline: payload.init_baseline,
     };
-    let target = state.repo.upsert_target(&spec).await?;
+    let (target, baseline_job) = state
+        .tasks
+        .enqueue_target_with_baseline(&spec, &payload.baseline_pages)
+        .await?;
     state.events.broadcast("targets_changed", json!({}));
-    let baseline_job = if payload.init_baseline {
-        enqueue_baseline_job(&state, &target, &payload.baseline_pages).await?
-    } else {
-        None
-    };
     state.events.broadcast("overview_changed", json!({}));
     Ok(Json(json!({
         "target": target_json(&target),
@@ -630,8 +652,10 @@ pub async fn batch_create_targets(
         }
     }
 
-    let mut created: Vec<Map<String, Value>> = Vec::new();
-    let mut jobs: Vec<Value> = Vec::new();
+    // Resolve every item first so auto-probed identities participate in the
+    // same canonical deduplication as explicitly typed entries.
+    let mut prepared: Vec<PreparedBatchTarget> = Vec::new();
+    let mut seen_identities: HashSet<(String, String, String)> = HashSet::new();
     let mut skipped_channels: Vec<String> = Vec::new();
     for item in &payload.items {
         let item_site = normalize_site(&item.site);
@@ -697,12 +721,26 @@ pub async fn batch_create_targets(
                 } else {
                     "model".to_owned()
                 };
-            if normalized != "liked" && uname.is_empty() {
+            if normalized == "liked" {
+                uname = "_currentUser_".to_owned();
+            } else if uname.is_empty() {
                 continue;
             }
             normalized
         };
 
+        // Canonical dedup: equivalent identities (case/whitespace aliases,
+        // PornHub model/pornstar, xHamster creator/pornstar, self collections)
+        // collapse to one target. The first occurrence keeps its explicit
+        // fields and input order.
+        let identity = (
+            item_site.clone(),
+            uname.trim().to_lowercase(),
+            canonical_identity_type(&item_site, &utype),
+        );
+        if !seen_identities.insert(identity) {
+            continue;
+        }
         let display_name = if item.display_name.trim().is_empty() {
             resolved_dn
         } else {
@@ -713,55 +751,71 @@ pub async fn batch_create_targets(
         } else {
             item.avatar_url.trim().to_owned()
         };
-        let spec = TargetUpsert {
+        prepared.push(PreparedBatchTarget {
+            site: item_site,
             username: uname,
             target_type: utype,
-            enabled: true,
-            preferred_quality: item.preferred_quality.clone(),
-            avatar_url,
             display_name,
-            site: item_site,
+            avatar_url,
+            preferred_quality: item.preferred_quality.clone(),
+        });
+    }
+
+    let mut created: Vec<Map<String, Value>> = Vec::new();
+    let mut existing_count = 0usize;
+    let mut jobs: Vec<Value> = Vec::new();
+    let mut queued_baseline_count = 0usize;
+    let mut reused_baseline_count = 0usize;
+    for item in prepared {
+        let spec = TargetUpsert {
+            username: item.username,
+            target_type: item.target_type,
+            enabled: true,
+            preferred_quality: item.preferred_quality,
+            avatar_url: item.avatar_url,
+            display_name: item.display_name,
+            site: item.site,
             init_baseline: payload.init_baseline,
         };
-        let target = state.repo.upsert_target(&spec).await?;
-        let baseline_job = if payload.init_baseline {
-            enqueue_baseline_job(&state, &target, &payload.baseline_pages).await?
+        let (mut target, baseline_job) = state
+            .tasks
+            .enqueue_target_with_baseline(&spec, &payload.baseline_pages)
+            .await?;
+        let was_created = target
+            .remove(TARGET_META_CREATED)
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        let baseline_reused = target
+            .remove(TARGET_META_BASELINE_REUSED)
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        if was_created {
+            created.push(target);
         } else {
-            None
-        };
-        created.push(target);
+            existing_count += 1;
+        }
         if let Some(job) = baseline_job {
-            jobs.push(job);
+            queued_baseline_count += 1;
+            jobs.push(Value::Object(job));
+        } else if baseline_reused {
+            reused_baseline_count += 1;
         }
     }
 
-    if !created.is_empty() {
+    if !created.is_empty() || existing_count > 0 {
         state.events.broadcast("targets_changed", json!({}));
     }
     state.events.broadcast("overview_changed", json!({}));
     let targets: Vec<Value> = created.iter().map(target_json).collect();
     Ok(Json(json!({
         "created_count": created.len(),
+        "existing_count": existing_count,
+        "queued_baseline_count": queued_baseline_count,
+        "reused_baseline_count": reused_baseline_count,
         "targets": targets,
         "baseline_jobs": jobs,
         "skipped_channels": skipped_channels,
     })))
-}
-
-fn is_sqlite_integrity_error(err: &anyhow::Error) -> bool {
-    let by_type = err
-        .chain()
-        .any(|cause| match cause.downcast_ref::<rusqlite::Error>() {
-            Some(rusqlite::Error::SqliteFailure(error, _)) => {
-                error.code == rusqlite::ErrorCode::ConstraintViolation
-            }
-            _ => false,
-        });
-    if by_type {
-        return true;
-    }
-    let text = err.to_string().to_ascii_lowercase();
-    text.contains("unique constraint failed") || text.contains("constraint failed")
 }
 
 pub async fn update_target(
@@ -896,10 +950,10 @@ pub async fn delete_target(
         return Err(AppError::NotFound("目标不存在".to_owned()));
     }
     let data_dir = state.env.resolved_data_dir();
-    let _ = tokio::task::spawn_blocking(move || {
-        remove_target_avatar_files(&data_dir, target_id, None);
-    })
-    .await;
+    state
+        .avatars
+        .remove_target_avatar_files(&data_dir, target_id)
+        .await;
     state.events.broadcast("history_changed", json!({}));
     state
         .events

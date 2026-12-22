@@ -39,6 +39,7 @@ import { computeJobLiveMetrics, resolveJobVisual } from '../utils/jobMeta'
 import { parseVideoLinks } from '../utils/videoLinks'
 import { extractTargetFromInput, parseTargetUsernames } from '../utils/targetInput'
 import { parseSpecificVideoDraft, serializeSpecificVideoSpecs } from '../utils/specificVideos'
+import { MAX_PAGE_SCOPE, validatePageNumber, validatePageRange } from '../utils/formLimits'
 import { scheduleAfterPaint } from '../utils/afterPaint'
 import { resolveTargetAvatarUrls } from '../utils/avatarCache'
 import SoftAvatar from '../components/SoftAvatar.vue'
@@ -152,8 +153,20 @@ const ignoredLinksText = computed(() => {
     duplicates && `${duplicates} 条重复链接`,
   ].filter(Boolean).join('、')
 })
+const pageRangeError = computed(() =>
+  pageMode.value === 'range' ? validatePageRange(pageStart.value, pageEnd.value).message : ''
+)
+const specificPageError = computed(() =>
+  videoMode.value === 'specific' ? validatePageNumber(specificPage.value, '指定视频页码') : ''
+)
+const downloadScopeError = computed(() => {
+  if (sourceTab.value !== 'target') return ''
+  return videoMode.value === 'specific' ? specificPageError.value : pageRangeError.value
+})
 const cannotSubmit = computed(() =>
-  submitting.value || (sourceTab.value === 'urls' && parsedUrls.value.length === 0)
+  submitting.value ||
+  (sourceTab.value === 'urls' && parsedUrls.value.length === 0) ||
+  downloadScopeError.value !== ''
 )
 
 const selectedQualities = computed(() =>
@@ -178,28 +191,26 @@ function clearQuality() {
   form.quality = ''
 }
 
-function normalizePageRange() {
-  const start = Math.max(1, Math.trunc(Number(pageStart.value)) || 1)
-  const end = Math.max(start, Math.trunc(Number(pageEnd.value)) || start)
-  pageStart.value = start
-  pageEnd.value = end
+function buildPageRangeSpec() {
+  const start = pageStart.value
+  const end = pageEnd.value
+  if (start === '' || end === '') return ''
+  return Number(start) === Number(end) ? String(start) : `${start}-${end}`
 }
 
-function normalizeSpecificPage() {
-  specificPage.value = Math.max(1, Math.trunc(Number(specificPage.value)) || 1)
-}
-
-watch([pageMode, pageStart, pageEnd], () => {
-  if (pageMode.value === 'all') {
+watch([pageMode, pageStart, pageEnd, videoMode], () => {
+  if (videoMode.value === 'specific' || pageMode.value === 'all') {
     form.pages = ''
     return
   }
-  const start = Math.max(1, Math.trunc(Number(pageStart.value)) || 1)
-  const end = Math.max(start, Math.trunc(Number(pageEnd.value)) || start)
-  form.pages = start === end ? String(start) : `${start}-${end}`
+  form.pages = buildPageRangeSpec()
 })
 
 function parseSpecificDraft(raw: string, currentTags: readonly string[]) {
+  if (specificPageError.value) {
+    store.notify(specificPageError.value, 'warning')
+    return false
+  }
   const { tags, invalidFound } = parseSpecificVideoDraft(raw, currentTags, specificPage.value)
   if (invalidFound) {
     store.notify('序号格式应为 1,3-5', 'warning')
@@ -211,18 +222,12 @@ function parseSpecificDraft(raw: string, currentTags: readonly string[]) {
 watch([videoMode, specificPage, specificPositions], () => {
   if (videoMode.value !== 'specific') {
     form.videos = ''
-    if (pageMode.value === 'all') {
-      form.pages = ''
-    } else {
-      const start = Math.max(1, Math.trunc(Number(pageStart.value)) || 1)
-      const end = Math.max(start, Math.trunc(Number(pageEnd.value)) || start)
-      form.pages = start === end ? String(start) : `${start}-${end}`
-    }
     return
   }
-  const page = Math.max(1, Math.trunc(Number(specificPage.value)) || 1)
   form.pages = ''
-  form.videos = serializeSpecificVideoSpecs(specificPositions.value, page)
+  form.videos = specificPageError.value
+    ? ''
+    : serializeSpecificVideoSpecs(specificPositions.value, specificPage.value)
 })
 
 const form = reactive<DownloadForm>({
@@ -787,6 +792,10 @@ function handleSubsPicked(picked: SubscriptionItem[], opts: { site?: SiteKey } =
 }
 
 async function submitDownload() {
+  if (sourceTab.value === 'target' && downloadScopeError.value) {
+    store.notify(downloadScopeError.value, 'warning')
+    return
+  }
   if (cannotSubmit.value) {
     if (!submitting.value) store.notify('请粘贴或导入至少一条有效视频链接', 'warning')
     return
@@ -1337,12 +1346,12 @@ async function handleClearTemp() {
                             从第 1 页扫描至末页
                           </div>
                           <div :class="['mode-panel scope-range', { 'mode-panel-inactive': downloadScope !== 'range' }]" :inert="downloadScope !== 'range'" :aria-hidden="downloadScope !== 'range'">
-                            <Input v-model="pageStart" type="number" :min="1" class="min-w-0 px-2 text-base sm:text-xs" aria-label="起始页码" @blur="normalizePageRange" />
+                            <Input v-model="pageStart" type="number" :min="1" :max="MAX_PAGE_SCOPE" :step="1" class="min-w-0 px-2 text-base sm:text-xs" aria-label="起始页码" />
                             <span class="text-[11px] text-muted-foreground">至</span>
-                            <Input v-model="pageEnd" type="number" :min="1" class="min-w-0 px-2 text-base sm:text-xs" aria-label="结束页码" @blur="normalizePageRange" />
+                            <Input v-model="pageEnd" type="number" :min="1" :max="MAX_PAGE_SCOPE" :step="1" class="min-w-0 px-2 text-base sm:text-xs" aria-label="结束页码" />
                           </div>
                           <div :class="['mode-panel scope-specific', { 'mode-panel-inactive': downloadScope !== 'specific' }]" :inert="downloadScope !== 'specific'" :aria-hidden="downloadScope !== 'specific'">
-                            <Input v-model="specificPage" type="number" :min="1" class="min-w-0 px-2 text-base sm:text-xs" title="页码" aria-label="指定视频页码" @blur="normalizeSpecificPage" />
+                            <Input v-model="specificPage" type="number" :min="1" :max="MAX_PAGE_SCOPE" :step="1" class="min-w-0 px-2 text-base sm:text-xs" title="页码" aria-label="指定视频页码" />
                             <TagsInput
                               v-model="specificPositions"
                               :commit-keys="['Enter', ';', '；']"
@@ -1355,6 +1364,7 @@ async function handleClearTemp() {
                           </div>
                         </div>
                       </div>
+                      <p v-if="downloadScopeError" role="alert" class="mt-1.5 text-[11px] text-red-500">{{ downloadScopeError }}</p>
                     </div>
 
                     <div

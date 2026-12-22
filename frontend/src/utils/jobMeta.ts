@@ -290,6 +290,8 @@ export function resolveItemUploaderLabel(
 export function resolveJobCategory(job: VisualJob | null | undefined) {
   const kind = job?.kind || ''
   const params = job?.params || {}
+  // Check-update tasks can also return export links, but they are not pure export jobs.
+  if (kind === 'check_updates') return CATEGORY_MAP.check_updates
   const isExport = Boolean(params.export_only || (job?.has_export_text ?? job?.export_text))
   if (isExport) return CATEGORY_MAP.export
   if (kind === 'manual_target') return CATEGORY_MAP.target_download
@@ -299,7 +301,6 @@ export function resolveJobCategory(job: VisualJob | null | undefined) {
       ? CATEGORY_MAP.targeted_update
       : CATEGORY_MAP.auto_update
   }
-  if (kind === 'check_updates') return CATEGORY_MAP.check_updates
   if (kind === 'baseline_sync') return CATEGORY_MAP.baseline
   if (kind === 'resume_temp') return CATEGORY_MAP.resume
   if (kind === 'retry_items') {

@@ -818,6 +818,7 @@ async fn check_cookie_valid_with(
     proxy_url: Option<&str>,
     timeout: f64,
     deps: &CookieOpsDeps,
+    cancel: Option<&CancelFlag>,
 ) -> CookieCheckResult {
     let cookies = parse_cookie_string(Some(cookie_str));
     if cookies.is_empty() {
@@ -841,6 +842,9 @@ async fn check_cookie_valid_with(
     if let Some(transport) = &deps.transport {
         config = config.transport(transport.clone());
     }
+    if let Some(cancel) = cancel {
+        config = config.cancel(cancel.clone());
+    }
     let ctx = match TaskHttpContext::new(config) {
         Ok(ctx) => ctx,
         Err(err) => {
@@ -861,6 +865,13 @@ async fn check_cookie_valid_with(
     {
         Ok(response) => response,
         Err(err) => {
+            if err.is_cancelled() || ctx.is_cancelled() {
+                return CookieCheckResult {
+                    valid: false,
+                    message: "操作已取消".to_owned(),
+                    logged_in_username: String::new(),
+                };
+            }
             let message = if err.message().is_empty() {
                 "请求失败".to_owned()
             } else {
@@ -926,7 +937,14 @@ pub async fn check_cookie_valid(
     proxy_url: Option<&str>,
     timeout: f64,
 ) -> CookieCheckResult {
-    check_cookie_valid_with(cookie_str, proxy_url, timeout, &CookieOpsDeps::default()).await
+    check_cookie_valid_with(
+        cookie_str,
+        proxy_url,
+        timeout,
+        &CookieOpsDeps::default(),
+        None,
+    )
+    .await
 }
 
 /// Validate a PornHub cookie using injected dependencies.
@@ -936,7 +954,18 @@ pub async fn check_cookie_valid_with_deps(
     timeout: f64,
     deps: &CookieOpsDeps,
 ) -> CookieCheckResult {
-    check_cookie_valid_with(cookie_str, proxy_url, timeout, deps).await
+    check_cookie_valid_with(cookie_str, proxy_url, timeout, deps, None).await
+}
+
+/// Validate a PornHub cookie while honoring a task cancellation flag.
+pub async fn check_cookie_valid_with_deps_cancel(
+    cookie_str: &str,
+    proxy_url: Option<&str>,
+    timeout: f64,
+    deps: &CookieOpsDeps,
+    cancel: &CancelFlag,
+) -> CookieCheckResult {
+    check_cookie_valid_with(cookie_str, proxy_url, timeout, deps, Some(cancel)).await
 }
 
 /// Validate an xHamster cookie using injected dependencies.
@@ -945,6 +974,17 @@ pub async fn check_xhamster_cookie_valid_with_deps(
     proxy_url: Option<&str>,
     timeout: f64,
     deps: &CookieOpsDeps,
+) -> (bool, String, String) {
+    check_xhamster_cookie_valid_with_deps_cancel(cookie_str, proxy_url, timeout, deps, None).await
+}
+
+/// Validate an xHamster cookie while honoring an optional task cancellation flag.
+pub async fn check_xhamster_cookie_valid_with_deps_cancel(
+    cookie_str: &str,
+    proxy_url: Option<&str>,
+    timeout: f64,
+    deps: &CookieOpsDeps,
+    cancel: Option<&CancelFlag>,
 ) -> (bool, String, String) {
     if parse_cookie_string(Some(cookie_str)).is_empty() {
         return (false, "未配置 Cookie".to_owned(), String::new());
@@ -963,6 +1003,9 @@ pub async fn check_xhamster_cookie_valid_with_deps(
     if let Some(transport) = &deps.transport {
         config = config.transport(transport.clone());
     }
+    if let Some(cancel) = cancel {
+        config = config.cancel(cancel.clone());
+    }
     let ctx = match TaskHttpContext::new(config) {
         Ok(ctx) => ctx,
         Err(err) => {
@@ -978,12 +1021,13 @@ async fn finish_ph_login(
     timeout: f64,
     logged_in_username: &str,
     deps: &CookieOpsDeps,
+    cancel: Option<&CancelFlag>,
 ) -> LoginResult {
     let cookie_str = ctx.cookie_string(true);
     if cookie_str.is_empty() {
         return LoginResult::failure("PornHub 登录未返回任何 Cookie");
     }
-    let verify = check_cookie_valid_with(&cookie_str, proxy_url, timeout, deps).await;
+    let verify = check_cookie_valid_with(&cookie_str, proxy_url, timeout, deps, cancel).await;
     if !verify.valid {
         return LoginResult::failure(format!("PornHub 登录后校验失败: {}", verify.message));
     }
@@ -1146,6 +1190,7 @@ async fn ph_login_with_captcha(
                 options.timeout,
                 &logged_in_user,
                 &options.deps,
+                options.cancel.as_ref(),
             )
             .await;
         }
@@ -1295,6 +1340,7 @@ async fn ph_login_once(
                     options.timeout,
                     &logged_in_user,
                     &options.deps,
+                    options.cancel.as_ref(),
                 )
                 .await;
             }
@@ -1859,11 +1905,12 @@ async fn xh_finish_login(
     if cookie_str.is_empty() {
         return LoginResult::failure("xHamster 登录未返回任何 Cookie");
     }
-    let (valid, verify_msg, logged_in_user) = check_xhamster_cookie_valid_with_deps(
+    let (valid, verify_msg, logged_in_user) = check_xhamster_cookie_valid_with_deps_cancel(
         &cookie_str,
         options.proxy_url.as_deref(),
         options.timeout,
         &options.deps,
+        options.cancel.as_ref(),
     )
     .await;
     if !valid {

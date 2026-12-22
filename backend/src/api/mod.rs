@@ -92,6 +92,12 @@ pub(crate) fn json_response(status: StatusCode, value: serde_json::Value) -> Res
 }
 
 async fn health(State(state): State<AppState>) -> Response {
+    if !state.tasks.queue_recovered() {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"status": "queue_recovering", "version": APP_VERSION}),
+        );
+    }
     if state.runtime.worker_healthy() && state.tasks.worker_healthy() {
         json_response(
             StatusCode::OK,

@@ -101,6 +101,11 @@ pub struct VideoDetail {
     pub item_num: i64,
     pub error: Option<String>,
     pub filtered_out: bool,
+    /// True when the video exists but can only be played on-site (for
+    /// example an xHamster source with a separate audio track that the
+    /// downloader cannot mux). Such details are kept as skipped items and
+    /// must never be queued for download.
+    pub download_unsupported: bool,
     pub mp4_sources: Vec<MediaSource>,
     pub hls_sources: Vec<MediaSource>,
     pub published_at: String,
@@ -126,6 +131,7 @@ impl Default for VideoDetail {
             item_num: 0,
             error: None,
             filtered_out: false,
+            download_unsupported: false,
             mp4_sources: Vec::new(),
             hls_sources: Vec::new(),
             published_at: String::new(),
@@ -143,6 +149,12 @@ pub struct DetailFetchOptions {
     pub uploader_hint: Option<(String, String)>,
     pub skip_dom: bool,
     pub include_mp4_sources: bool,
+    /// Set by callers that are going to download the returned media. In
+    /// download context xHamster details that only offer a separate-audio
+    /// HLS source return an explicit unsupported result instead of a
+    /// download URL that would fail in the HLS downloader. Playback paths
+    /// keep the default (`false`) and still receive the master playlist.
+    pub download_context: bool,
     pub xh_preferred_codec: String,
     pub page_num: i64,
     pub item_num: i64,
@@ -160,6 +172,7 @@ impl Default for DetailFetchOptions {
             uploader_hint: None,
             skip_dom: false,
             include_mp4_sources: false,
+            download_context: false,
             xh_preferred_codec: "h264".to_owned(),
             page_num: 0,
             item_num: 0,
@@ -216,6 +229,11 @@ impl DetailFetchOptions {
 
     pub fn include_mp4_sources(mut self, include: bool) -> Self {
         self.include_mp4_sources = include;
+        self
+    }
+
+    pub fn download_context(mut self, enabled: bool) -> Self {
+        self.download_context = enabled;
         self
     }
 

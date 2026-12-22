@@ -5,6 +5,7 @@
 
 #![allow(clippy::too_many_arguments)]
 
+use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,7 +18,7 @@ use phdl_backend::auth::AuthManager;
 use phdl_backend::build_router;
 use phdl_backend::config::EnvSettings;
 use phdl_backend::db::Database;
-use phdl_backend::db::repo::{Repository, TargetUpsert, VideoUpsert};
+use phdl_backend::db::repo::{JobItemInput, Repository, TargetUpsert, VideoUpsert};
 use phdl_backend::events::EventBus;
 use phdl_backend::loop_monitor::EventLoopMonitor;
 use phdl_backend::parsers::client::{RawHttpRequest, RawHttpResponse, TaskTransportFn};
@@ -69,7 +70,20 @@ fn write_executable_script(dir: &Path, name: &str, script: &str) -> PathBuf {
 }
 
 fn mock_rclone_script(dir: &Path, remote_store: &Path, fail_remote_quota: Option<&str>) -> PathBuf {
-    let fail_clause = match fail_remote_quota {
+    mock_rclone_script_with(dir, remote_store, fail_remote_quota, None, None)
+}
+
+/// Build the mock rclone binary. `copy_counter` appends one line per
+/// `copy`/`copyto` invocation; `quota_gate` makes the injected quota failure
+/// active only while that file exists, so tests can simulate quota recovery.
+fn mock_rclone_script_with(
+    dir: &Path,
+    remote_store: &Path,
+    fail_remote_quota: Option<&str>,
+    copy_counter: Option<&Path>,
+    quota_gate: Option<&Path>,
+) -> PathBuf {
+    let fail_body = match fail_remote_quota {
         Some(remote) => format!(
             r#"
 if echo "$*" | grep -q "{remote}:"; then
@@ -78,6 +92,17 @@ if echo "$*" | grep -q "{remote}:"; then
 fi
 "#
         ),
+        None => String::new(),
+    };
+    let fail_clause = if fail_body.is_empty() {
+        String::new()
+    } else if let Some(gate) = quota_gate {
+        format!("if [[ -f \"{}\" ]]; then\n{fail_body}fi\n", gate.display())
+    } else {
+        fail_body
+    };
+    let count_clause = match copy_counter {
+        Some(path) => format!("echo \"$*\" >> \"{}\"\n", path.display()),
         None => String::new(),
     };
     let script = format!(
@@ -104,7 +129,7 @@ case "$cmd" in
     exit 0
     ;;
   copy|copyto)
-    {fail_clause}
+    {count_clause}{fail_clause}
     # Copy any local files passed as positional args or --files-from into STORE
     files_from=""
     args=("$@")
@@ -534,6 +559,350 @@ async fn manual_target_download_upload_auto_track_subscribe_and_export() {
     let _ = state.db.close().await;
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&script_dir);
+}
+
+// ---------------------------------------------------------------------------
+// #33: target rename must distinguish DB constraint conflicts from other
+// storage failures, keep the old identity when the write fails, and never
+// migrate history for an unconfirmed rename.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn canonical_rename_storage_failure_is_reported_and_keeps_old_identity() {
+    let (state, dir) = offline_tasks("canonical-storage-error").await;
+    let target = state
+        .repo
+        .upsert_target(&TargetUpsert::new("old"))
+        .await
+        .unwrap();
+    let id = target["id"].as_i64().unwrap();
+    state
+        .repo
+        .upsert_video(
+            "vkpass1",
+            &VideoUpsert::new("vkpass1")
+                .with_title("Keep")
+                .with_uploader("old")
+                .with_target_type("model"),
+        )
+        .await
+        .unwrap();
+    state
+        .db
+        .execute(
+            "CREATE TRIGGER reject_target_rename BEFORE UPDATE OF username ON targets
+             WHEN OLD.username = 'old'
+             BEGIN SELECT RAISE(ABORT,'storage boom'); END",
+            (),
+        )
+        .await
+        .unwrap();
+    let job = enqueue(&state, "check_updates", json!({"target_ids": [id]})).await;
+    state.tasks.start();
+    let done = wait_job_finished(&state.repo, job, Duration::from_secs(8)).await;
+    assert_ne!(done["status"], json!("completed"), "done={done:?}");
+    assert!(
+        matches!(done["status"].as_str(), Some("partial_failed" | "failed")),
+        "done={done:?}"
+    );
+    assert!(
+        done["error_message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("storage boom"),
+        "done={done:?}"
+    );
+    let row = state.repo.get_target(id).await.unwrap().unwrap();
+    assert_eq!(row["username"], "old", "row={row:?}");
+    assert_eq!(row["target_type"], "model", "row={row:?}");
+    let last_error = row["last_error"].as_str().unwrap_or("");
+    assert!(
+        last_error.contains("storage boom"),
+        "last_error={last_error}"
+    );
+    let video = state.repo.get_video("vkpass1").await.unwrap().unwrap();
+    assert_eq!(video["uploader"], "old", "video={video:?}");
+    assert_eq!(video["target_type"], "model", "video={video:?}");
+
+    state.tasks.stop().await;
+    state.db.close().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn canonical_rename_conflict_keeps_existing_target_and_history() {
+    let (state, dir) = offline_tasks("canonical-conflict").await;
+    let old = state
+        .repo
+        .upsert_target(&TargetUpsert::new("old"))
+        .await
+        .unwrap();
+    let existing = state
+        .repo
+        .upsert_target(&TargetUpsert::new("canonical").with_target_type("pornstar"))
+        .await
+        .unwrap();
+    let old_id = old["id"].as_i64().unwrap();
+    let existing_id = existing["id"].as_i64().unwrap();
+    state
+        .repo
+        .upsert_video(
+            "vkpass1",
+            &VideoUpsert::new("vkpass1")
+                .with_title("Keep")
+                .with_uploader("old")
+                .with_target_type("model"),
+        )
+        .await
+        .unwrap();
+    let job = enqueue(&state, "check_updates", json!({"target_ids": [old_id]})).await;
+    state.tasks.start();
+    let done = wait_job_finished(&state.repo, job, Duration::from_secs(8)).await;
+    assert_eq!(done["status"], "completed", "done={done:?}");
+
+    let old_row = state.repo.get_target(old_id).await.unwrap().unwrap();
+    assert_eq!(old_row["username"], "old", "old={old_row:?}");
+    assert_eq!(old_row["target_type"], "model", "old={old_row:?}");
+    assert_eq!(old_row["last_error"], "", "old={old_row:?}");
+    let existing_row = state.repo.get_target(existing_id).await.unwrap().unwrap();
+    assert_eq!(
+        existing_row["username"], "canonical",
+        "existing={existing_row:?}"
+    );
+    assert_eq!(
+        existing_row["target_type"], "pornstar",
+        "existing={existing_row:?}"
+    );
+    let video = state.repo.get_video("vkpass1").await.unwrap().unwrap();
+    assert_eq!(video["uploader"], "old", "video={video:?}");
+    assert_eq!(video["target_type"], "model", "video={video:?}");
+
+    state.tasks.stop().await;
+    state.db.close().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn canonical_rename_success_updates_target_and_history() {
+    let (state, dir) = offline_tasks("canonical-success").await;
+    let target = state
+        .repo
+        .upsert_target(&TargetUpsert::new("old"))
+        .await
+        .unwrap();
+    let id = target["id"].as_i64().unwrap();
+    state
+        .repo
+        .upsert_video(
+            "vkpass1",
+            &VideoUpsert::new("vkpass1")
+                .with_title("Keep")
+                .with_uploader("old")
+                .with_target_type("model"),
+        )
+        .await
+        .unwrap();
+    let job = enqueue(&state, "check_updates", json!({"target_ids": [id]})).await;
+    state.tasks.start();
+    let done = wait_job_finished(&state.repo, job, Duration::from_secs(8)).await;
+    assert_eq!(done["status"], "completed", "done={done:?}");
+    let row = state.repo.get_target(id).await.unwrap().unwrap();
+    assert_eq!(row["username"], "canonical", "row={row:?}");
+    assert_eq!(row["target_type"], "pornstar", "row={row:?}");
+    assert_eq!(row["last_error"], "", "row={row:?}");
+    let video = state.repo.get_video("vkpass1").await.unwrap().unwrap();
+    assert_eq!(video["uploader"], "canonical", "video={video:?}");
+    assert_eq!(video["target_type"], "pornstar", "video={video:?}");
+
+    state.tasks.stop().await;
+    state.db.close().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// #36: xHamster separate-audio-only masters are retained in check results but
+// never queued for download or retried by rescan.
+// ---------------------------------------------------------------------------
+
+const XH_AUDIO_ONLY_VIEWKEY: &str = "xhAudio01";
+const XH_AUDIO_ONLY_MASTER: &str = "https://media.xhcdn.com/separate-audio/master.m3u8";
+
+fn xh_separate_audio_detail_html(viewkey: &str, title: &str) -> String {
+    format!(
+        "<script>window.initials={};</script>",
+        json!({
+            "videoModel": {
+                "id": 7_000_001,
+                "idHashSlug": viewkey,
+                "title": title,
+                "duration": 42
+            },
+            "xplayerSettings": {"sources": {"hls": {"h264": {"url": XH_AUDIO_ONLY_MASTER}}}}
+        })
+    )
+}
+
+fn install_xh_separate_audio_transport(state: &AppState) {
+    let playlist = "#EXTM3U\n\
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Default\",DEFAULT=YES,URI=\"audio.m3u8\"\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=1200,RESOLUTION=1920x1080,AUDIO=\"a\"\n1080p.m3u8\n"
+        .to_owned();
+    state.set_parser_transport(Some(Arc::new(move |req| {
+        let playlist = playlist.clone();
+        Box::pin(async move {
+            let url = req.url.clone();
+            let (status_code, text) = if url.contains("xhamster.com/creators/alice") {
+                if xh_list_page_number(&url) == 1 {
+                    (
+                        200,
+                        xh_list_page_html(Some(1), &[(XH_AUDIO_ONLY_VIEWKEY, "Audio Only Clip")]),
+                    )
+                } else {
+                    (404, String::new())
+                }
+            } else if url.contains("xhamster.com/videos") {
+                (
+                    200,
+                    xh_separate_audio_detail_html(XH_AUDIO_ONLY_VIEWKEY, "Audio Only Clip"),
+                )
+            } else if url == XH_AUDIO_ONLY_MASTER {
+                (200, playlist)
+            } else {
+                (200, ph_cookie_ok_html("tester"))
+            };
+            Ok(RawHttpResponse {
+                status_code,
+                final_url: url,
+                text,
+                ..RawHttpResponse::default()
+            })
+        })
+    })));
+}
+
+#[tokio::test]
+async fn xhamster_separate_audio_only_kept_in_check_notes_and_skipped_in_auto_update() {
+    let (state, dir) = offline_tasks("xh-separate-audio").await;
+    install_xh_separate_audio_transport(&state);
+    let downloads = Arc::new(AtomicUsize::new(0));
+    let downloads_c = downloads.clone();
+    state.tasks.set_download_override(Some(Arc::new(move |_| {
+        downloads_c.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { DownloadOutcome::default() })
+    })));
+    let target = state
+        .repo
+        .upsert_target(
+            &TargetUpsert::new("alice")
+                .with_site("xhamster")
+                .with_target_type("creator"),
+        )
+        .await
+        .unwrap();
+    let id = target["id"].as_i64().unwrap();
+
+    let check = enqueue(&state, "check_updates", json!({"target_ids": [id]})).await;
+    state.tasks.start();
+    let done = wait_job_finished(&state.repo, check, Duration::from_secs(10)).await;
+    assert_eq!(done["status"], "completed", "done={done:?}");
+    let export = done["export_text"].as_str().unwrap_or("");
+    assert!(export.contains("Audio Only Clip"), "export={export}");
+    assert!(export.contains("暂不支持下载"), "export={export}");
+    assert!(export.contains("仅支持站内播放"), "export={export}");
+    assert!(
+        state
+            .repo
+            .list_job_items(check, None)
+            .await
+            .unwrap()
+            .is_empty(),
+        "check_updates must not create download items"
+    );
+    let row = state.repo.get_target(id).await.unwrap().unwrap();
+    assert_eq!(row["last_error"], "", "row={row:?}");
+    assert_eq!(row["last_new_count"], 0, "row={row:?}");
+    assert!(!row["last_checked_at"].as_str().unwrap_or("").is_empty());
+
+    let auto = enqueue(&state, "auto_update", json!({"target_ids": [id]})).await;
+    let auto_done = wait_job_finished(&state.repo, auto, Duration::from_secs(10)).await;
+    assert_eq!(auto_done["status"], "completed", "auto={auto_done:?}");
+    let items = state.repo.list_job_items(auto, None).await.unwrap();
+    assert_eq!(items.len(), 1, "items={items:?}");
+    assert_eq!(items[0]["viewkey"], json!(XH_AUDIO_ONLY_VIEWKEY));
+    assert_eq!(items[0]["status"], json!("skipped"), "item={:?}", items[0]);
+    assert_eq!(items[0]["download_url"], json!(""), "item={:?}", items[0]);
+    let message = items[0]["error_message"].as_str().unwrap_or("");
+    assert!(message.contains("暂不支持下载"), "message={message}");
+    assert_eq!(downloads.load(Ordering::SeqCst), 0);
+    let row = state.repo.get_target(id).await.unwrap().unwrap();
+    assert_eq!(row["last_error"], "", "row={row:?}");
+    assert_eq!(row["last_new_count"], 0, "row={row:?}");
+
+    state.tasks.stop().await;
+    state.db.close().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn xhamster_separate_audio_only_rescan_does_not_retry_skipped_item() {
+    let (state, dir) = offline_tasks("xh-separate-audio-rescan").await;
+    install_xh_separate_audio_transport(&state);
+    let downloads = Arc::new(AtomicUsize::new(0));
+    let downloads_c = downloads.clone();
+    state.tasks.set_download_override(Some(Arc::new(move |_| {
+        downloads_c.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { DownloadOutcome::default() })
+    })));
+    let target = state
+        .repo
+        .upsert_target(
+            &TargetUpsert::new("alice")
+                .with_site("xhamster")
+                .with_target_type("creator"),
+        )
+        .await
+        .unwrap();
+    let id = target["id"].as_i64().unwrap();
+    let job = enqueue(
+        &state,
+        "auto_update",
+        json!({"target_ids": [id], "resume_mode": "rescan"}),
+    )
+    .await;
+    state
+        .repo
+        .add_job_items_batch(
+            job,
+            &[JobItemInput {
+                site: "xhamster".to_owned(),
+                viewkey: XH_AUDIO_ONLY_VIEWKEY.to_owned(),
+                title: "Audio Only Clip".to_owned(),
+                uploader: "alice".to_owned(),
+                target_type: "creator".to_owned(),
+                page_url: "https://xhamster.com/videos/audio-only-clip-xhAudio01".to_owned(),
+                status: "skipped".to_owned(),
+                error_message: "当前视频仅提供独立音轨 HLS 源，暂不支持下载（仅支持站内播放）"
+                    .to_owned(),
+                ..JobItemInput::default()
+            }],
+        )
+        .await
+        .unwrap();
+    state.tasks.start();
+    let done = wait_job_finished(&state.repo, job, Duration::from_secs(10)).await;
+    assert_eq!(done["status"], "completed", "done={done:?}");
+    let items = state.repo.list_job_items(job, None).await.unwrap();
+    assert_eq!(items.len(), 1, "items={items:?}");
+    assert_eq!(items[0]["status"], json!("skipped"), "item={:?}", items[0]);
+    assert_eq!(items[0]["download_url"], json!(""), "item={:?}", items[0]);
+    assert_eq!(downloads.load(Ordering::SeqCst), 0);
+    let row = state.repo.get_target(id).await.unwrap().unwrap();
+    assert_eq!(row["last_error"], "", "row={row:?}");
+    assert_eq!(row["last_new_count"], 0, "row={row:?}");
+
+    state.tasks.stop().await;
+    state.db.close().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]
@@ -1900,4 +2269,3523 @@ fn local_copy_requires_an_independent_item_or_ledger_size() {
         Err(LocalFileError::Invalid)
     );
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Wave 1: remote filename integrity and upload collision protection (#01)
+// ---------------------------------------------------------------------------
+
+fn pending_upload_spec(viewkey: &str, title: &str, local_path: &Path, size: usize) -> VideoUpsert {
+    let mut spec = VideoUpsert::new(viewkey)
+        .with_uploader("example")
+        .with_title(title)
+        .with_status("downloaded")
+        .with_local_path(local_path.to_string_lossy())
+        .with_quality("1080p")
+        .with_file_size(size as i64)
+        .with_upload_requested(Some(true));
+    spec.published_at = "2026-10-01".into();
+    spec
+}
+
+#[tokio::test]
+async fn full_audit_remote_names_preserve_both_files() {
+    let scripts = unique_dir("audit-remote");
+    let remote = scripts.join("store");
+    let bin = mock_rclone_script(&scripts, &remote, None);
+    let (state, dir) = make_state("remote-collision", Some(bin.to_string_lossy().into())).await;
+    let settings = json!({
+        "uploader_enabled": true,
+        "rclone_remote": "pikpak",
+        "min_file_size_bytes": 64,
+        "upload_workers": 1,
+        "min_free_disk_gb": 0.0,
+        "upload_batch_size": 1
+    });
+    state
+        .repo
+        .patch_settings(settings.as_object().unwrap())
+        .await
+        .unwrap();
+    let title = "A".repeat(180);
+    let keys = ["vk00000000001", "vk00000000002"];
+    let mut local_files = Vec::new();
+    for (index, key) in keys.iter().copied().enumerate() {
+        let bytes = valid_mp4_bytes(4096 + index * 1024);
+        let name = format!("{}.1080p.mp4", video_filename_base(&title, key));
+        let path = state.env.downloads_dir().join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        local_files.push(path.clone());
+        let spec = pending_upload_spec(key, &title, &path, bytes.len());
+        state.repo.upsert_video(key, &spec).await.unwrap();
+    }
+    let job_id = enqueue(&state, "auto_update", json!({})).await;
+    state.tasks.start();
+    let done = wait_job_finished(&state.repo, job_id, Duration::from_secs(20)).await;
+    let a = state.repo.get_video(keys[0]).await.unwrap().unwrap();
+    let b = state.repo.get_video(keys[1]).await.unwrap().unwrap();
+    state.tasks.stop().await;
+    state.db.close().await.unwrap();
+    assert_eq!(done["status"], "completed", "{done:?}");
+    assert_ne!(a["remote_path"], b["remote_path"]);
+    assert_eq!(std::fs::read_dir(&remote).unwrap().count(), 2);
+    for path in &local_files {
+        assert!(!path.exists(), "local file should be cleaned: {path:?}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(scripts);
+}
+
+#[tokio::test]
+async fn remote_names_preserve_language_quality_suffix_variants() {
+    let scripts = unique_dir("name-variants-scripts");
+    let remote = scripts.join("store");
+    let bin = mock_rclone_script(&scripts, &remote, None);
+    let (state, dir) = make_state("name-variants", Some(bin.to_string_lossy().into())).await;
+    let settings = json!({
+        "uploader_enabled": true,
+        "rclone_remote": "pikpak",
+        "min_file_size_bytes": 64,
+        "upload_workers": 1,
+        "min_free_disk_gb": 0.0,
+        "upload_batch_size": 1
+    });
+    state
+        .repo
+        .patch_settings(settings.as_object().unwrap())
+        .await
+        .unwrap();
+    let titles = [("en", "A".repeat(180)), ("zh", "中".repeat(61))];
+    let suffixes = ["", ".1080p", ".1080p.2"];
+    let mut expected: HashMap<String, (Vec<u8>, PathBuf)> = HashMap::new();
+    let mut expected_count = 0usize;
+    for (language_index, (_language, title)) in titles.iter().enumerate() {
+        for (variant_index, suffix) in suffixes.iter().enumerate() {
+            for key_index in 0..2 {
+                let key = format!("vk{language_index}{variant_index}0000000{key_index}");
+                let local_name = format!("{}{suffix}.mp4", video_filename_base(title, &key));
+                let path = state.env.downloads_dir().join(local_name);
+                let bytes = valid_mp4_bytes(
+                    4096 + (language_index * 911 + variant_index * 307 + key_index * 101) % 2048,
+                );
+                std::fs::write(&path, &bytes).unwrap();
+                let spec = pending_upload_spec(&key, title, &path, bytes.len());
+                state.repo.upsert_video(&key, &spec).await.unwrap();
+                expected.insert(key, (bytes, path));
+                expected_count += 1;
+            }
+        }
+    }
+    assert_eq!(expected_count, 12);
+    let job_id = enqueue(&state, "auto_update", json!({})).await;
+    state.tasks.start();
+    let done = wait_job_finished(&state.repo, job_id, Duration::from_secs(40)).await;
+    let mut remote_paths = std::collections::HashSet::new();
+    let mut remote_contents: HashMap<String, Vec<u8>> = HashMap::new();
+    for (key, (bytes, local_path)) in &expected {
+        let row = state.repo.get_video(key).await.unwrap().unwrap();
+        let remote_path = row["remote_path"].as_str().unwrap().to_owned();
+        assert!(!remote_path.is_empty(), "missing remote path for {key}");
+        assert!(
+            remote_paths.insert(remote_path.clone()),
+            "duplicate {remote_path}"
+        );
+        let name = remote_path.rsplit('/').next().unwrap();
+        let remote_file = remote.join(name);
+        let stored = std::fs::read(&remote_file)
+            .unwrap_or_else(|error| panic!("missing remote file {remote_file:?}: {error}"));
+        assert_eq!(&stored, bytes, "content mismatch for {key}");
+        assert!(remote_contents.insert(remote_path, stored).is_none());
+        assert_eq!(row["status"], "uploaded", "{key}");
+        assert_eq!(row["local_path"], "", "{key}");
+        assert!(
+            !local_path.exists(),
+            "local file not cleaned: {local_path:?}"
+        );
+    }
+    assert_eq!(remote_contents.len(), 12);
+    assert_eq!(std::fs::read_dir(&remote).unwrap().count(), 12);
+    state.tasks.stop().await;
+    state.db.close().await.unwrap();
+    assert_eq!(done["status"], "completed", "{done:?}");
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(scripts);
+}
+
+#[tokio::test]
+async fn upload_conflict_across_batches_preserves_local_file() {
+    let scripts = unique_dir("conflict-scripts");
+    let remote = scripts.join("store");
+    let bin = mock_rclone_script(&scripts, &remote, None);
+    let (state, dir) = make_state("upload-conflict", Some(bin.to_string_lossy().into())).await;
+    let settings = json!({
+        "uploader_enabled": true,
+        "rclone_remote": "pikpak",
+        "min_file_size_bytes": 64,
+        "upload_workers": 1,
+        "min_free_disk_gb": 0.0,
+        "upload_batch_size": 1
+    });
+    state
+        .repo
+        .patch_settings(settings.as_object().unwrap())
+        .await
+        .unwrap();
+    let title = "Same Conflict";
+    let keys = ["VKConflictA", "vkconflicta"];
+    let mut expected: HashMap<String, (Vec<u8>, PathBuf)> = HashMap::new();
+    for (index, key) in keys.iter().copied().enumerate() {
+        let bytes = valid_mp4_bytes(4096 + index * 512);
+        let name = format!("{}.mp4", video_filename_base(title, key));
+        let path = state.env.downloads_dir().join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        let spec = pending_upload_spec(key, title, &path, bytes.len());
+        state.repo.upsert_video(key, &spec).await.unwrap();
+        expected.insert(key.to_owned(), (bytes, path));
+    }
+    let job_id = enqueue(&state, "auto_update", json!({})).await;
+    state.tasks.start();
+    let done = wait_job_finished(&state.repo, job_id, Duration::from_secs(20)).await;
+    let first = state.repo.get_video(keys[0]).await.unwrap().unwrap();
+    let second = state.repo.get_video(keys[1]).await.unwrap().unwrap();
+    let items = state.repo.list_job_items(job_id, None).await.unwrap();
+    let remote_count = std::fs::read_dir(&remote).map(|it| it.count()).unwrap_or(0);
+    state.tasks.stop().await;
+    state.db.close().await.unwrap();
+    assert_eq!(done["failed_items"], 1, "{done:?}");
+    assert_ne!(done["status"], "completed", "{done:?}");
+    assert_eq!(remote_count, 1);
+    let (uploaded_key, uploaded, conflicted_key, conflicted) =
+        if !first["remote_path"].as_str().unwrap_or("").is_empty() {
+            (keys[0], first, keys[1], second)
+        } else {
+            (keys[1], second, keys[0], first)
+        };
+    assert!(
+        !uploaded["remote_path"].as_str().unwrap_or("").is_empty(),
+        "{uploaded_key} should have uploaded"
+    );
+    assert_eq!(conflicted["remote_path"], "", "{conflicted_key}");
+    assert_eq!(conflicted["status"], "downloaded", "{conflicted_key}");
+    assert_eq!(conflicted["upload_requested"], 1, "{conflicted_key}");
+    let conflicted_path = conflicted["local_path"].as_str().unwrap().to_owned();
+    assert!(
+        Path::new(&conflicted_path).exists(),
+        "conflicting local file must be preserved: {conflicted_path}"
+    );
+    assert_eq!(
+        std::fs::read(&conflicted_path).unwrap(),
+        expected[conflicted_key].0
+    );
+    let uploaded_path = &expected[uploaded_key].1;
+    assert!(
+        !uploaded_path.exists(),
+        "uploaded local file should be cleaned"
+    );
+    let failed_item = items
+        .iter()
+        .find(|item| item["viewkey"] == conflicted_key)
+        .expect("conflict job item should exist");
+    assert_eq!(failed_item["status"], "failed", "{failed_item:?}");
+    assert!(
+        failed_item["error_message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("远端路径冲突"),
+        "{failed_item:?}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(scripts);
+}
+
+// ---------------------------------------------------------------------------
+// Wave 1: settings corruption protection (#04)
+// ---------------------------------------------------------------------------
+
+async fn runtime_settings_row(state: &AppState) -> String {
+    let row = state
+        .db
+        .fetch_one("SELECT value_json FROM settings WHERE key='runtime'", ())
+        .await
+        .unwrap()
+        .unwrap();
+    row["value_json"].as_str().unwrap().to_owned()
+}
+
+async fn write_runtime_settings_row(state: &AppState, value: &str) {
+    state
+        .db
+        .execute(
+            "INSERT INTO settings (key, value_json, updated_at) VALUES ('runtime', ?, '2026-01-01') \
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+            (value.to_owned(),),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn full_audit_unreadable_setting_cannot_erase_unrelated_choices() {
+    let (state, dir) = offline_tasks("audit-config").await;
+    let raw = json!({
+        "max_concurrent_downloads": 17,
+        "rclone_remote": "mybackup",
+        "uploader_enabled": false,
+        "schedule_time": "13:31",
+        "update_scan_mode": "full"
+    });
+    let raw_text = raw.to_string();
+    write_runtime_settings_row(&state, &raw_text).await;
+    let patch = json!({"notify_if_no_updates": true});
+    let error = state
+        .repo
+        .patch_settings(patch.as_object().unwrap())
+        .await
+        .expect_err("an unrelated patch must not overwrite a corrupted row");
+    assert!(
+        error.to_string().contains("max_concurrent_downloads"),
+        "error should identify the invalid field: {error}"
+    );
+    let row = runtime_settings_row(&state).await;
+    assert_eq!(row, raw_text, "raw row bytes must stay untouched");
+    let saved: Value = serde_json::from_str(&row).unwrap();
+    for key in [
+        "max_concurrent_downloads",
+        "rclone_remote",
+        "uploader_enabled",
+        "schedule_time",
+        "update_scan_mode",
+    ] {
+        assert_eq!(saved[key], raw[key], "{key}");
+    }
+    state.db.close().await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn corrupted_settings_patch_repairs_field_and_preserves_others() {
+    let (state, dir) = make_state("settings-repair", None).await;
+    let raw = json!({
+        "max_concurrent_downloads": 17,
+        "rclone_remote": "mybackup",
+        "rclone_remote_base_dir": "CustomBase",
+        "uploader_enabled": false,
+        "schedule_time": "13:31",
+        "update_scan_mode": "full",
+        "upload_batch_size": 7,
+        "notify_if_no_updates": true,
+        "ph_cookie": "sid=keep-me-12345678"
+    });
+    write_runtime_settings_row(&state, &raw.to_string()).await;
+    let patch = json!({"max_concurrent_downloads": 8});
+    let (_, updated) = state
+        .repo
+        .patch_settings(patch.as_object().unwrap())
+        .await
+        .expect("patching the invalid field should repair the row");
+    assert_eq!(updated.max_concurrent_downloads, 8);
+    assert_eq!(updated.rclone_remote, "mybackup");
+    assert_eq!(updated.rclone_remote_base_dir, "CustomBase");
+    assert!(!updated.uploader_enabled);
+    assert_eq!(updated.schedule_time, "13:31");
+    assert_eq!(updated.update_scan_mode, "full");
+    assert_eq!(updated.upload_batch_size, 7);
+    assert!(updated.notify_if_no_updates);
+    assert_eq!(updated.ph_cookie, "sid=keep-me-12345678");
+    let saved: Value = serde_json::from_str(&runtime_settings_row(&state).await).unwrap();
+    assert_eq!(saved["max_concurrent_downloads"], json!(8));
+    for key in [
+        "rclone_remote",
+        "rclone_remote_base_dir",
+        "uploader_enabled",
+        "schedule_time",
+        "update_scan_mode",
+        "upload_batch_size",
+        "notify_if_no_updates",
+        "ph_cookie",
+    ] {
+        assert_eq!(saved[key], raw[key], "{key}");
+    }
+    let read_back = state.repo.get_settings().await.unwrap();
+    assert_eq!(read_back.max_concurrent_downloads, 8);
+    assert_eq!(read_back.rclone_remote, "mybackup");
+    assert_eq!(read_back.ph_cookie, "sid=keep-me-12345678");
+    state.db.close().await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn truncated_or_non_object_settings_are_rejected_without_writing() {
+    for (label, raw_text) in [
+        (
+            "truncated",
+            "{\"rclone_remote\":\"mybackup\",\"uploader_enabled\":false",
+        ),
+        ("array", "[1, 2, 3]"),
+        ("scalar", "\"not-an-object\""),
+    ] {
+        let (state, dir) = make_state(&format!("settings-{label}"), None).await;
+        write_runtime_settings_row(&state, raw_text).await;
+        let read_only = state
+            .repo
+            .get_settings()
+            .await
+            .expect("read-only fallback must not fail");
+        assert_eq!(read_only.rclone_bin, "rclone");
+        let patch = json!({"notify_if_no_updates": true});
+        let error = state
+            .repo
+            .patch_settings(patch.as_object().unwrap())
+            .await
+            .expect_err("unparseable settings must reject patches");
+        let message = error.to_string();
+        assert!(
+            message.contains("配置数据损坏") || message.contains("JSON"),
+            "error should explain the corrupted config: {message}"
+        );
+        assert_eq!(
+            runtime_settings_row(&state).await,
+            raw_text,
+            "raw row bytes must stay untouched for {label}"
+        );
+        state.db.close().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[tokio::test]
+async fn fresh_empty_settings_initialize_defaults() {
+    let (state, dir) = make_state("settings-fresh", None).await;
+    let defaults = state.repo.get_settings().await.unwrap();
+    assert_eq!(defaults.schedule_time, "04:00");
+    assert_eq!(defaults.max_concurrent_downloads, 4);
+    assert_eq!(defaults.rclone_bin, "rclone");
+    let row = state
+        .db
+        .fetch_one("SELECT value_json FROM settings WHERE key='runtime'", ())
+        .await
+        .unwrap();
+    assert!(row.is_none(), "fresh database has no runtime row yet");
+    let patch = json!({"ph_username": "fresh-user", "max_concurrent_downloads": 2});
+    let (current, updated) = state
+        .repo
+        .patch_settings(patch.as_object().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(current.ph_username, "");
+    assert_eq!(updated.ph_username, "fresh-user");
+    assert_eq!(updated.max_concurrent_downloads, 2);
+    let stored = state.repo.get_settings().await.unwrap();
+    assert_eq!(stored.ph_username, "fresh-user");
+    assert_eq!(stored.max_concurrent_downloads, 2);
+    state.db.close().await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn upload_conflict_with_shared_batch_setting_never_overwrites() {
+    let scripts = unique_dir("batch-conflict-scripts");
+    let remote = scripts.join("store");
+    let bin = mock_rclone_script(&scripts, &remote, None);
+    let (state, dir) = make_state("batch-conflict", Some(bin.to_string_lossy().into())).await;
+    let settings = json!({
+        "uploader_enabled": true,
+        "rclone_remote": "pikpak",
+        "min_file_size_bytes": 64,
+        "upload_workers": 1,
+        "min_free_disk_gb": 0.0,
+        "upload_batch_size": 2
+    });
+    state
+        .repo
+        .patch_settings(settings.as_object().unwrap())
+        .await
+        .unwrap();
+    let title = "Batch Conflict";
+    let keys = ["VKBatchConflictA", "vkbatchconflicta"];
+    let mut locals = Vec::new();
+    for (index, key) in keys.iter().copied().enumerate() {
+        let bytes = valid_mp4_bytes(4096 + index * 256);
+        let name = format!("{}.mp4", video_filename_base(title, key));
+        let path = state.env.downloads_dir().join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        locals.push(path.clone());
+        let spec = pending_upload_spec(key, title, &path, bytes.len());
+        state.repo.upsert_video(key, &spec).await.unwrap();
+    }
+    let job_id = enqueue(&state, "auto_update", json!({})).await;
+    state.tasks.start();
+    let done = wait_job_finished(&state.repo, job_id, Duration::from_secs(20)).await;
+    let rows = [
+        state.repo.get_video(keys[0]).await.unwrap().unwrap(),
+        state.repo.get_video(keys[1]).await.unwrap().unwrap(),
+    ];
+    let items = state.repo.list_job_items(job_id, None).await.unwrap();
+    let remote_count = std::fs::read_dir(&remote).map(|it| it.count()).unwrap_or(0);
+    state.tasks.stop().await;
+    state.db.close().await.unwrap();
+    let uploaded_rows = rows
+        .iter()
+        .filter(|row| !row["remote_path"].as_str().unwrap_or("").is_empty())
+        .count();
+    let rejected_rows = rows.len() - uploaded_rows;
+    assert!(uploaded_rows <= 1, "{done:?}");
+    assert!(rejected_rows >= 1, "{done:?}");
+    assert_ne!(done["status"], "completed", "{done:?}");
+    assert_eq_done_count(&done, "failed_items", rejected_rows);
+    assert_eq_done_count(&done, "uploaded_items", uploaded_rows);
+    assert_eq!(
+        remote_count, uploaded_rows,
+        "only one viewkey may reach the remote"
+    );
+    for (index, row) in rows.iter().enumerate() {
+        let key = keys[index];
+        let item = items
+            .iter()
+            .find(|item| item["viewkey"] == key)
+            .expect("job item should exist");
+        if row["remote_path"].as_str().unwrap_or("").is_empty() {
+            assert_eq!(row["status"], "downloaded", "{key}");
+            assert_eq!(row["upload_requested"], 1, "{key}");
+            assert!(
+                locals[index].exists(),
+                "local file must be preserved: {key}"
+            );
+            assert_eq!(item["status"], "failed", "{item:?}");
+            assert!(
+                item["error_message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("远端路径冲突"),
+                "{item:?}"
+            );
+        } else {
+            assert_eq!(row["status"], "uploaded", "{key}");
+            assert_eq!(row["local_path"], "", "{key}");
+            assert!(
+                !locals[index].exists(),
+                "uploaded local file should be cleaned"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(scripts);
+}
+
+fn assert_eq_done_count(done: &Map<String, Value>, field: &str, expected: usize) {
+    assert_eq!(
+        done.get(field).and_then(Value::as_i64),
+        Some(expected as i64),
+        "{field} in {done:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// R1: pagination three-state evidence (absorbed from docs/v2.1.0-review.md)
+// ---------------------------------------------------------------------------
+
+async fn check_full_baseline_with_pager(label: &str, first_pager: &'static str) {
+    let (state, dir) = offline_tasks(label).await;
+    let row = state
+        .repo
+        .upsert_target(&TargetUpsert::new("example").with_init_baseline(true))
+        .await
+        .unwrap();
+    let id = row["id"].as_i64().unwrap();
+    state.set_parser_transport(Some(Arc::new(move |req| {
+        Box::pin(async move {
+            let url = url::Url::parse(&req.url).unwrap();
+            let page = url
+                .query_pairs()
+                .find(|(key, _)| key == "page")
+                .map(|(_, value)| value.parse::<u32>().unwrap())
+                .unwrap_or(1);
+            let (status_code, text) = if !url.path().ends_with("/videos") {
+                (200, ph_cookie_ok_html("tester"))
+            } else {
+                match page {
+                    1 => (
+                        200,
+                        ph_list_html("example", &[("vkpageone", "One")])
+                            .replace("</body>", &format!("{first_pager}</body>")),
+                    ),
+                    2 => {
+                        let last = r#"<div class="pagination3"><ul>
+                            <li class="page_current">2</li><li class="page_next disabled"></li>
+                            </ul></div>"#;
+                        (
+                            200,
+                            ph_list_html("example", &[("vkpagetwo", "Two")])
+                                .replace("</body>", &format!("{last}</body>")),
+                        )
+                    }
+                    _ => (404, String::new()),
+                }
+            };
+            Ok(RawHttpResponse {
+                status_code,
+                final_url: req.url,
+                text,
+                ..RawHttpResponse::default()
+            })
+        })
+    })));
+    let job = enqueue(
+        &state,
+        "baseline_sync",
+        json!({"target_id": id, "pages": "all"}),
+    )
+    .await;
+    state.tasks.start();
+    let done = wait_job_finished(&state.repo, job, Duration::from_secs(8)).await;
+    let row = state.repo.get_target(id).await.unwrap().unwrap();
+    let got_second = state.repo.get_video("vkpagetwo").await.unwrap().is_some();
+    state.tasks.stop().await;
+    state.db.close().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(
+        got_second,
+        "second page missing, status={}, done_items={}, baseline_pending={}, known_pages={}",
+        done["status"], done["done_items"], row["baseline_pending"], row["known_pages"]
+    );
+    assert_eq!(done["status"], "completed");
+    assert_eq!(done["done_items"], 2);
+    assert_eq!(row["known_pages"], 2);
+    assert_eq!(row["baseline_pending"], false);
+}
+
+#[tokio::test]
+async fn full_baseline_follows_visible_later_number_without_next_button() {
+    let pager = r#"<div class="pagination3"><ul>
+        <li class="page_current">1</li>
+        <li class="page_number"><a href="?page=2">2</a></li>
+        </ul></div>"#;
+    check_full_baseline_with_pager("numbered-pager", pager).await;
+}
+
+#[tokio::test]
+async fn full_baseline_does_not_mistake_short_page_with_more_results_for_end() {
+    let counter = r#"<div class="showingInfo">Showing 1-1 of 2</div>"#;
+    check_full_baseline_with_pager("showing-info", counter).await;
+}
+
+#[tokio::test]
+async fn full_baseline_with_next_button_reaches_last_page() {
+    let pager = r#"<div class="pagination3"><ul>
+        <li class="page_current">1</li>
+        <li class="page_next"><a href="?page=2">Next</a></li>
+        </ul></div>"#;
+    check_full_baseline_with_pager("next-control", pager).await;
+}
+
+// ---------------------------------------------------------------------------
+// #10: a profile shell without a list container or explicit empty-state text
+// must not be accepted as a valid empty baseline.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn full_baseline_shell_only_profile_page_keeps_pending_and_reports_error() {
+    let (state, dir) = offline_tasks("baseline-shell-only").await;
+    let row = state
+        .repo
+        .upsert_target(&TargetUpsert::new("shellonly").with_init_baseline(true))
+        .await
+        .unwrap();
+    let id = row["id"].as_i64().unwrap();
+    state.set_parser_transport(Some(Arc::new(|req| {
+        Box::pin(async move {
+            let url = req.url.clone();
+            let text = if url.contains("/videos") {
+                r#"<html><body><div id="profileContent"></div></body></html>"#.to_owned()
+            } else {
+                ph_cookie_ok_html("tester")
+            };
+            Ok(RawHttpResponse {
+                status_code: 200,
+                final_url: url,
+                text,
+                ..RawHttpResponse::default()
+            })
+        })
+    })));
+    let job = enqueue(
+        &state,
+        "baseline_sync",
+        json!({"target_id": id, "pages": "all"}),
+    )
+    .await;
+    state.tasks.start();
+    let done = wait_job_finished(&state.repo, job, Duration::from_secs(8)).await;
+    let row = state.repo.get_target(id).await.unwrap().unwrap();
+    state.tasks.stop().await;
+    state.db.close().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(done["status"], "failed", "job={done:?}");
+    assert_eq!(row["baseline_pending"], true, "row={row:?}");
+    assert_eq!(row["known_pages"], 0, "row={row:?}");
+    let last_error = row["last_error"].as_str().unwrap_or("");
+    assert!(
+        last_error.contains("列表容器缺失或页面不完整"),
+        "last_error={last_error}"
+    );
+    assert!(
+        !done["error_message"].as_str().unwrap_or("").is_empty(),
+        "job={done:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// #12: xHamster middle duplicate pages must not discard later valid pages.
+// ---------------------------------------------------------------------------
+
+fn xh_list_page_html(max_pages: Option<i64>, videos: &[(&str, &str)]) -> String {
+    let thumbs: Vec<Value> = videos
+        .iter()
+        .map(|(viewkey, title)| json!({"idHashSlug": viewkey, "title": title}))
+        .collect();
+    let mut initials = Map::new();
+    if let Some(max_pages) = max_pages {
+        initials.insert("maxVideoPages".to_owned(), json!(max_pages));
+    }
+    initials.insert(
+        "videoListComponent".to_owned(),
+        json!({"videoThumbProps": thumbs}),
+    );
+    format!(
+        "<script>window.initials={};</script>",
+        Value::Object(initials)
+    )
+}
+
+fn xh_list_page_number(url: &str) -> i64 {
+    url.rsplit_once("/newest/")
+        .and_then(|(_, tail)| tail.split('?').next())
+        .and_then(|tail| tail.trim_matches('/').parse::<i64>().ok())
+        .unwrap_or(1)
+}
+
+type XhFixturePage = (i64, Option<i64>, Vec<(&'static str, &'static str)>);
+
+async fn xh_baseline_with_pages(
+    label: &str,
+    initial_known_pages: i64,
+    pages: Vec<XhFixturePage>,
+) -> (Map<String, Value>, Map<String, Value>) {
+    let (state, dir) = offline_tasks(label).await;
+    let row = state
+        .repo
+        .upsert_target(
+            &TargetUpsert::new("alice")
+                .with_site("xhamster")
+                .with_target_type("creator")
+                .with_init_baseline(true),
+        )
+        .await
+        .unwrap();
+    let id = row["id"].as_i64().unwrap();
+    if initial_known_pages > 0 {
+        state
+            .repo
+            .update_target_known_pages(id, initial_known_pages)
+            .await
+            .unwrap();
+    }
+    let pages = Arc::new(pages);
+    state.set_parser_transport(Some(Arc::new(move |req| {
+        let pages = pages.clone();
+        Box::pin(async move {
+            let url = req.url.clone();
+            let page_no = xh_list_page_number(&url);
+            let (status_code, text) = match pages.iter().find(|(page, _, _)| *page == page_no) {
+                Some((_, max_pages, videos)) => (200, xh_list_page_html(*max_pages, videos)),
+                None => (404, String::new()),
+            };
+            Ok(RawHttpResponse {
+                status_code,
+                final_url: url,
+                text,
+                ..RawHttpResponse::default()
+            })
+        })
+    })));
+    let job = enqueue(
+        &state,
+        "baseline_sync",
+        json!({"target_id": id, "pages": "all"}),
+    )
+    .await;
+    state.tasks.start();
+    let done = wait_job_finished(&state.repo, job, Duration::from_secs(8)).await;
+    let row = state.repo.get_target(id).await.unwrap().unwrap();
+    state.tasks.stop().await;
+    state.db.close().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    (done, row)
+}
+
+#[tokio::test]
+async fn full_baseline_xhamster_collects_later_page_after_middle_duplicate() {
+    let (state, dir) = offline_tasks("xh-middle-duplicate").await;
+    let row = state
+        .repo
+        .upsert_target(
+            &TargetUpsert::new("alice")
+                .with_site("xhamster")
+                .with_target_type("creator")
+                .with_init_baseline(true),
+        )
+        .await
+        .unwrap();
+    let id = row["id"].as_i64().unwrap();
+    state.set_parser_transport(Some(Arc::new(|req| {
+        Box::pin(async move {
+            let url = req.url.clone();
+            let (status_code, text) = match xh_list_page_number(&url) {
+                1 | 2 => (200, xh_list_page_html(Some(3), &[("xhAaa01", "Clip A")])),
+                3 => (200, xh_list_page_html(Some(3), &[("xhBbb02", "Clip B")])),
+                _ => (404, String::new()),
+            };
+            Ok(RawHttpResponse {
+                status_code,
+                final_url: url,
+                text,
+                ..RawHttpResponse::default()
+            })
+        })
+    })));
+    let job = enqueue(
+        &state,
+        "baseline_sync",
+        json!({"target_id": id, "pages": "all"}),
+    )
+    .await;
+    state.tasks.start();
+    let done = wait_job_finished(&state.repo, job, Duration::from_secs(8)).await;
+    let row = state.repo.get_target(id).await.unwrap().unwrap();
+    let got_a = state.repo.get_video("xhAaa01").await.unwrap().is_some();
+    let got_b = state.repo.get_video("xhBbb02").await.unwrap().is_some();
+    state.tasks.stop().await;
+    state.db.close().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(
+        got_a && got_b,
+        "expected A and B, a={got_a}, b={got_b}, job={done:?}"
+    );
+    assert_eq!(done["status"], "completed", "job={done:?}");
+    assert_eq!(done["done_items"], 2);
+    assert_eq!(row["known_pages"], 3);
+    assert_eq!(row["baseline_pending"], false);
+}
+
+#[tokio::test]
+async fn full_baseline_xhamster_repeated_last_page_terminates_with_covered_pages() {
+    let (state, dir) = offline_tasks("xh-last-duplicate").await;
+    let row = state
+        .repo
+        .upsert_target(
+            &TargetUpsert::new("alice")
+                .with_site("xhamster")
+                .with_target_type("creator")
+                .with_init_baseline(true),
+        )
+        .await
+        .unwrap();
+    let id = row["id"].as_i64().unwrap();
+    state.set_parser_transport(Some(Arc::new(|req| {
+        Box::pin(async move {
+            let url = req.url.clone();
+            let (status_code, text) = match xh_list_page_number(&url) {
+                1 => (200, xh_list_page_html(Some(3), &[("xhAaa01", "Clip A")])),
+                2 | 3 => (200, xh_list_page_html(Some(3), &[("xhBbb02", "Clip B")])),
+                _ => (404, String::new()),
+            };
+            Ok(RawHttpResponse {
+                status_code,
+                final_url: url,
+                text,
+                ..RawHttpResponse::default()
+            })
+        })
+    })));
+    let job = enqueue(
+        &state,
+        "baseline_sync",
+        json!({"target_id": id, "pages": "all"}),
+    )
+    .await;
+    state.tasks.start();
+    let done = wait_job_finished(&state.repo, job, Duration::from_secs(8)).await;
+    let row = state.repo.get_target(id).await.unwrap().unwrap();
+    let got_a = state.repo.get_video("xhAaa01").await.unwrap().is_some();
+    let got_b = state.repo.get_video("xhBbb02").await.unwrap().is_some();
+    state.tasks.stop().await;
+    state.db.close().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(got_a && got_b, "a={got_a}, b={got_b}, job={done:?}");
+    assert_eq!(done["status"], "completed", "job={done:?}");
+    assert_eq!(done["done_items"], 2);
+    // The repeated last page contributes no new video, so it is not counted.
+    assert_eq!(row["known_pages"], 2);
+    assert_eq!(row["baseline_pending"], false);
+}
+
+#[tokio::test]
+async fn full_baseline_xhamster_unbounded_duplicate_pages_abort_as_incomplete() {
+    let (done, row) = xh_baseline_with_pages(
+        "xh-unbounded-duplicate",
+        4,
+        vec![
+            (1, None, vec![("xhAaa01", "Clip A")]),
+            (2, None, vec![("xhAaa01", "Clip A")]),
+            (3, None, vec![("xhAaa01", "Clip A")]),
+        ],
+    )
+    .await;
+    assert_eq!(done["status"], "failed", "job={done:?}");
+    assert_eq!(row["baseline_pending"], true, "row={row:?}");
+    // known_pages is never overwritten by an aborted scan.
+    assert_eq!(row["known_pages"], 4, "row={row:?}");
+    assert!(
+        row["last_error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("列表页重复"),
+        "row={row:?}"
+    );
+}
+
+#[tokio::test]
+async fn full_baseline_xhamster_duplicate_limit_aborts_even_when_max_pages_known() {
+    let (done, row) = xh_baseline_with_pages(
+        "xh-duplicate-limit",
+        6,
+        vec![
+            (1, Some(6), vec![("xhAaa01", "Clip A")]),
+            (2, Some(6), vec![("xhAaa01", "Clip A")]),
+            (3, Some(6), vec![("xhAaa01", "Clip A")]),
+            (4, Some(6), vec![("xhAaa01", "Clip A")]),
+            (5, Some(6), vec![("xhAaa01", "Clip A")]),
+            (6, Some(6), vec![("xhAaa01", "Clip A")]),
+        ],
+    )
+    .await;
+    assert_eq!(done["status"], "failed", "job={done:?}");
+    assert_eq!(row["baseline_pending"], true, "row={row:?}");
+    assert_eq!(row["known_pages"], 6, "row={row:?}");
+    assert!(
+        row["last_error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("没有新增视频"),
+        "row={row:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// known_pages refresh must be limited to clean, natural, complete scans.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn known_pages_not_overwritten_by_catch_up_scan() {
+    let (state, dir) = offline_tasks("known-pages-catch-up").await;
+    let row = state
+        .repo
+        .upsert_target(&TargetUpsert::new("regress").with_init_baseline(false))
+        .await
+        .unwrap();
+    let id = row["id"].as_i64().unwrap();
+    state.repo.update_target_known_pages(id, 5).await.unwrap();
+    state
+        .repo
+        .upsert_video(
+            "vkKnown1",
+            &VideoUpsert::new("vkKnown1")
+                .with_site("pornhub")
+                .with_title("Known")
+                .with_uploader("regress")
+                .with_target_type("model"),
+        )
+        .await
+        .unwrap();
+    state.set_parser_transport(Some(Arc::new(|req| {
+        Box::pin(async move {
+            let url = req.url.clone();
+            let text = if url.contains("/videos") {
+                ph_list_html("regress", &[("vkKnown1", "Known")])
+            } else {
+                ph_cookie_ok_html("tester")
+            };
+            Ok(RawHttpResponse {
+                status_code: 200,
+                final_url: url,
+                text,
+                ..RawHttpResponse::default()
+            })
+        })
+    })));
+    let job = enqueue(&state, "check_updates", json!({"target_ids": [id]})).await;
+    state.tasks.start();
+    let done = wait_job_finished(&state.repo, job, Duration::from_secs(8)).await;
+    let row = state.repo.get_target(id).await.unwrap().unwrap();
+    state.tasks.stop().await;
+    state.db.close().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(done["status"], "completed", "job={done:?}");
+    assert_eq!(row["known_pages"], 5, "row={row:?}");
+}
+
+#[tokio::test]
+async fn known_pages_not_overwritten_by_explicit_page_selection() {
+    let (state, dir) = offline_tasks("known-pages-explicit").await;
+    let row = state
+        .repo
+        .upsert_target(&TargetUpsert::new("regress").with_init_baseline(true))
+        .await
+        .unwrap();
+    let id = row["id"].as_i64().unwrap();
+    state.repo.update_target_known_pages(id, 5).await.unwrap();
+    state.set_parser_transport(Some(Arc::new(|req| {
+        Box::pin(async move {
+            let url = req.url.clone();
+            let text = if url.contains("/videos") {
+                let pager = r#"<div class="pagination3"><ul>
+                    <li class="page_current">1</li>
+                    <li class="page_next"><a href="?page=2">Next</a></li>
+                    </ul></div>"#;
+                ph_list_html("regress", &[("vkExplicit1", "One")])
+                    .replace("</body>", &format!("{pager}</body>"))
+            } else {
+                ph_cookie_ok_html("tester")
+            };
+            Ok(RawHttpResponse {
+                status_code: 200,
+                final_url: url,
+                text,
+                ..RawHttpResponse::default()
+            })
+        })
+    })));
+    let job = enqueue(
+        &state,
+        "baseline_sync",
+        json!({"target_id": id, "pages": "1"}),
+    )
+    .await;
+    state.tasks.start();
+    let done = wait_job_finished(&state.repo, job, Duration::from_secs(8)).await;
+    let row = state.repo.get_target(id).await.unwrap().unwrap();
+    state.tasks.stop().await;
+    state.db.close().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(done["status"], "completed", "job={done:?}");
+    assert_eq!(row["known_pages"], 5, "row={row:?}");
+}
+
+#[tokio::test]
+async fn known_pages_not_overwritten_by_cancelled_scan() {
+    let (state, dir) = offline_tasks("known-pages-cancel").await;
+    let row = state
+        .repo
+        .upsert_target(&TargetUpsert::new("regress").with_init_baseline(true))
+        .await
+        .unwrap();
+    let id = row["id"].as_i64().unwrap();
+    state.repo.update_target_known_pages(id, 5).await.unwrap();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let entered_transport = entered.clone();
+    state.set_parser_transport(Some(Arc::new(move |req| {
+        let entered = entered_transport.clone();
+        Box::pin(async move {
+            let url = req.url.clone();
+            if url.contains("page=2") {
+                entered.notify_one();
+                std::future::pending::<()>().await;
+            }
+            let text = if url.contains("/videos") {
+                let pager = r#"<div class="pagination3"><ul>
+                    <li class="page_current">1</li>
+                    <li class="page_number"><a href="?page=2">2</a></li>
+                    </ul></div>"#;
+                ph_list_html("regress", &[("vkCancel1", "One")])
+                    .replace("</body>", &format!("{pager}</body>"))
+            } else {
+                ph_cookie_ok_html("tester")
+            };
+            Ok(RawHttpResponse {
+                status_code: 200,
+                final_url: url,
+                text,
+                ..RawHttpResponse::default()
+            })
+        })
+    })));
+    let job = enqueue(
+        &state,
+        "baseline_sync",
+        json!({"target_id": id, "pages": "all"}),
+    )
+    .await;
+    state.tasks.start();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        entered.notified().await;
+    })
+    .await
+    .expect("page 2 request never started");
+    assert!(state.tasks.cancel_job(job).await.unwrap());
+    let done = wait_job_finished(&state.repo, job, Duration::from_secs(8)).await;
+    let row = state.repo.get_target(id).await.unwrap().unwrap();
+    state.tasks.stop().await;
+    state.db.close().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(done["status"], "cancelled", "job={done:?}");
+    assert_eq!(row["known_pages"], 5, "row={row:?}");
+    assert_eq!(row["baseline_pending"], true, "row={row:?}");
+}
+
+#[tokio::test]
+async fn known_pages_not_overwritten_when_a_page_fails() {
+    let (state, dir) = offline_tasks("known-pages-error").await;
+    let row = state
+        .repo
+        .upsert_target(&TargetUpsert::new("regress").with_init_baseline(true))
+        .await
+        .unwrap();
+    let id = row["id"].as_i64().unwrap();
+    state.repo.update_target_known_pages(id, 5).await.unwrap();
+    state.set_parser_transport(Some(Arc::new(|req| {
+        Box::pin(async move {
+            let url = req.url.clone();
+            if url.contains("page=2") {
+                return Ok(RawHttpResponse {
+                    status_code: 500,
+                    final_url: url,
+                    text: "upstream error".to_owned(),
+                    ..RawHttpResponse::default()
+                });
+            }
+            let text = if url.contains("/videos") {
+                let pager = r#"<div class="pagination3"><ul>
+                    <li class="page_current">1</li>
+                    <li class="page_number"><a href="?page=2">2</a></li>
+                    </ul></div>"#;
+                ph_list_html("regress", &[("vkError1", "One")])
+                    .replace("</body>", &format!("{pager}</body>"))
+            } else {
+                ph_cookie_ok_html("tester")
+            };
+            Ok(RawHttpResponse {
+                status_code: 200,
+                final_url: url,
+                text,
+                ..RawHttpResponse::default()
+            })
+        })
+    })));
+    let job = enqueue(
+        &state,
+        "baseline_sync",
+        json!({"target_id": id, "pages": "all"}),
+    )
+    .await;
+    state.tasks.start();
+    let done = wait_job_finished(&state.repo, job, Duration::from_secs(8)).await;
+    let row = state.repo.get_target(id).await.unwrap().unwrap();
+    state.tasks.stop().await;
+    state.db.close().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(done["status"], "failed", "job={done:?}");
+    assert_eq!(row["known_pages"], 5, "row={row:?}");
+    assert_eq!(row["baseline_pending"], true, "row={row:?}");
+    assert!(
+        row["last_error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("HTTP 500"),
+        "row={row:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// #10 follow-up: genuine explicit empty lists and repeated baseline syncs of
+// already recorded videos must still complete normally.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn full_baseline_explicit_empty_list_still_completes() {
+    let (state, dir) = offline_tasks("baseline-explicit-empty").await;
+    let row = state
+        .repo
+        .upsert_target(&TargetUpsert::new("emptyprof").with_init_baseline(true))
+        .await
+        .unwrap();
+    let id = row["id"].as_i64().unwrap();
+    state.set_parser_transport(Some(Arc::new(|req| {
+        Box::pin(async move {
+            let url = req.url.clone();
+            let text = if url.contains("/videos") {
+                r#"<html><body><ul id="mostRecentVideosSection" class="videos"></ul></body></html>"#
+                    .to_owned()
+            } else {
+                ph_cookie_ok_html("tester")
+            };
+            Ok(RawHttpResponse {
+                status_code: 200,
+                final_url: url,
+                text,
+                ..RawHttpResponse::default()
+            })
+        })
+    })));
+    let job = enqueue(
+        &state,
+        "baseline_sync",
+        json!({"target_id": id, "pages": "all"}),
+    )
+    .await;
+    state.tasks.start();
+    let done = wait_job_finished(&state.repo, job, Duration::from_secs(8)).await;
+    let row = state.repo.get_target(id).await.unwrap().unwrap();
+    state.tasks.stop().await;
+    state.db.close().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(done["status"], "completed", "job={done:?}");
+    assert_eq!(done["done_items"], 0);
+    assert_eq!(row["baseline_pending"], false, "row={row:?}");
+    assert_eq!(row["last_error"], "", "row={row:?}");
+    assert_eq!(row["known_pages"], 0, "row={row:?}");
+}
+
+#[tokio::test]
+async fn full_baseline_repeat_sync_with_already_recorded_videos_still_completes() {
+    let (state, dir) = offline_tasks("baseline-repeat-sync").await;
+    let row = state
+        .repo
+        .upsert_target(&TargetUpsert::new("repeatprof").with_init_baseline(true))
+        .await
+        .unwrap();
+    let id = row["id"].as_i64().unwrap();
+    state.set_parser_transport(Some(Arc::new(|req| {
+        Box::pin(async move {
+            let url = req.url.clone();
+            let text = if url.contains("/videos") {
+                let counter = r#"<div class="showingInfo">Showing 1-1 of 1</div>"#;
+                ph_list_html("repeatprof", &[("vkRepeat1", "Repeat")])
+                    .replace("</body>", &format!("{counter}</body>"))
+            } else {
+                ph_cookie_ok_html("tester")
+            };
+            Ok(RawHttpResponse {
+                status_code: 200,
+                final_url: url,
+                text,
+                ..RawHttpResponse::default()
+            })
+        })
+    })));
+    let first = enqueue(
+        &state,
+        "baseline_sync",
+        json!({"target_id": id, "pages": "all"}),
+    )
+    .await;
+    state.tasks.start();
+    let first_done = wait_job_finished(&state.repo, first, Duration::from_secs(8)).await;
+    assert_eq!(first_done["status"], "completed", "job={first_done:?}");
+    let second = enqueue(
+        &state,
+        "baseline_sync",
+        json!({"target_id": id, "pages": "all"}),
+    )
+    .await;
+    let second_done = wait_job_finished(&state.repo, second, Duration::from_secs(8)).await;
+    let row = state.repo.get_target(id).await.unwrap().unwrap();
+    state.tasks.stop().await;
+    state.db.close().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(second_done["status"], "completed", "job={second_done:?}");
+    assert_eq!(second_done["done_items"], 1);
+    assert_eq!(row["known_pages"], 1, "row={row:?}");
+    assert_eq!(row["baseline_pending"], false, "row={row:?}");
+    assert_eq!(row["last_error"], "", "row={row:?}");
+}
+
+#[tokio::test]
+async fn startup_queue_recovery_failure_reports_unhealthy_then_recovers_queued_job() {
+    let (state, dir) = offline_tasks("queue-recovery-health").await;
+    let queued_job = enqueue(&state, "check_updates", json!({"target_ids": [999_999]})).await;
+    state.db.close().await.unwrap();
+    let restore = state.tasks.restore_queued_jobs().await;
+    assert!(
+        restore.is_err(),
+        "queue restore must fail while the database is unavailable"
+    );
+    assert!(!state.tasks.queue_recovered());
+    let app = build_router(state.clone());
+    let health = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = axum::body::to_bytes(health.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let payload: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(payload["status"], "queue_recovering");
+    assert_eq!(payload["version"], phdl_backend::APP_VERSION);
+
+    // Once storage is back, starting the worker must retry the initial queue
+    // restore and pick up the job that was queued before the failed restore.
+    state.db.connect().await.unwrap();
+    state.tasks.start();
+    let done = wait_job_finished(&state.repo, queued_job, Duration::from_secs(8)).await;
+    assert_eq!(done["status"], "completed", "job={done:?}");
+    assert!(state.tasks.queue_recovered());
+    let health = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
+
+    state.tasks.stop().await;
+    state.db.close().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn cancelling_task_during_pornhub_cookie_check_releases_worker_without_clearing_status() {
+    let (state, dir) = offline_tasks("cancel-ph-cookie-check").await;
+    state
+        .repo
+        .patch_settings(
+            json!({"ph_cookie": "session_id=slow", "request_timeout": 10.0})
+                .as_object()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let entered = Arc::new(tokio::sync::Semaphore::new(0));
+    let entered_for_transport = entered.clone();
+    state.set_parser_transport(Some(Arc::new(move |req| {
+        let entered = entered_for_transport.clone();
+        Box::pin(async move {
+            let text = if req.url.contains("/settings/security") {
+                entered.add_permits(1);
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                ph_cookie_ok_html("tester")
+            } else if req.url.contains("/videos") {
+                ph_list_html("alice", &[("vkdelay1", "Delayed")])
+            } else {
+                ph_cookie_ok_html("tester")
+            };
+            Ok(RawHttpResponse {
+                status_code: 200,
+                final_url: req.url,
+                text,
+                ..RawHttpResponse::default()
+            })
+        })
+    })));
+    let target = state
+        .repo
+        .upsert_target(&TargetUpsert::new("alice"))
+        .await
+        .unwrap();
+    let target_id = target["id"].as_i64().unwrap();
+    let first = enqueue(&state, "check_updates", json!({"target_ids": [target_id]})).await;
+    let second = enqueue(&state, "check_updates", json!({"target_ids": [999_999]})).await;
+    state.tasks.start();
+    let permit = tokio::time::timeout(Duration::from_secs(5), entered.acquire())
+        .await
+        .expect("cookie check should start")
+        .expect("entered permit");
+    drop(permit);
+    let cancelled_at = Instant::now();
+    assert!(state.tasks.cancel_job(first).await.unwrap());
+    let first_done = wait_job_finished(&state.repo, first, Duration::from_secs(2)).await;
+    let elapsed = cancelled_at.elapsed();
+    assert_eq!(first_done["status"], "cancelled", "job={first_done:?}");
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "worker was not released promptly after cancellation: {elapsed:?}"
+    );
+    let second_done = wait_job_finished(&state.repo, second, Duration::from_secs(3)).await;
+    assert_eq!(second_done["status"], "completed", "job={second_done:?}");
+    let cookie_status = state.runtime.cookie_status();
+    assert_ne!(
+        cookie_status.valid,
+        Some(false),
+        "cancellation must not be recorded as an invalid cookie: {cookie_status:?}"
+    );
+    assert!(!cookie_status.message.contains("准备失败"));
+
+    state.tasks.stop().await;
+    state.db.close().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn cancelling_task_during_xhamster_cookie_check_releases_worker_without_clearing_status() {
+    let (state, dir) = offline_tasks("cancel-xh-cookie-check").await;
+    state
+        .repo
+        .patch_settings(
+            json!({"xh_cookie": "xh_session=slow", "request_timeout": 10.0})
+                .as_object()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let entered = Arc::new(tokio::sync::Semaphore::new(0));
+    let entered_for_transport = entered.clone();
+    state.set_parser_transport(Some(Arc::new(move |req| {
+        let entered = entered_for_transport.clone();
+        Box::pin(async move {
+            let text = if req.url.contains("/my/favorites/videos") {
+                entered.add_permits(1);
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                "<html><body></body></html>".to_owned()
+            } else {
+                ph_cookie_ok_html("tester")
+            };
+            Ok(RawHttpResponse {
+                status_code: 200,
+                final_url: req.url,
+                text,
+                ..RawHttpResponse::default()
+            })
+        })
+    })));
+    let target = state
+        .repo
+        .upsert_target(
+            &TargetUpsert::new("_currentUser_")
+                .with_site("xhamster")
+                .with_target_type("favorites"),
+        )
+        .await
+        .unwrap();
+    let target_id = target["id"].as_i64().unwrap();
+    let first = enqueue(&state, "check_updates", json!({"target_ids": [target_id]})).await;
+    let second = enqueue(&state, "check_updates", json!({"target_ids": [999_999]})).await;
+    state.tasks.start();
+    let permit = tokio::time::timeout(Duration::from_secs(5), entered.acquire())
+        .await
+        .expect("xHamster cookie check should start")
+        .expect("entered permit");
+    drop(permit);
+    let cancelled_at = Instant::now();
+    assert!(state.tasks.cancel_job(first).await.unwrap());
+    let first_done = wait_job_finished(&state.repo, first, Duration::from_secs(2)).await;
+    let elapsed = cancelled_at.elapsed();
+    assert_eq!(first_done["status"], "cancelled", "job={first_done:?}");
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "worker was not released promptly after cancellation: {elapsed:?}"
+    );
+    let second_done = wait_job_finished(&state.repo, second, Duration::from_secs(3)).await;
+    assert_eq!(second_done["status"], "completed", "job={second_done:?}");
+    let cookie_status = state.runtime.xh_cookie_status();
+    assert_ne!(
+        cookie_status.valid,
+        Some(false),
+        "cancellation must not be recorded as an invalid xHamster cookie: {cookie_status:?}"
+    );
+    assert!(!cookie_status.message.contains("准备失败"));
+
+    state.tasks.stop().await;
+    state.db.close().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// #05: cross-target dedupe priority must be independent of target order and
+// target concurrency.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, PartialEq, Eq)]
+struct DedupRunSummary {
+    job_status: String,
+    downloads: Vec<(String, String)>,
+    items: Vec<(String, String, String, String)>,
+    target_new: Vec<(String, i64)>,
+    target_gaps: Vec<(String, i64)>,
+    downloaded_videos: Vec<(String, String)>,
+}
+
+async fn run_cross_target_dedup_case(
+    label: &str,
+    reverse: bool,
+    concurrency: usize,
+) -> DedupRunSummary {
+    let (state, dir) = offline_tasks(label).await;
+    state
+        .repo
+        .patch_settings(
+            json!({
+                "update_scan_mode": "full",
+                "update_target_concurrency": concurrency,
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    state.set_parser_transport(Some(Arc::new(|req| {
+        Box::pin(async move {
+            let url = req.url.clone();
+            let (status_code, text) = if url.contains("/settings/security") {
+                (200, ph_cookie_ok_html("tester"))
+            } else if url.contains("/model/alice/videos") {
+                (
+                    200,
+                    ph_list_html(
+                        "alice",
+                        &[("vkshared720", "Shared"), ("vkunique1080", "Unique")],
+                    ),
+                )
+            } else if url.contains("/model/bob/videos") {
+                (
+                    200,
+                    ph_list_html("bob", &[("vkshared720", "Shared"), ("vkbfail720", "Fail")]),
+                )
+            } else if url.contains("viewkey=vkshared720") {
+                (
+                    200,
+                    ph_video_html(
+                        "vkshared720",
+                        "Shared",
+                        "alice",
+                        "https://ev.phncdn.com/videos/202610/05/shared.mp4",
+                        "720",
+                    ),
+                )
+            } else if url.contains("viewkey=vkunique1080") {
+                (
+                    200,
+                    ph_video_html(
+                        "vkunique1080",
+                        "Unique",
+                        "alice",
+                        "https://ev.phncdn.com/videos/202610/05/unique.mp4",
+                        "1080",
+                    ),
+                )
+            } else if url.contains("viewkey=vkbfail720") {
+                (
+                    200,
+                    ph_video_html(
+                        "vkbfail720",
+                        "Fail",
+                        "bob",
+                        "https://ev.phncdn.com/videos/202610/05/bfail.mp4",
+                        "720",
+                    ),
+                )
+            } else {
+                (200, ph_cookie_ok_html("tester"))
+            };
+            Ok(RawHttpResponse {
+                status_code,
+                final_url: url,
+                text,
+                ..RawHttpResponse::default()
+            })
+        })
+    })));
+    let downloads = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let downloads_c = downloads.clone();
+    state
+        .tasks
+        .set_download_override(Some(Arc::new(move |opts| {
+            let downloads = downloads_c.clone();
+            Box::pin(async move {
+                downloads
+                    .lock()
+                    .unwrap()
+                    .push((opts.viewkey.clone(), opts.quality.clone()));
+                if opts.viewkey == "vkbfail720" {
+                    return DownloadOutcome {
+                        success: false,
+                        error: "simulated download failure".to_owned(),
+                        retryable: false,
+                        ..DownloadOutcome::default()
+                    };
+                }
+                std::fs::create_dir_all(&opts.download_dir).expect("mkdir dl");
+                let base = video_filename_base(&opts.title, &opts.viewkey);
+                let final_path = opts.download_dir.join(format!("{base}.mp4"));
+                let data = valid_mp4_bytes(2048);
+                std::fs::write(&final_path, &data).expect("write mp4");
+                DownloadOutcome {
+                    success: true,
+                    local_path: Some(final_path),
+                    file_size: data.len() as u64,
+                    quality: opts.quality.clone(),
+                    download_url: opts.download_url,
+                    ..DownloadOutcome::default()
+                }
+            })
+        })));
+    let alice = state
+        .repo
+        .upsert_target(&TargetUpsert::new("alice").with_preferred_quality("1080"))
+        .await
+        .unwrap();
+    let bob = state
+        .repo
+        .upsert_target(&TargetUpsert::new("bob").with_preferred_quality("720"))
+        .await
+        .unwrap();
+    let alice_id = alice["id"].as_i64().unwrap();
+    let bob_id = bob["id"].as_i64().unwrap();
+    let ids = if reverse {
+        vec![bob_id, alice_id]
+    } else {
+        vec![alice_id, bob_id]
+    };
+    let job = enqueue(&state, "auto_update", json!({"target_ids": ids})).await;
+    state.tasks.start();
+    let done = wait_job_finished(&state.repo, job, Duration::from_secs(20)).await;
+    let mut downloads: Vec<(String, String)> = downloads.lock().unwrap().clone();
+    downloads.sort();
+    let mut items: Vec<(String, String, String, String)> = state
+        .repo
+        .list_job_items(job, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| {
+            (
+                row["viewkey"].as_str().unwrap_or("").to_owned(),
+                row["status"].as_str().unwrap_or("").to_owned(),
+                row["quality"].as_str().unwrap_or("").to_owned(),
+                row["uploader"].as_str().unwrap_or("").to_owned(),
+            )
+        })
+        .collect();
+    items.sort();
+    let alice_row = state.repo.get_target(alice_id).await.unwrap().unwrap();
+    let bob_row = state.repo.get_target(bob_id).await.unwrap().unwrap();
+    let mut target_new = vec![
+        (
+            "alice".to_owned(),
+            alice_row["last_new_count"].as_i64().unwrap_or(-1),
+        ),
+        (
+            "bob".to_owned(),
+            bob_row["last_new_count"].as_i64().unwrap_or(-1),
+        ),
+    ];
+    target_new.sort();
+    let mut target_gaps = vec![
+        (
+            "alice".to_owned(),
+            alice_row["download_gap"].as_i64().unwrap_or(-1),
+        ),
+        (
+            "bob".to_owned(),
+            bob_row["download_gap"].as_i64().unwrap_or(-1),
+        ),
+    ];
+    target_gaps.sort();
+    let mut downloaded_videos = Vec::new();
+    for viewkey in ["vkshared720", "vkunique1080", "vkbfail720"] {
+        if let Some(video) = state.repo.get_video(viewkey).await.unwrap() {
+            downloaded_videos.push((
+                viewkey.to_owned(),
+                video["status"].as_str().unwrap_or("").to_owned(),
+            ));
+        }
+    }
+    downloaded_videos.sort();
+    let job_status = done["status"].as_str().unwrap_or("").to_owned();
+    state.tasks.stop().await;
+    let _ = state.db.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+    DedupRunSummary {
+        job_status,
+        downloads,
+        items,
+        target_new,
+        target_gaps,
+        downloaded_videos,
+    }
+}
+
+#[tokio::test]
+async fn update_check_dedupe_prefers_downloadable_candidate_for_all_orders_and_concurrency() {
+    let forward_one = run_cross_target_dedup_case("dedupe-fwd-1", false, 1).await;
+    let reverse_one = run_cross_target_dedup_case("dedupe-rev-1", true, 1).await;
+    let forward_eight = run_cross_target_dedup_case("dedupe-fwd-8", false, 8).await;
+    let reverse_eight = run_cross_target_dedup_case("dedupe-rev-8", true, 8).await;
+
+    for run in [&forward_one, &reverse_one, &forward_eight, &reverse_eight] {
+        assert_eq!(
+            run.downloads,
+            vec![
+                ("vkbfail720".to_owned(), "720p".to_owned()),
+                ("vkshared720".to_owned(), "720p".to_owned()),
+                ("vkunique1080".to_owned(), "1080p".to_owned()),
+            ],
+            "downloads={:?}",
+            run.downloads
+        );
+        assert_eq!(
+            run.items,
+            vec![
+                (
+                    "vkbfail720".to_owned(),
+                    "failed".to_owned(),
+                    "720p".to_owned(),
+                    "bob".to_owned()
+                ),
+                (
+                    "vkshared720".to_owned(),
+                    "downloaded".to_owned(),
+                    "720p".to_owned(),
+                    "bob".to_owned()
+                ),
+                (
+                    "vkunique1080".to_owned(),
+                    "downloaded".to_owned(),
+                    "1080p".to_owned(),
+                    "alice".to_owned()
+                ),
+            ],
+            "items={:?}",
+            run.items
+        );
+        assert_eq!(
+            run.target_new,
+            vec![("alice".to_owned(), 1), ("bob".to_owned(), 2)],
+            "target_new={:?}",
+            run.target_new
+        );
+        assert_eq!(
+            run.target_gaps,
+            vec![("alice".to_owned(), 0), ("bob".to_owned(), 1)],
+            "target_gaps={:?}",
+            run.target_gaps
+        );
+        assert_eq!(
+            run.downloaded_videos,
+            vec![
+                ("vkshared720".to_owned(), "downloaded".to_owned()),
+                ("vkunique1080".to_owned(), "downloaded".to_owned()),
+            ],
+            "downloaded_videos={:?}",
+            run.downloaded_videos
+        );
+        assert_eq!(run.job_status, "partial_failed");
+    }
+    assert_eq!(forward_one, reverse_one);
+    assert_eq!(forward_one, forward_eight);
+    assert_eq!(forward_one, reverse_eight);
+}
+
+// ---------------------------------------------------------------------------
+// #07: credential preparation failures must only skip targets that depend on
+// the failed credentials.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn missing_xhamster_favorites_auth_does_not_block_public_pornhub_targets() {
+    let (state, dir) = offline_tasks("xh-favorites-auth-isolation").await;
+    let requests = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let requests_transport = requests.clone();
+    state.set_parser_transport(Some(Arc::new(move |req| {
+        let requests = requests_transport.clone();
+        Box::pin(async move {
+            let url = req.url.clone();
+            requests.lock().unwrap().push(url.clone());
+            let (status_code, text) = if url.contains("/settings/security") {
+                (200, ph_cookie_ok_html("tester"))
+            } else if url.contains("/model/alice/videos") {
+                (200, ph_list_html("alice", &[("vkauth01", "Auth OK")]))
+            } else if url.contains("viewkey=vkauth01") {
+                (
+                    200,
+                    ph_video_html(
+                        "vkauth01",
+                        "Auth OK",
+                        "alice",
+                        "https://ev.phncdn.com/videos/202610/05/authok.mp4",
+                        "1080",
+                    ),
+                )
+            } else {
+                (200, ph_cookie_ok_html("tester"))
+            };
+            Ok(RawHttpResponse {
+                status_code,
+                final_url: url,
+                text,
+                ..RawHttpResponse::default()
+            })
+        })
+    })));
+    state.tasks.set_download_override(Some(Arc::new(|opts| {
+        Box::pin(async move {
+            std::fs::create_dir_all(&opts.download_dir).expect("mkdir dl");
+            let base = video_filename_base(&opts.title, &opts.viewkey);
+            let final_path = opts.download_dir.join(format!("{base}.mp4"));
+            let data = valid_mp4_bytes(2048);
+            std::fs::write(&final_path, &data).expect("write mp4");
+            DownloadOutcome {
+                success: true,
+                local_path: Some(final_path),
+                file_size: data.len() as u64,
+                quality: opts.quality.clone(),
+                download_url: opts.download_url,
+                ..DownloadOutcome::default()
+            }
+        })
+    })));
+    let ph_target = state
+        .repo
+        .upsert_target(&TargetUpsert::new("alice"))
+        .await
+        .unwrap();
+    let xh_target = state
+        .repo
+        .upsert_target(
+            &TargetUpsert::new("_currentUser_")
+                .with_site("xhamster")
+                .with_target_type("favorites"),
+        )
+        .await
+        .unwrap();
+    let ph_id = ph_target["id"].as_i64().unwrap();
+    let xh_id = xh_target["id"].as_i64().unwrap();
+    state.tasks.start();
+
+    let check_job = enqueue(
+        &state,
+        "check_updates",
+        json!({"target_ids": [ph_id, xh_id]}),
+    )
+    .await;
+    let check_done = wait_job_finished(&state.repo, check_job, Duration::from_secs(15)).await;
+    assert_eq!(check_done["status"], "partial_failed", "job={check_done:?}");
+    let check_error = check_done["error_message"].as_str().unwrap_or("");
+    assert!(
+        check_error.contains("1 个目标检查失败") && check_error.contains("xHamster 认证"),
+        "error_message={check_error}"
+    );
+    assert_eq!(check_done["total_items"], 1, "job={check_done:?}");
+    assert!(
+        check_done["export_text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("vkauth01")
+    );
+    let ph_row = state.repo.get_target(ph_id).await.unwrap().unwrap();
+    assert_eq!(ph_row["last_error"], "", "ph_row={ph_row:?}");
+    assert_eq!(ph_row["last_new_count"], 1, "ph_row={ph_row:?}");
+    assert!(!ph_row["last_checked_at"].as_str().unwrap_or("").is_empty());
+    let xh_row = state.repo.get_target(xh_id).await.unwrap().unwrap();
+    let xh_error = xh_row["last_error"].as_str().unwrap_or("");
+    assert!(
+        xh_error.contains("[xHamster 认证]") && xh_error.contains("收藏夹"),
+        "xh_error={xh_error}"
+    );
+    assert_eq!(xh_row["last_new_count"], 0, "xh_row={xh_row:?}");
+    assert!(!xh_row["last_checked_at"].as_str().unwrap_or("").is_empty());
+    assert!(
+        !requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|url| url.contains("xhamster")),
+        "xHamster favorites target must be skipped before any list request"
+    );
+
+    let update_job = enqueue(&state, "auto_update", json!({"target_ids": [ph_id, xh_id]})).await;
+    let update_done = wait_job_finished(&state.repo, update_job, Duration::from_secs(15)).await;
+    assert_eq!(
+        update_done["status"], "partial_failed",
+        "job={update_done:?}"
+    );
+    let update_error = update_done["error_message"].as_str().unwrap_or("");
+    assert!(
+        update_error.contains("xHamster 认证"),
+        "error_message={update_error}"
+    );
+    let video = state.repo.get_video("vkauth01").await.unwrap().unwrap();
+    assert_eq!(video["status"], "downloaded", "video={video:?}");
+    let items = state.repo.list_job_items(update_job, None).await.unwrap();
+    assert_eq!(items.len(), 1, "items={items:?}");
+    assert_eq!(items[0]["status"], "downloaded", "items={items:?}");
+    assert_eq!(items[0]["uploader"], "alice", "items={items:?}");
+    let ph_row = state.repo.get_target(ph_id).await.unwrap().unwrap();
+    assert_eq!(ph_row["last_error"], "", "ph_row={ph_row:?}");
+    assert_eq!(ph_row["last_new_count"], 1, "ph_row={ph_row:?}");
+    let xh_row = state.repo.get_target(xh_id).await.unwrap().unwrap();
+    assert!(
+        xh_row["last_error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("[xHamster 认证]"),
+        "xh_row={xh_row:?}"
+    );
+    assert!(
+        !requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|url| url.contains("xhamster")),
+        "xHamster favorites target must stay skipped during auto_update"
+    );
+
+    state.tasks.stop().await;
+    state.db.close().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn pornhub_auth_failure_does_not_block_public_xhamster_target() {
+    let (state, dir) = offline_tasks("ph-auth-xh-public").await;
+    state
+        .repo
+        .patch_settings(
+            json!({"ph_cookie": "session_id=expired"})
+                .as_object()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let requests = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let requests_transport = requests.clone();
+    state.set_parser_transport(Some(Arc::new(move |req| {
+        let requests = requests_transport.clone();
+        Box::pin(async move {
+            let url = req.url.clone();
+            requests.lock().unwrap().push(url.clone());
+            let (status_code, text) = if url.contains("/settings/security") {
+                (401, String::new())
+            } else if url.contains("xhamster") {
+                (200, xh_list_page_html(Some(1), &[]))
+            } else {
+                (200, ph_cookie_ok_html("tester"))
+            };
+            Ok(RawHttpResponse {
+                status_code,
+                final_url: url,
+                text,
+                ..RawHttpResponse::default()
+            })
+        })
+    })));
+    let ph_target = state
+        .repo
+        .upsert_target(&TargetUpsert::new("alice"))
+        .await
+        .unwrap();
+    let xh_target = state
+        .repo
+        .upsert_target(
+            &TargetUpsert::new("bob")
+                .with_site("xhamster")
+                .with_target_type("creator"),
+        )
+        .await
+        .unwrap();
+    let ph_id = ph_target["id"].as_i64().unwrap();
+    let xh_id = xh_target["id"].as_i64().unwrap();
+    let job = enqueue(
+        &state,
+        "check_updates",
+        json!({"target_ids": [ph_id, xh_id]}),
+    )
+    .await;
+    state.tasks.start();
+    let done = wait_job_finished(&state.repo, job, Duration::from_secs(15)).await;
+    assert_eq!(done["status"], "partial_failed", "job={done:?}");
+    let job_error = done["error_message"].as_str().unwrap_or("");
+    assert!(
+        job_error.contains("PornHub 认证"),
+        "error_message={job_error}"
+    );
+    let ph_row = state.repo.get_target(ph_id).await.unwrap().unwrap();
+    assert!(
+        ph_row["last_error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("[PornHub 认证]"),
+        "ph_row={ph_row:?}"
+    );
+    assert_eq!(ph_row["last_new_count"], 0, "ph_row={ph_row:?}");
+    assert!(!ph_row["last_checked_at"].as_str().unwrap_or("").is_empty());
+    let xh_row = state.repo.get_target(xh_id).await.unwrap().unwrap();
+    assert_eq!(xh_row["last_error"], "", "xh_row={xh_row:?}");
+    assert_eq!(xh_row["last_new_count"], 0, "xh_row={xh_row:?}");
+    assert!(!xh_row["last_checked_at"].as_str().unwrap_or("").is_empty());
+    let recorded = requests.lock().unwrap().clone();
+    assert!(
+        recorded.iter().any(|url| url.contains("xhamster")),
+        "public xHamster target should still be scanned: {recorded:?}"
+    );
+    assert!(
+        !recorded
+            .iter()
+            .any(|url| url.contains("/model/alice/videos")),
+        "PornHub target must be skipped when PornHub auth preparation failed: {recorded:?}"
+    );
+
+    state.tasks.stop().await;
+    state.db.close().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// #05 + #18: rescan keeps target attribution and can upgrade a historical
+// filtered/skipped item once another target proves the video downloadable.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn rescan_upgrades_historical_skipped_item_with_priority_owner() {
+    let (state, dir) = offline_tasks("rescan-upgrade-shared").await;
+    state
+        .repo
+        .patch_settings(json!({"update_scan_mode": "full"}).as_object().unwrap())
+        .await
+        .unwrap();
+    state.set_parser_transport(Some(Arc::new(|req| {
+        Box::pin(async move {
+            let url = req.url.clone();
+            let (status_code, text) = if url.contains("/settings/security") {
+                (200, ph_cookie_ok_html("tester"))
+            } else if url.contains("/model/alice/videos") {
+                (
+                    200,
+                    ph_list_html(
+                        "alice",
+                        &[("vkshared720", "Shared"), ("vkunique1080", "Unique")],
+                    ),
+                )
+            } else if url.contains("/model/bob/videos") {
+                (200, ph_list_html("bob", &[("vkshared720", "Shared")]))
+            } else if url.contains("viewkey=vkshared720") {
+                (
+                    200,
+                    ph_video_html(
+                        "vkshared720",
+                        "Shared",
+                        "alice",
+                        "https://ev.phncdn.com/videos/202610/05/shared.mp4",
+                        "720",
+                    ),
+                )
+            } else if url.contains("viewkey=vkunique1080") {
+                (
+                    200,
+                    ph_video_html(
+                        "vkunique1080",
+                        "Unique",
+                        "alice",
+                        "https://ev.phncdn.com/videos/202610/05/unique.mp4",
+                        "1080",
+                    ),
+                )
+            } else {
+                (200, ph_cookie_ok_html("tester"))
+            };
+            Ok(RawHttpResponse {
+                status_code,
+                final_url: url,
+                text,
+                ..RawHttpResponse::default()
+            })
+        })
+    })));
+    let downloads = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let downloads_c = downloads.clone();
+    state
+        .tasks
+        .set_download_override(Some(Arc::new(move |opts| {
+            let downloads = downloads_c.clone();
+            Box::pin(async move {
+                downloads
+                    .lock()
+                    .unwrap()
+                    .push((opts.viewkey.clone(), opts.quality.clone()));
+                std::fs::create_dir_all(&opts.download_dir).expect("mkdir dl");
+                let base = video_filename_base(&opts.title, &opts.viewkey);
+                let final_path = opts.download_dir.join(format!("{base}.mp4"));
+                let data = valid_mp4_bytes(2048);
+                std::fs::write(&final_path, &data).expect("write mp4");
+                DownloadOutcome {
+                    success: true,
+                    local_path: Some(final_path),
+                    file_size: data.len() as u64,
+                    quality: opts.quality.clone(),
+                    download_url: opts.download_url,
+                    ..DownloadOutcome::default()
+                }
+            })
+        })));
+    let alice = state
+        .repo
+        .upsert_target(&TargetUpsert::new("alice").with_preferred_quality("1080"))
+        .await
+        .unwrap();
+    let bob = state
+        .repo
+        .upsert_target(&TargetUpsert::new("bob").with_preferred_quality("720"))
+        .await
+        .unwrap();
+    let alice_id = alice["id"].as_i64().unwrap();
+    let bob_id = bob["id"].as_i64().unwrap();
+    let job = enqueue(
+        &state,
+        "auto_update",
+        json!({"target_ids": [alice_id, bob_id], "resume_mode": "rescan"}),
+    )
+    .await;
+    // Historical rescan state: target A had skipped the shared 720p video
+    // because it only accepts 1080p.
+    state
+        .repo
+        .add_job_items_batch(
+            job,
+            &[JobItemInput {
+                site: "pornhub".to_owned(),
+                viewkey: "vkshared720".to_owned(),
+                title: "Shared".to_owned(),
+                uploader: "alice".to_owned(),
+                target_type: "model".to_owned(),
+                page_url: "https://www.pornhub.com/view_video.php?viewkey=vkshared720".to_owned(),
+                status: "skipped".to_owned(),
+                error_message: "无偏好画质 (1080p)".to_owned(),
+                ..JobItemInput::default()
+            }],
+        )
+        .await
+        .unwrap();
+    state.tasks.start();
+    let done = wait_job_finished(&state.repo, job, Duration::from_secs(20)).await;
+    let mut items: Vec<(String, String, String, String)> = state
+        .repo
+        .list_job_items(job, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| {
+            (
+                row["viewkey"].as_str().unwrap_or("").to_owned(),
+                row["status"].as_str().unwrap_or("").to_owned(),
+                row["quality"].as_str().unwrap_or("").to_owned(),
+                row["uploader"].as_str().unwrap_or("").to_owned(),
+            )
+        })
+        .collect();
+    items.sort();
+    let mut downloads = downloads.lock().unwrap().clone();
+    downloads.sort();
+    let alice_row = state.repo.get_target(alice_id).await.unwrap().unwrap();
+    let bob_row = state.repo.get_target(bob_id).await.unwrap().unwrap();
+
+    assert_eq!(done["status"], "completed", "job={done:?}");
+    assert_eq!(
+        downloads,
+        vec![
+            ("vkshared720".to_owned(), "720p".to_owned()),
+            ("vkunique1080".to_owned(), "1080p".to_owned()),
+        ],
+        "downloads={downloads:?}"
+    );
+    assert_eq!(
+        items,
+        vec![
+            (
+                "vkshared720".to_owned(),
+                "downloaded".to_owned(),
+                "720p".to_owned(),
+                "bob".to_owned()
+            ),
+            (
+                "vkunique1080".to_owned(),
+                "downloaded".to_owned(),
+                "1080p".to_owned(),
+                "alice".to_owned()
+            ),
+        ],
+        "items={items:?}"
+    );
+    assert_eq!(alice_row["last_new_count"], 1, "alice={alice_row:?}");
+    assert_eq!(bob_row["last_new_count"], 1, "bob={bob_row:?}");
+    assert_eq!(alice_row["download_gap"], 0, "alice={alice_row:?}");
+    assert_eq!(bob_row["download_gap"], 0, "bob={bob_row:?}");
+
+    state.tasks.stop().await;
+    state.db.close().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// #18: rescan pre-indexes unfinished historical items and never restarts done
+// items; the index is isolated by (site, uploader, target_type).
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn rescan_history_index_recovers_pending_without_restarting_done_items() {
+    let (state, dir) = offline_tasks("rescan-history-index").await;
+    state.set_parser_transport(Some(Arc::new(|req| {
+        Box::pin(async move {
+            let url = req.url.clone();
+            let text = if url.contains("/settings/security") {
+                ph_cookie_ok_html("tester")
+            } else {
+                r#"<html><body><ul id="mostRecentVideosSection" class="videos"></ul></body></html>"#
+                    .to_owned()
+            };
+            Ok(RawHttpResponse {
+                status_code: 200,
+                final_url: url,
+                text,
+                ..RawHttpResponse::default()
+            })
+        })
+    })));
+    let alice = state
+        .repo
+        .upsert_target(&TargetUpsert::new("alice"))
+        .await
+        .unwrap();
+    let dave = state
+        .repo
+        .upsert_target(&TargetUpsert::new("dave"))
+        .await
+        .unwrap();
+    let alice_id = alice["id"].as_i64().unwrap();
+    let dave_id = dave["id"].as_i64().unwrap();
+    let job = enqueue(
+        &state,
+        "auto_update",
+        json!({"target_ids": [alice_id, dave_id], "resume_mode": "rescan"}),
+    )
+    .await;
+
+    let done_count = 5000usize;
+    let mut done_specs = Vec::with_capacity(done_count);
+    for index in 0..done_count {
+        let viewkey = format!("vkhistdone{index:05}");
+        done_specs.push(JobItemInput {
+            site: "pornhub".to_owned(),
+            viewkey: viewkey.clone(),
+            title: format!("Done {index}"),
+            uploader: "alice".to_owned(),
+            target_type: "model".to_owned(),
+            page_url: format!("https://www.pornhub.com/view_video.php?viewkey={viewkey}"),
+            download_url: format!("https://ev.phncdn.com/videos/202610/05/{viewkey}.mp4"),
+            status: "downloaded".to_owned(),
+            quality: "1080p".to_owned(),
+            upload_requested: Some(false),
+            ..JobItemInput::default()
+        });
+    }
+    let inserted_done = state
+        .repo
+        .add_job_items_batch(job, &done_specs)
+        .await
+        .unwrap();
+    let done_sample_id = inserted_done[0]["id"].as_i64().unwrap();
+
+    let pending_specs = [
+        (
+            "vkpendok",
+            "pornhub",
+            "alice",
+            "model",
+            "https://www.pornhub.com/view_video.php?viewkey=vkpendok",
+        ),
+        (
+            "vkpendfailmatch",
+            "pornhub",
+            "dave",
+            "model",
+            "https://www.pornhub.com/view_video.php?viewkey=vkpendfailmatch",
+        ),
+        (
+            "vkpendfailuploader",
+            "pornhub",
+            "eve",
+            "model",
+            "https://www.pornhub.com/view_video.php?viewkey=vkpendfailuploader",
+        ),
+        (
+            "vkpendfailtype",
+            "pornhub",
+            "alice",
+            "pornstar",
+            "https://www.pornhub.com/view_video.php?viewkey=vkpendfailtype",
+        ),
+        (
+            "vkpendfailsite",
+            "xhamster",
+            "alice",
+            "model",
+            "https://xhamster.com/videos/pending-site-xhsite01",
+        ),
+    ];
+    let pending_inputs: Vec<JobItemInput> = pending_specs
+        .iter()
+        .map(
+            |(viewkey, site, uploader, target_type, page_url)| JobItemInput {
+                site: (*site).to_owned(),
+                viewkey: (*viewkey).to_owned(),
+                title: (*viewkey).to_owned(),
+                uploader: (*uploader).to_owned(),
+                target_type: (*target_type).to_owned(),
+                page_url: (*page_url).to_owned(),
+                download_url: format!("https://ev.phncdn.com/videos/202610/05/{viewkey}.mp4"),
+                status: "pending".to_owned(),
+                quality: "1080p".to_owned(),
+                upload_requested: Some(false),
+                ..JobItemInput::default()
+            },
+        )
+        .collect();
+    let inserted_pending = state
+        .repo
+        .add_job_items_batch(job, &pending_inputs)
+        .await
+        .unwrap();
+    let pending_ids: HashMap<String, i64> = inserted_pending
+        .iter()
+        .map(|row| {
+            (
+                row["viewkey"].as_str().unwrap_or("").to_owned(),
+                row["id"].as_i64().unwrap_or(0),
+            )
+        })
+        .collect();
+
+    let downloads = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let downloads_c = downloads.clone();
+    state
+        .tasks
+        .set_download_override(Some(Arc::new(move |opts| {
+            let downloads = downloads_c.clone();
+            Box::pin(async move {
+                downloads.lock().unwrap().push(opts.viewkey.clone());
+                if opts.viewkey != "vkpendok" {
+                    return DownloadOutcome {
+                        success: false,
+                        error: "simulated pending failure".to_owned(),
+                        retryable: false,
+                        ..DownloadOutcome::default()
+                    };
+                }
+                std::fs::create_dir_all(&opts.download_dir).expect("mkdir dl");
+                let base = video_filename_base(&opts.title, &opts.viewkey);
+                let final_path = opts.download_dir.join(format!("{base}.mp4"));
+                let data = valid_mp4_bytes(2048);
+                std::fs::write(&final_path, &data).expect("write mp4");
+                DownloadOutcome {
+                    success: true,
+                    local_path: Some(final_path),
+                    file_size: data.len() as u64,
+                    quality: opts.quality.clone(),
+                    download_url: opts.download_url,
+                    ..DownloadOutcome::default()
+                }
+            })
+        })));
+    state.tasks.start();
+    let done = wait_job_finished(&state.repo, job, Duration::from_secs(30)).await;
+    let mut downloaded_viewkeys = downloads.lock().unwrap().clone();
+    downloaded_viewkeys.sort();
+    let done_sample = state
+        .repo
+        .get_job_item(done_sample_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let alice_row = state.repo.get_target(alice_id).await.unwrap().unwrap();
+    let dave_row = state.repo.get_target(dave_id).await.unwrap().unwrap();
+
+    assert_eq!(done["status"], "partial_failed", "job={done:?}");
+    assert_eq!(
+        downloaded_viewkeys,
+        vec![
+            "vkpendfailmatch".to_owned(),
+            "vkpendfailsite".to_owned(),
+            "vkpendfailtype".to_owned(),
+            "vkpendfailuploader".to_owned(),
+            "vkpendok".to_owned(),
+        ],
+        "only unfinished items may be resumed: {downloaded_viewkeys:?}"
+    );
+    assert_eq!(
+        done_sample["status"], "downloaded",
+        "historical done items must stay untouched: {done_sample:?}"
+    );
+    for (viewkey, expected) in [
+        ("vkpendok", "downloaded"),
+        ("vkpendfailmatch", "failed"),
+        ("vkpendfailuploader", "failed"),
+        ("vkpendfailtype", "failed"),
+        ("vkpendfailsite", "failed"),
+    ] {
+        let item_id = pending_ids[viewkey];
+        let item = state.repo.get_job_item(item_id).await.unwrap().unwrap();
+        assert_eq!(item["status"], expected, "viewkey={viewkey} item={item:?}");
+    }
+    assert_eq!(alice_row["last_error"], "", "alice={alice_row:?}");
+    assert_eq!(dave_row["last_error"], "", "dave={dave_row:?}");
+    assert_eq!(
+        alice_row["download_gap"], 0,
+        "mismatched uploader/type/site items must not mark alice: {alice_row:?}"
+    );
+    assert_eq!(
+        dave_row["download_gap"], 1,
+        "matching failed pending item must mark dave: {dave_row:?}"
+    );
+
+    state.tasks.stop().await;
+    state.db.close().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// #22: a whole-chain quota cooldown is preserved across jobs. While it is
+// active no further rclone copy is attempted and local files stay pending;
+// once the window expires (or is explicitly cleared) uploads resume.
+// ---------------------------------------------------------------------------
+
+fn rclone_copy_calls(counter: &Path) -> usize {
+    std::fs::read_to_string(counter)
+        .map(|text| text.lines().filter(|line| !line.trim().is_empty()).count())
+        .unwrap_or(0)
+}
+
+fn rclone_copy_calls_for(counter: &Path, remote: &str) -> usize {
+    std::fs::read_to_string(counter)
+        .map(|text| {
+            text.lines()
+                .filter(|line| line.contains(&format!("{remote}:")))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+#[tokio::test]
+async fn remote_cooldown_persists_across_jobs_and_resumes_after_expiry_or_manual_clear() {
+    let script_dir = unique_dir("rclone-cooldown-window");
+    let remote_store = script_dir.join("remote_store");
+    let copy_counter = script_dir.join("copy-calls.log");
+    let quota_gate = script_dir.join("quota-gate");
+    std::fs::write(&quota_gate, "limited").expect("write quota gate");
+    let rclone_bin = mock_rclone_script_with(
+        &script_dir,
+        &remote_store,
+        Some("pikpak"),
+        Some(&copy_counter),
+        Some(&quota_gate),
+    );
+    let (state, dir) = make_state(
+        "cooldown-window",
+        Some(rclone_bin.to_string_lossy().into_owned()),
+    )
+    .await;
+    // Fake clock shared by TaskManager cooldown bookkeeping.
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let clock_c = clock.clone();
+    state.tasks.set_now_seconds_fn(Some(Arc::new(move || {
+        clock_c.load(Ordering::SeqCst) as f64
+    })));
+    let patch = json!({
+        "ph_cookie": "session_id=ok",
+        "uploader_enabled": true,
+        "rclone_remote": "pikpak",
+        "rclone_backup_remotes": "",
+        "rclone_remote_strategy": "failover",
+        "min_file_size_bytes": 64,
+        "min_free_disk_gb": 0.0,
+        "max_concurrent_downloads": 1,
+    });
+    state
+        .repo
+        .patch_settings(patch.as_object().unwrap())
+        .await
+        .expect("patch settings");
+
+    let transport: TaskTransportFn = Arc::new(move |req: RawHttpRequest| {
+        Box::pin(async move {
+            let url = req.url.clone();
+            let detail = if url.contains("viewkey=vk7001") {
+                Some(("vk7001", "Cooldown Clip One"))
+            } else if url.contains("viewkey=vk7002") {
+                Some(("vk7002", "Cooldown Clip Two"))
+            } else {
+                None
+            };
+            if let Some((vk, title)) = detail {
+                return Ok(RawHttpResponse {
+                    status_code: 200,
+                    final_url: url,
+                    location: None,
+                    text: ph_video_html(
+                        vk,
+                        title,
+                        "gina",
+                        &format!("https://ev.phncdn.com/videos/202610/05/{vk}.mp4"),
+                        "1080",
+                    ),
+                    set_cookies: Vec::new(),
+                });
+            }
+            Ok(RawHttpResponse {
+                status_code: 200,
+                final_url: url,
+                location: None,
+                text: ph_cookie_ok_html("tester"),
+                set_cookies: Vec::new(),
+            })
+        })
+    });
+    state.set_parser_transport(Some(transport));
+    state.tasks.set_download_override(Some(Arc::new(|opts| {
+        Box::pin(async move {
+            std::fs::create_dir_all(&opts.download_dir).unwrap();
+            let base = video_filename_base(&opts.title, &opts.viewkey);
+            let fp = opts.download_dir.join(format!("{base}.mp4"));
+            let data = valid_mp4_bytes(2048);
+            std::fs::write(&fp, &data).unwrap();
+            DownloadOutcome {
+                success: true,
+                local_path: Some(fp),
+                file_size: data.len() as u64,
+                quality: "1080p".to_owned(),
+                download_url: opts.download_url,
+                ..DownloadOutcome::default()
+            }
+        })
+    })));
+    state.tasks.start();
+
+    // Job 1: the only remote hits the upload limit and gets a cooldown.
+    let first = enqueue(
+        &state,
+        "manual_urls",
+        json!({
+            "urls": ["https://www.pornhub.com/view_video.php?viewkey=vk7001"],
+            "auto_upload": true,
+        }),
+    )
+    .await;
+    let first_done = wait_job_finished(&state.repo, first, Duration::from_secs(20)).await;
+    assert_eq!(
+        first_done["status"],
+        json!("partial_failed"),
+        "first={first_done:?}"
+    );
+    assert!(
+        first_done["error_message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("750GB"),
+        "first={first_done:?}"
+    );
+    assert_eq!(
+        rclone_copy_calls(&copy_counter),
+        1,
+        "first job must attempt exactly one copy"
+    );
+    let cooldowns = state.tasks.get_remote_cooldowns_snapshot();
+    assert_eq!(
+        cooldowns
+            .get("pikpak")
+            .and_then(|value| value.get("remaining_seconds")),
+        Some(&json!(21_600)),
+        "cooldowns={cooldowns:?}"
+    );
+    let video_one = state.repo.get_video("vk7001").await.unwrap().unwrap();
+    let local_one = video_one["local_path"].as_str().unwrap_or("").to_owned();
+    assert_eq!(
+        video_one["status"],
+        json!("downloaded"),
+        "video={video_one:?}"
+    );
+    assert_eq!(
+        video_one["upload_requested"],
+        json!(1),
+        "video={video_one:?}"
+    );
+    assert!(
+        Path::new(&local_one).is_file(),
+        "local file must be preserved: {local_one}"
+    );
+
+    // Jobs 2 and 3 run inside the same cooldown window and pick up the
+    // pending local file. They must not issue any new rclone copy nor clear
+    // the cooldown, and must end as a clear partial failure.
+    for attempt in 0..2 {
+        let job = enqueue(&state, "auto_update", json!({"auto_upload": true})).await;
+        let done = wait_job_finished(&state.repo, job, Duration::from_secs(20)).await;
+        let error = done["error_message"].as_str().unwrap_or("");
+        assert_eq!(
+            done["status"],
+            json!("partial_failed"),
+            "attempt={attempt} job={done:?}"
+        );
+        assert!(error.contains("冷却"), "attempt={attempt} error={error}");
+        assert!(
+            error.contains("最早解封时间"),
+            "attempt={attempt} error={error}"
+        );
+        assert!(
+            error.contains("本地时间"),
+            "attempt={attempt} error={error}"
+        );
+        assert!(error.contains("pikpak"), "attempt={attempt} error={error}");
+        assert_eq!(
+            rclone_copy_calls(&copy_counter),
+            1,
+            "attempt={attempt}: cooldown must prevent extra rclone copy"
+        );
+        let snapshot = state.tasks.get_remote_cooldowns_snapshot();
+        assert!(
+            snapshot.contains_key("pikpak"),
+            "attempt={attempt} snapshot={snapshot:?}"
+        );
+        let items = state.repo.list_job_items(job, None).await.unwrap();
+        assert_eq!(items.len(), 1, "attempt={attempt} items={items:?}");
+        assert_eq!(
+            items[0]["status"],
+            json!("cancelled"),
+            "attempt={attempt} items={items:?}"
+        );
+        let item_error = items[0]["error_message"].as_str().unwrap_or("");
+        assert!(
+            item_error.contains("冷却"),
+            "attempt={attempt} item_error={item_error}"
+        );
+        assert!(
+            item_error.contains("最早解封时间"),
+            "attempt={attempt} item_error={item_error}"
+        );
+        assert_eq!(
+            items[0]["local_path"],
+            json!(local_one),
+            "attempt={attempt} items={items:?}"
+        );
+        let video = state.repo.get_video("vk7001").await.unwrap().unwrap();
+        assert_eq!(video["status"], json!("downloaded"));
+        assert_eq!(video["upload_requested"], json!(1));
+        assert_eq!(video["local_path"], json!(local_one));
+        assert!(
+            Path::new(&local_one).is_file(),
+            "attempt={attempt}: local file must stay"
+        );
+    }
+
+    // Advance the fake clock past the 6h window and lift the simulated quota.
+    std::fs::remove_file(&quota_gate).expect("remove quota gate");
+    clock.store(1_000 + 21_601, Ordering::SeqCst);
+    let recovered = enqueue(&state, "auto_update", json!({"auto_upload": true})).await;
+    let recovered_done = wait_job_finished(&state.repo, recovered, Duration::from_secs(20)).await;
+    assert_eq!(
+        recovered_done["status"],
+        json!("completed"),
+        "recovered={recovered_done:?}"
+    );
+    assert_eq!(
+        recovered_done["uploaded_items"],
+        json!(1),
+        "recovered={recovered_done:?}"
+    );
+    assert_eq!(
+        rclone_copy_calls(&copy_counter),
+        2,
+        "upload must resume after the cooldown expires"
+    );
+    assert!(state.tasks.get_remote_cooldowns_snapshot().is_empty());
+    let video_one = state.repo.get_video("vk7001").await.unwrap().unwrap();
+    assert_eq!(
+        video_one["status"],
+        json!("uploaded"),
+        "video={video_one:?}"
+    );
+    assert_eq!(video_one["local_path"], json!(""), "video={video_one:?}");
+    assert_eq!(
+        video_one["upload_requested"],
+        json!(0),
+        "video={video_one:?}"
+    );
+    assert!(
+        !Path::new(&local_one).exists(),
+        "local file should be cleaned after a verified upload"
+    );
+    let recovered_items = state.repo.list_job_items(recovered, None).await.unwrap();
+    assert_eq!(recovered_items.len(), 1);
+    assert_eq!(
+        recovered_items[0]["status"],
+        json!("done"),
+        "items={recovered_items:?}"
+    );
+
+    // A fresh quota failure records a new cooldown; the manual clear hook must
+    // still release it immediately so the next job uploads without waiting.
+    std::fs::write(&quota_gate, "limited").expect("rewrite quota gate");
+    let second_download = enqueue(
+        &state,
+        "manual_urls",
+        json!({
+            "urls": ["https://www.pornhub.com/view_video.php?viewkey=vk7002"],
+            "auto_upload": true,
+        }),
+    )
+    .await;
+    let second_download_done =
+        wait_job_finished(&state.repo, second_download, Duration::from_secs(20)).await;
+    assert_eq!(
+        second_download_done["status"],
+        json!("partial_failed"),
+        "job={second_download_done:?}"
+    );
+    assert_eq!(rclone_copy_calls(&copy_counter), 3);
+    assert!(
+        state
+            .tasks
+            .get_remote_cooldowns_snapshot()
+            .contains_key("pikpak")
+    );
+    state.clear_remote_cooldowns(Some(&["pikpak".to_owned()]));
+    assert!(
+        state.tasks.get_remote_cooldowns_snapshot().is_empty(),
+        "manual clear must release the cooldown immediately"
+    );
+    std::fs::remove_file(&quota_gate).expect("remove quota gate again");
+    let manual_recovery = enqueue(&state, "auto_update", json!({"auto_upload": true})).await;
+    let manual_recovery_done =
+        wait_job_finished(&state.repo, manual_recovery, Duration::from_secs(20)).await;
+    assert_eq!(
+        manual_recovery_done["status"],
+        json!("completed"),
+        "job={manual_recovery_done:?}"
+    );
+    assert_eq!(rclone_copy_calls(&copy_counter), 4);
+    let video_two = state.repo.get_video("vk7002").await.unwrap().unwrap();
+    assert_eq!(
+        video_two["status"],
+        json!("uploaded"),
+        "video={video_two:?}"
+    );
+    assert_eq!(video_two["local_path"], json!(""), "video={video_two:?}");
+
+    state.tasks.stop().await;
+    let _ = state.db.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&script_dir);
+}
+
+// ---------------------------------------------------------------------------
+// #22: a cooled remote is skipped while a healthy backup keeps uploading;
+// failover and the cooldown table stay intact across jobs.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn cooled_remote_is_skipped_while_healthy_backup_keeps_uploading() {
+    let script_dir = unique_dir("rclone-cooldown-backup");
+    let remote_store = script_dir.join("remote_store");
+    let copy_counter = script_dir.join("copy-calls.log");
+    let rclone_bin = mock_rclone_script_with(
+        &script_dir,
+        &remote_store,
+        Some("pikpak"),
+        Some(&copy_counter),
+        None,
+    );
+    let (state, dir) = make_state(
+        "cooldown-backup",
+        Some(rclone_bin.to_string_lossy().into_owned()),
+    )
+    .await;
+    let clock = Arc::new(AtomicU64::new(2_000));
+    let clock_c = clock.clone();
+    state.tasks.set_now_seconds_fn(Some(Arc::new(move || {
+        clock_c.load(Ordering::SeqCst) as f64
+    })));
+    let patch = json!({
+        "ph_cookie": "session_id=ok",
+        "uploader_enabled": true,
+        "rclone_remote": "pikpak",
+        "rclone_backup_remotes": "backup",
+        "rclone_remote_strategy": "failover",
+        "min_file_size_bytes": 64,
+        "min_free_disk_gb": 0.0,
+        "max_concurrent_downloads": 1,
+    });
+    state
+        .repo
+        .patch_settings(patch.as_object().unwrap())
+        .await
+        .expect("patch settings");
+
+    let transport: TaskTransportFn = Arc::new(move |req: RawHttpRequest| {
+        Box::pin(async move {
+            let url = req.url.clone();
+            let detail = if url.contains("viewkey=vk7101") {
+                Some(("vk7101", "Backup Clip One"))
+            } else if url.contains("viewkey=vk7102") {
+                Some(("vk7102", "Backup Clip Two"))
+            } else {
+                None
+            };
+            if let Some((vk, title)) = detail {
+                return Ok(RawHttpResponse {
+                    status_code: 200,
+                    final_url: url,
+                    location: None,
+                    text: ph_video_html(
+                        vk,
+                        title,
+                        "hannah",
+                        &format!("https://ev.phncdn.com/videos/202610/05/{vk}.mp4"),
+                        "1080",
+                    ),
+                    set_cookies: Vec::new(),
+                });
+            }
+            Ok(RawHttpResponse {
+                status_code: 200,
+                final_url: url,
+                location: None,
+                text: ph_cookie_ok_html("tester"),
+                set_cookies: Vec::new(),
+            })
+        })
+    });
+    state.set_parser_transport(Some(transport));
+    state.tasks.set_download_override(Some(Arc::new(|opts| {
+        Box::pin(async move {
+            std::fs::create_dir_all(&opts.download_dir).unwrap();
+            let base = video_filename_base(&opts.title, &opts.viewkey);
+            let fp = opts.download_dir.join(format!("{base}.mp4"));
+            let data = valid_mp4_bytes(2048);
+            std::fs::write(&fp, &data).unwrap();
+            DownloadOutcome {
+                success: true,
+                local_path: Some(fp),
+                file_size: data.len() as u64,
+                quality: "1080p".to_owned(),
+                download_url: opts.download_url,
+                ..DownloadOutcome::default()
+            }
+        })
+    })));
+    state.tasks.start();
+
+    // Job 1: pikpak hits its limit, the healthy backup takes over.
+    let first = enqueue(
+        &state,
+        "manual_urls",
+        json!({
+            "urls": ["https://www.pornhub.com/view_video.php?viewkey=vk7101"],
+            "auto_upload": true,
+        }),
+    )
+    .await;
+    let first_done = wait_job_finished(&state.repo, first, Duration::from_secs(20)).await;
+    assert_eq!(
+        first_done["status"],
+        json!("completed"),
+        "first={first_done:?}"
+    );
+    assert_eq!(rclone_copy_calls_for(&copy_counter, "pikpak"), 1);
+    assert_eq!(rclone_copy_calls_for(&copy_counter, "backup"), 1);
+    let video_one = state.repo.get_video("vk7101").await.unwrap().unwrap();
+    assert!(
+        video_one["remote_path"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("backup:"),
+        "video={video_one:?}"
+    );
+    assert!(
+        state
+            .tasks
+            .get_remote_cooldowns_snapshot()
+            .contains_key("pikpak")
+    );
+
+    // Job 2 inside the same cooldown window: pikpak must not be contacted at
+    // all; the healthy backup receives the upload.
+    let second = enqueue(
+        &state,
+        "manual_urls",
+        json!({
+            "urls": ["https://www.pornhub.com/view_video.php?viewkey=vk7102"],
+            "auto_upload": true,
+        }),
+    )
+    .await;
+    let second_done = wait_job_finished(&state.repo, second, Duration::from_secs(20)).await;
+    assert_eq!(
+        second_done["status"],
+        json!("completed"),
+        "second={second_done:?}"
+    );
+    assert_eq!(
+        rclone_copy_calls_for(&copy_counter, "pikpak"),
+        1,
+        "cooled pikpak must not receive another copy"
+    );
+    assert_eq!(rclone_copy_calls_for(&copy_counter, "backup"), 2);
+    let video_two = state.repo.get_video("vk7102").await.unwrap().unwrap();
+    assert!(
+        video_two["remote_path"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("backup:"),
+        "video={video_two:?}"
+    );
+    assert!(
+        state
+            .tasks
+            .get_remote_cooldowns_snapshot()
+            .contains_key("pikpak")
+    );
+
+    state.tasks.stop().await;
+    let _ = state.db.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&script_dir);
+}
+
+// ---------------------------------------------------------------------------
+// #06: manual downloads that reuse a local file must still honour
+// include/exclude keywords. No upload, no local cleanup, and no ledger change
+// is allowed when the reliable title is filtered out.
+// ---------------------------------------------------------------------------
+
+async fn seed_reusable_local_video(
+    state: &AppState,
+    viewkey: &str,
+    title: &str,
+    file_name: &str,
+) -> (PathBuf, Vec<u8>) {
+    let bytes = valid_mp4_bytes(2048);
+    let path = state.env.downloads_dir().join(file_name);
+    std::fs::write(&path, &bytes).expect("write local video");
+    let spec = VideoUpsert::new(viewkey)
+        .with_site("pornhub")
+        .with_title(title)
+        .with_status("downloaded")
+        .with_quality("1080p")
+        .with_local_path(path.to_string_lossy())
+        .with_file_size(bytes.len() as i64)
+        .with_upload_requested(Some(false));
+    state.repo.upsert_video(viewkey, &spec).await.unwrap();
+    (path, bytes)
+}
+
+#[tokio::test]
+async fn manual_download_local_reuse_respects_keyword_filters() {
+    let scripts = unique_dir("keyword-reuse-scripts");
+    let remote_store = scripts.join("remote_store");
+    let copy_counter = scripts.join("copy-calls.log");
+    let rclone_bin =
+        mock_rclone_script_with(&scripts, &remote_store, None, Some(&copy_counter), None);
+    let (state, dir) = make_state(
+        "keyword-reuse",
+        Some(rclone_bin.to_string_lossy().into_owned()),
+    )
+    .await;
+    let settings = json!({
+        "ph_cookie": "session_id=ok",
+        "uploader_enabled": true,
+        "rclone_remote": "pikpak",
+        "min_file_size_bytes": 64,
+        "min_free_disk_gb": 0.0,
+        "upload_workers": 1,
+        "upload_batch_size": 1,
+        "max_concurrent_downloads": 1,
+        "max_concurrent_video_details": 2,
+        "max_retries_page_fetch": 0,
+        "retry_delay_base": 0.0,
+        "page_delay_min": 0.0,
+        "page_delay_max": 0.0,
+    });
+    state
+        .repo
+        .patch_settings(settings.as_object().unwrap())
+        .await
+        .unwrap();
+    let detail_requests = Arc::new(AtomicUsize::new(0));
+    let detail_counter = detail_requests.clone();
+    state.set_parser_transport(Some(Arc::new(move |req| {
+        let detail_counter = detail_counter.clone();
+        Box::pin(async move {
+            let url = req.url.clone();
+            if url.contains("viewkey=") {
+                detail_counter.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(RawHttpResponse {
+                status_code: 200,
+                final_url: url.clone(),
+                text: ph_cookie_ok_html("tester"),
+                ..RawHttpResponse::default()
+            })
+        })
+    })));
+    state.tasks.start();
+
+    // 1) The ledger title hits exclude_keywords.
+    let (excluded_path, excluded_bytes) = seed_reusable_local_video(
+        &state,
+        "vkKeywordExcluded",
+        "Keep blocked",
+        "keyword-excluded.mp4",
+    )
+    .await;
+    let excluded_job = enqueue(
+        &state,
+        "manual_urls",
+        json!({
+            "urls": ["https://www.pornhub.com/view_video.php?viewkey=vkKeywordExcluded"],
+            "auto_upload": true,
+            "exclude_keywords": "blocked",
+        }),
+    )
+    .await;
+    let excluded_done = wait_job_finished(&state.repo, excluded_job, Duration::from_secs(10)).await;
+    assert_eq!(
+        excluded_done["status"],
+        json!("completed"),
+        "job={excluded_done:?}"
+    );
+    let excluded_items = state.repo.list_job_items(excluded_job, None).await.unwrap();
+    assert_eq!(excluded_items.len(), 1, "items={excluded_items:?}");
+    assert_eq!(
+        excluded_items[0]["status"],
+        json!("skipped"),
+        "item={:?}",
+        excluded_items[0]
+    );
+    assert!(
+        excluded_items[0]["error_message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("命中排除关键词"),
+        "item={:?}",
+        excluded_items[0]
+    );
+    assert_eq!(
+        excluded_items[0]["upload_requested"],
+        json!(1),
+        "the skip must not clear the upload intent: {:?}",
+        excluded_items[0]
+    );
+    assert_eq!(std::fs::read(&excluded_path).unwrap(), excluded_bytes);
+    let excluded_ledger = state
+        .repo
+        .get_video("vkKeywordExcluded")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(excluded_ledger["status"], json!("downloaded"));
+    assert_eq!(
+        excluded_ledger["local_path"],
+        json!(excluded_path.to_string_lossy())
+    );
+    assert_eq!(excluded_ledger["title"], json!("Keep blocked"));
+    assert_eq!(excluded_ledger["upload_requested"], json!(0));
+    assert_eq!(rclone_copy_calls(&copy_counter), 0);
+    assert_eq!(
+        detail_requests.load(Ordering::SeqCst),
+        0,
+        "a reliable ledger title must be filtered before any detail fetch"
+    );
+
+    // 2) include_keywords rejects a title that lacks the keyword.
+    let (include_path, include_bytes) = seed_reusable_local_video(
+        &state,
+        "vkKeywordMissing",
+        "Keep fine",
+        "keyword-missing.mp4",
+    )
+    .await;
+    let include_job = enqueue(
+        &state,
+        "manual_urls",
+        json!({
+            "urls": ["https://www.pornhub.com/view_video.php?viewkey=vkKeywordMissing"],
+            "auto_upload": true,
+            "keywords": "blocked",
+        }),
+    )
+    .await;
+    let include_done = wait_job_finished(&state.repo, include_job, Duration::from_secs(10)).await;
+    assert_eq!(
+        include_done["status"],
+        json!("completed"),
+        "job={include_done:?}"
+    );
+    let include_items = state.repo.list_job_items(include_job, None).await.unwrap();
+    assert_eq!(include_items.len(), 1, "items={include_items:?}");
+    assert_eq!(
+        include_items[0]["status"],
+        json!("skipped"),
+        "item={:?}",
+        include_items[0]
+    );
+    assert!(
+        include_items[0]["error_message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("不含指定关键词"),
+        "item={:?}",
+        include_items[0]
+    );
+    assert_eq!(std::fs::read(&include_path).unwrap(), include_bytes);
+    let include_ledger = state
+        .repo
+        .get_video("vkKeywordMissing")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(include_ledger["status"], json!("downloaded"));
+    assert_eq!(
+        include_ledger["local_path"],
+        json!(include_path.to_string_lossy())
+    );
+    assert_eq!(rclone_copy_calls(&copy_counter), 0);
+    assert_eq!(detail_requests.load(Ordering::SeqCst), 0);
+
+    // 3) include + exclude: include passes, exclude wins and blocks upload.
+    let (both_path, both_bytes) =
+        seed_reusable_local_video(&state, "vkKeywordBoth", "Keep blocked", "keyword-both.mp4")
+            .await;
+    let both_job = enqueue(
+        &state,
+        "manual_urls",
+        json!({
+            "urls": ["https://www.pornhub.com/view_video.php?viewkey=vkKeywordBoth"],
+            "auto_upload": true,
+            "keywords": "keep",
+            "exclude_keywords": "blocked",
+        }),
+    )
+    .await;
+    let both_done = wait_job_finished(&state.repo, both_job, Duration::from_secs(10)).await;
+    assert_eq!(both_done["status"], json!("completed"), "job={both_done:?}");
+    let both_items = state.repo.list_job_items(both_job, None).await.unwrap();
+    assert_eq!(both_items.len(), 1, "items={both_items:?}");
+    assert_eq!(
+        both_items[0]["status"],
+        json!("skipped"),
+        "item={:?}",
+        both_items[0]
+    );
+    assert!(
+        both_items[0]["error_message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("命中排除关键词"),
+        "item={:?}",
+        both_items[0]
+    );
+    assert_eq!(std::fs::read(&both_path).unwrap(), both_bytes);
+    assert_eq!(rclone_copy_calls(&copy_counter), 0);
+    assert_eq!(detail_requests.load(Ordering::SeqCst), 0);
+
+    // 4) Without keyword filters the same local reuse still uploads and cleans up.
+    let (upload_path, _) = seed_reusable_local_video(
+        &state,
+        "vkKeywordUpload",
+        "Keep happy",
+        "keyword-upload.mp4",
+    )
+    .await;
+    let upload_job = enqueue(
+        &state,
+        "manual_urls",
+        json!({
+            "urls": ["https://www.pornhub.com/view_video.php?viewkey=vkKeywordUpload"],
+            "auto_upload": true,
+        }),
+    )
+    .await;
+    let upload_done = wait_job_finished(&state.repo, upload_job, Duration::from_secs(15)).await;
+    assert_eq!(
+        upload_done["status"],
+        json!("completed"),
+        "job={upload_done:?}"
+    );
+    assert_eq!(
+        upload_done["uploaded_items"],
+        json!(1),
+        "job={upload_done:?}"
+    );
+    let upload_ledger = state
+        .repo
+        .get_video("vkKeywordUpload")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(upload_ledger["status"], json!("uploaded"));
+    assert_eq!(upload_ledger["local_path"], json!(""));
+    assert!(
+        upload_ledger["remote_path"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("pikpak:"),
+        "ledger={upload_ledger:?}"
+    );
+    assert!(!upload_path.exists(), "uploaded local file must be cleaned");
+    assert!(rclone_copy_calls(&copy_counter) >= 1);
+    assert_eq!(detail_requests.load(Ordering::SeqCst), 0);
+
+    state.tasks.stop().await;
+    let _ = state.db.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&scripts);
+}
+
+#[tokio::test]
+async fn manual_download_local_reuse_requires_detail_when_title_is_placeholder() {
+    let scripts = unique_dir("keyword-detail-scripts");
+    let remote_store = scripts.join("remote_store");
+    let copy_counter = scripts.join("copy-calls.log");
+    let rclone_bin =
+        mock_rclone_script_with(&scripts, &remote_store, None, Some(&copy_counter), None);
+    let (state, dir) = make_state(
+        "keyword-detail",
+        Some(rclone_bin.to_string_lossy().into_owned()),
+    )
+    .await;
+    let settings = json!({
+        "ph_cookie": "session_id=ok",
+        "uploader_enabled": true,
+        "rclone_remote": "pikpak",
+        "min_file_size_bytes": 64,
+        "min_free_disk_gb": 0.0,
+        "upload_workers": 1,
+        "upload_batch_size": 1,
+        "max_concurrent_downloads": 1,
+        "max_concurrent_video_details": 2,
+        "max_retries_page_fetch": 0,
+        "retry_delay_base": 0.0,
+        "page_delay_min": 0.0,
+        "page_delay_max": 0.0,
+    });
+    state
+        .repo
+        .patch_settings(settings.as_object().unwrap())
+        .await
+        .unwrap();
+    // No reliable title: the ledger title is empty and the job item title is
+    // only the viewkey placeholder.
+    let (local_path, local_bytes) = seed_reusable_local_video(
+        &state,
+        "vkKeywordPlaceholder",
+        "",
+        "keyword-placeholder.mp4",
+    )
+    .await;
+    let detail_requests = Arc::new(AtomicUsize::new(0));
+    let detail_counter = detail_requests.clone();
+    state.set_parser_transport(Some(Arc::new(move |req| {
+        let detail_counter = detail_counter.clone();
+        Box::pin(async move {
+            let url = req.url.clone();
+            if url.contains("viewkey=vkKeywordPlaceholder") {
+                detail_counter.fetch_add(1, Ordering::SeqCst);
+                return Ok(RawHttpResponse {
+                    status_code: 200,
+                    final_url: url.clone(),
+                    location: None,
+                    text: ph_video_html(
+                        "vkKeywordPlaceholder",
+                        "Keep blocked",
+                        "alice",
+                        "https://ev.phncdn.com/videos/202610/05/keyword-placeholder.mp4",
+                        "1080",
+                    ),
+                    set_cookies: Vec::new(),
+                });
+            }
+            Ok(RawHttpResponse {
+                status_code: 200,
+                final_url: url.clone(),
+                text: ph_cookie_ok_html("tester"),
+                ..RawHttpResponse::default()
+            })
+        })
+    })));
+    let download_calls = Arc::new(AtomicUsize::new(0));
+    let download_counter = download_calls.clone();
+    state.tasks.set_download_override(Some(Arc::new(move |_| {
+        download_counter.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { DownloadOutcome::default() })
+    })));
+    state.tasks.start();
+    let job = enqueue(
+        &state,
+        "manual_urls",
+        json!({
+            "urls": ["https://www.pornhub.com/view_video.php?viewkey=vkKeywordPlaceholder"],
+            "auto_upload": true,
+            "exclude_keywords": "blocked",
+        }),
+    )
+    .await;
+    let done = wait_job_finished(&state.repo, job, Duration::from_secs(10)).await;
+    assert_eq!(done["status"], json!("completed"), "job={done:?}");
+    assert!(
+        detail_requests.load(Ordering::SeqCst) >= 1,
+        "a placeholder title must keep the detail fetch instead of reusing the local file"
+    );
+    let items = state.repo.list_job_items(job, None).await.unwrap();
+    assert_eq!(items.len(), 1, "items={items:?}");
+    assert_eq!(items[0]["status"], json!("skipped"), "item={:?}", items[0]);
+    assert!(
+        items[0]["error_message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("命中排除关键词"),
+        "item={:?}",
+        items[0]
+    );
+    assert_eq!(
+        download_calls.load(Ordering::SeqCst),
+        0,
+        "the detail filter must stop the download"
+    );
+    assert_eq!(rclone_copy_calls(&copy_counter), 0);
+    assert_eq!(std::fs::read(&local_path).unwrap(), local_bytes);
+    let ledger = state
+        .repo
+        .get_video("vkKeywordPlaceholder")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ledger["status"], json!("downloaded"));
+    assert_eq!(ledger["title"], json!(""));
+    assert_eq!(ledger["local_path"], json!(local_path.to_string_lossy()));
+
+    state.tasks.stop().await;
+    let _ = state.db.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&scripts);
+}
+
+// ---------------------------------------------------------------------------
+// #30: replaying check_updates must drop the previous export text and derived
+// counts; a zero-result rescan must never expose stale links.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn check_updates_rescan_clears_stale_export_and_counts() {
+    let (state, dir) = offline_tasks("check-export-reset").await;
+    let empty_list =
+        r#"<html><body><ul id="mostRecentVideosSection" class="videos"></ul></body></html>"#;
+    let pager = r#"<div class="pagination3"><ul>
+                    <li class="page_current">1</li>
+                    <li class="page_number"><a href="?page=2">2</a></li>
+                    </ul></div>"#;
+    let phase = Arc::new(AtomicUsize::new(0));
+    let phase_transport = phase.clone();
+    state.set_parser_transport(Some(Arc::new(move |req| {
+        let phase = phase_transport.clone();
+        Box::pin(async move {
+            let url = req.url.clone();
+            let current = phase.load(Ordering::SeqCst);
+            if url.contains("/model/alice/videos") {
+                if url.contains("page=2") {
+                    let text = if current == 0 || current == 1 {
+                        "upstream error".to_owned()
+                    } else {
+                        empty_list.to_owned()
+                    };
+                    return Ok(RawHttpResponse {
+                        status_code: if current == 0 || current == 1 {
+                            500
+                        } else {
+                            200
+                        },
+                        final_url: url,
+                        text,
+                        ..RawHttpResponse::default()
+                    });
+                }
+                let videos: &[(&str, &str)] = match current {
+                    0 => &[("vkRound1", "Round One")],
+                    1 => &[("vkRound2", "Round Two")],
+                    _ => &[],
+                };
+                let text = if videos.is_empty() {
+                    empty_list.to_owned()
+                } else {
+                    let mut html = ph_list_html("alice", videos);
+                    if current == 0 || current == 1 {
+                        html = html.replace("</body>", &format!("{pager}</body>"));
+                    }
+                    html
+                };
+                return Ok(RawHttpResponse {
+                    status_code: 200,
+                    final_url: url,
+                    text,
+                    ..RawHttpResponse::default()
+                });
+            }
+            if let Some((_, key)) = url.split_once("viewkey=") {
+                let key = key.split('&').next().unwrap_or(key);
+                let title = match key {
+                    "vkRound1" => "Round One",
+                    "vkRound2" => "Round Two",
+                    _ => "Round Video",
+                };
+                return Ok(RawHttpResponse {
+                    status_code: 200,
+                    final_url: url.clone(),
+                    text: ph_video_html(
+                        key,
+                        title,
+                        "alice",
+                        &format!("https://ev.phncdn.com/videos/202610/05/{key}.mp4"),
+                        "1080",
+                    ),
+                    ..RawHttpResponse::default()
+                });
+            }
+            Ok(RawHttpResponse {
+                status_code: 200,
+                final_url: url.clone(),
+                text: ph_cookie_ok_html("tester"),
+                ..RawHttpResponse::default()
+            })
+        })
+    })));
+    let target = state
+        .repo
+        .upsert_target(&TargetUpsert::new("alice"))
+        .await
+        .unwrap();
+    let target_id = target["id"].as_i64().unwrap();
+    state.tasks.start();
+    let app = build_router(state.clone());
+    let cookie = login_cookie(&app).await;
+
+    // Round 1: one discovered video plus a failing page 2 => partial_failed
+    // with a non-empty export.
+    let job = enqueue(&state, "check_updates", json!({"target_ids": [target_id]})).await;
+    let round1 = wait_job_finished(&state.repo, job, Duration::from_secs(10)).await;
+    assert_eq!(
+        round1["status"],
+        json!("partial_failed"),
+        "round1={round1:?}"
+    );
+    let export1 = round1["export_text"].as_str().unwrap_or("").to_owned();
+    assert!(export1.contains("vkRound1"), "export1={export1}");
+    assert_eq!(round1["total_items"], json!(1), "round1={round1:?}");
+    assert_eq!(round1["done_items"], json!(1), "round1={round1:?}");
+    let (status, listed1) = api_json(&app, Method::GET, "/api/jobs?limit=10", &cookie, None).await;
+    assert_eq!(status, StatusCode::OK, "listed1={listed1}");
+    let summary1 = listed1["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == json!(job))
+        .expect("round1 job listed");
+    assert_eq!(
+        summary1["has_export_text"],
+        json!(true),
+        "summary1={summary1:?}"
+    );
+
+    // Requeue directly right after a non-empty result: the previous export
+    // text and derived counts must be cleared before the next scan starts.
+    state.tasks.stop().await;
+    let mut requeue_patch = Map::new();
+    requeue_patch.insert("resume_mode".to_owned(), json!("rescan"));
+    let requeued = state
+        .repo
+        .requeue_job_in_place(job, &requeue_patch, true, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(requeued["status"], json!("queued"), "requeued={requeued:?}");
+    assert_eq!(
+        requeued["error_message"],
+        json!(""),
+        "requeued={requeued:?}"
+    );
+    assert_eq!(requeued["export_text"], json!(""), "requeued={requeued:?}");
+    assert_eq!(requeued["total_items"], json!(0), "requeued={requeued:?}");
+    assert_eq!(requeued["done_items"], json!(0), "requeued={requeued:?}");
+    assert_eq!(requeued["failed_items"], json!(0), "requeued={requeued:?}");
+    assert_eq!(requeued["params"]["resume_mode"], json!("rescan"));
+    assert_eq!(requeued["params"]["resume_count"], json!(1));
+
+    // Round 2: a new video arrives. Only this round's link may be exported;
+    // round 1's text must not leak through.
+    phase.store(1, Ordering::SeqCst);
+    let restored = state.tasks.restore_queued_jobs().await.unwrap();
+    assert!(restored >= 1, "restored={restored}");
+    state.tasks.start();
+    let round2 = wait_job_finished(&state.repo, job, Duration::from_secs(10)).await;
+    assert_eq!(
+        round2["status"],
+        json!("partial_failed"),
+        "round2={round2:?}"
+    );
+    let export2 = round2["export_text"].as_str().unwrap_or("").to_owned();
+    assert!(export2.contains("vkRound2"), "export2={export2}");
+    assert!(
+        !export2.contains("vkRound1"),
+        "stale export leaked: {export2}"
+    );
+    assert_eq!(round2["total_items"], json!(1), "round2={round2:?}");
+
+    // Round 3: rescan through the retry endpoint finds nothing. The finished
+    // job must have an empty export even though round 2 exported links.
+    phase.store(2, Ordering::SeqCst);
+    let (status, retried3) = api_json(
+        &app,
+        Method::POST,
+        &format!("/api/jobs/{job}/retry-failed"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "retried3={retried3}");
+    let round3 = wait_job_finished(&state.repo, job, Duration::from_secs(10)).await;
+    assert_eq!(round3["status"], json!("completed"), "round3={round3:?}");
+    assert_eq!(round3["export_text"], json!(""), "round3={round3:?}");
+    assert_eq!(round3["total_items"], json!(0), "round3={round3:?}");
+    assert_eq!(round3["done_items"], json!(0), "round3={round3:?}");
+    assert_eq!(round3["failed_items"], json!(0), "round3={round3:?}");
+    let (status, listed3) = api_json(&app, Method::GET, "/api/jobs?limit=10", &cookie, None).await;
+    assert_eq!(status, StatusCode::OK, "listed3={listed3}");
+    let summary3 = listed3["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == json!(job))
+        .expect("round3 job listed");
+    assert_eq!(
+        summary3["has_export_text"],
+        json!(false),
+        "summary3={summary3:?}"
+    );
+
+    state.tasks.stop().await;
+    let _ = state.db.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

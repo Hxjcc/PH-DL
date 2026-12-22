@@ -21,6 +21,7 @@ use crate::parsers::xhamster::url::{
     XH_ORIGIN, extract_xhamster_viewkey, parse_xhamster_target_from_url,
 };
 use crate::services::filename::normalize_published_date;
+use crate::services::hls::{HlsMediaPlaylistClass, classify_hls_media_playlist};
 
 static XH_HEX_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\A[0-9a-fA-F]+\z").expect("hex regex"));
@@ -66,6 +67,13 @@ static TITLE_SUFFIX_PORN_VIDEOS_RE: LazyLock<Regex> =
 const DEFAULT_V2_TABLE: &str = "mK5kEwoGMevnTQcqLdYz-jt394J6xy_10hSIPAROBW8lCUrZiHVDp2gNufsbX7aF";
 const DEFAULT_V2_KEY: u32 = 1237489019;
 const XH_SCRIPT_CACHE_MAX: usize = 16;
+
+/// Detail error for xHamster videos whose only source is an HLS master with
+/// separate audio tracks. The site playback proxy can mux these streams, but
+/// the downloader cannot, so download context must not hand out a URL that
+/// is guaranteed to fail in the HLS downloader.
+pub const XH_SEPARATE_AUDIO_DOWNLOAD_UNSUPPORTED: &str =
+    "当前视频仅提供独立音轨 HLS 源，暂不支持下载（仅支持站内播放）";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XhCipherConfig {
@@ -1682,8 +1690,13 @@ async fn probe_hls_media_playlist(
             if response.status_code >= 400 {
                 return Ok(false);
             }
-            let upper = response.text.to_uppercase();
-            Ok(upper.contains("#EXTM3U") || upper.contains("#EXTINF"))
+            let effective_url = if response.final_url.is_empty() {
+                variant_url
+            } else {
+                response.final_url.as_str()
+            };
+            Ok(classify_hls_media_playlist(&response.text, effective_url)
+                == HlsMediaPlaylistClass::Complete)
         }
         Err(err) if err.is_cancelled() => Err(()),
         Err(_) => Ok(false),
@@ -2340,6 +2353,31 @@ pub async fn fetch_xhamster_video_detail(
     }
 
     if let Some(variant) = selected_variant {
+        if options.download_context && variant.has_separate_audio() {
+            return VideoDetail {
+                viewkey: vkey,
+                title,
+                page_url: page_url.to_owned(),
+                referer_url: final_url,
+                quality: variant.quality,
+                video_format: "hls".to_owned(),
+                uploader_username: uploader_name,
+                uploader_type,
+                uploader_display_name,
+                uploader_avatar_url,
+                page_num: options.page_num,
+                item_num: options.item_num,
+                error: Some(XH_SEPARATE_AUDIO_DOWNLOAD_UNSUPPORTED.to_owned()),
+                filtered_out: true,
+                download_unsupported: true,
+                mp4_sources,
+                hls_sources,
+                published_at,
+                duration_seconds,
+                subscribe_action,
+                ..VideoDetail::default()
+            };
+        }
         let download_url = if variant.has_separate_audio() {
             selected_master_url
         } else {

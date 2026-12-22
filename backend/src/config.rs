@@ -940,69 +940,212 @@ impl RuntimeSettings {
         redact_diagnostic(text, &self.diagnostic_secrets())
     }
 
+    /// Apply the documented read-only migrations for legacy persisted values:
+    /// an invalid schedule time disables scheduling, and inverted delay ranges
+    /// clamp the minimum/base value to the maximum.
+    pub fn normalize_legacy_object(data: &mut Map<String, Value>) {
+        if data.contains_key("schedule_time") {
+            let raw_time = match data.get("schedule_time") {
+                Some(Value::String(text)) => text.clone(),
+                Some(Value::Bool(true)) => "True".to_owned(),
+                Some(Value::Number(number)) => number.to_string(),
+                _ => String::new(),
+            };
+            if parse_hhmm(&raw_time).is_none() {
+                data.insert("schedule_enabled".to_owned(), Value::Bool(false));
+                data.insert("schedule_time".to_owned(), Value::String(String::new()));
+            }
+        }
+        if data.contains_key("page_delay_min")
+            && data.contains_key("page_delay_max")
+            && let (Some(min), Some(max)) = (
+                data.get("page_delay_min").and_then(settings_number),
+                data.get("page_delay_max").and_then(settings_number),
+            )
+            && min > max
+        {
+            data.insert("page_delay_min".to_owned(), Value::from(max));
+        }
+        if data.contains_key("retry_delay_base")
+            && data.contains_key("retry_delay_max")
+            && let (Some(base), Some(max)) = (
+                data.get("retry_delay_base").and_then(settings_number),
+                data.get("retry_delay_max").and_then(settings_number),
+            )
+            && base > max
+        {
+            data.insert("retry_delay_base".to_owned(), Value::from(max));
+        }
+    }
+
     /// Merge a JSON settings patch, preserving masked secret placeholders and
     /// applying the same validation and ServerChan host-change rules as Python.
     pub fn merge_update(&self, patch: &Map<String, Value>) -> Result<RuntimeSettings, String> {
-        let mut current = match serde_json::to_value(self).ok() {
-            Some(Value::Object(object)) => object,
+        let mut current = match serde_json::to_value(self) {
+            Ok(Value::Object(object)) => object,
             _ => Map::new(),
         };
-        for (key, value) in patch {
-            if !current.contains_key(key) || key == "rclone_bin" {
-                continue;
-            }
-            let redactable = SENSITIVE_RUNTIME_FIELDS.contains(&key.as_str())
-                || matches!(
-                    key.as_str(),
-                    "proxy_url" | "rclone_extra_flags" | "serverchan_api_url"
-                );
-            if redactable && value.as_str() == Some(REDACTED_PLACEHOLDER) {
-                continue;
-            }
-            if key == "selectors" && value.is_object() {
-                let mut merged = current
-                    .get("selectors")
-                    .and_then(Value::as_object)
-                    .cloned()
-                    .unwrap_or_default();
-                if let Some(updates) = value.as_object() {
-                    for (name, item) in updates {
-                        merged.insert(name.clone(), item.clone());
-                    }
-                }
-                current.insert("selectors".to_owned(), Value::Object(merged));
-            } else {
-                current.insert(key.clone(), value.clone());
-            }
-        }
+        apply_settings_patch(&mut current, patch, false);
         let mut updated = RuntimeSettings::from_json_value(&Value::Object(current))?;
-        if let Some(patch_url) = patch.get("serverchan_api_url")
-            && patch_url.as_str() != Some(REDACTED_PLACEHOLDER)
-        {
-            updated.serverchan_api_url = normalize_serverchan_api_url(&updated.serverchan_api_url)?;
-            let old_host = urlsplit(&self.serverchan_api_url)
-                .ok()
-                .and_then(|parsed| parsed.hostname());
-            let new_host = urlsplit(&updated.serverchan_api_url)
-                .ok()
-                .and_then(|parsed| parsed.hostname());
-            let new_key = patch.get("serverchan_send_key");
-            let new_key_requires_replacement = match new_key {
-                Some(Value::String(key)) => {
-                    let trimmed = key.trim();
-                    trimmed.is_empty() || trimmed == REDACTED_PLACEHOLDER
-                }
-                _ => true,
-            };
-            if new_host != old_host
-                && !updated.serverchan_send_key.trim().is_empty()
-                && new_key_requires_replacement
-            {
-                return Err("修改 ServerChan 主机时请重新填写 SendKey，或清空原 SendKey".to_owned());
-            }
-        }
+        validate_serverchan_patch(patch, &self.serverchan_api_url, &mut updated)?;
         Ok(updated)
     }
+
+    /// Merge a patch into a persisted raw JSON object that failed normal
+    /// validation. The caller must only persist the result after this returns
+    /// `Ok`; on error the stored row must remain untouched.
+    pub fn merge_update_from_raw(
+        raw: &Value,
+        patch: &Map<String, Value>,
+        rclone_bin: &str,
+    ) -> Result<RuntimeSettings, String> {
+        let Some(object) = raw.as_object() else {
+            return Err("当前配置不是 JSON 对象，无法安全合并更新".to_owned());
+        };
+        let mut current = object.clone();
+        Self::normalize_legacy_object(&mut current);
+        let old_url = current
+            .get("serverchan_api_url")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| RuntimeSettings::default().serverchan_api_url);
+        apply_settings_patch(&mut current, patch, true);
+        current.insert(
+            "rclone_bin".to_owned(),
+            Value::String(rclone_bin.to_owned()),
+        );
+        let mut updated = RuntimeSettings::from_json_value(&Value::Object(current))?;
+        updated.rclone_bin = rclone_bin.to_owned();
+        validate_serverchan_patch(patch, &old_url, &mut updated)?;
+        Ok(updated)
+    }
+
+    /// Best-effort read-only decode of an invalid persisted object. Invalid
+    /// fields fall back to their defaults and are never written back.
+    pub fn salvage_from_raw(raw: &Value, rclone_bin: &str) -> RuntimeSettings {
+        let default_with_bin = || RuntimeSettings {
+            rclone_bin: rclone_bin.to_owned(),
+            ..RuntimeSettings::default()
+        };
+        let Some(object) = raw.as_object() else {
+            return default_with_bin();
+        };
+        let mut current = object.clone();
+        Self::normalize_legacy_object(&mut current);
+        current.insert(
+            "rclone_bin".to_owned(),
+            Value::String(rclone_bin.to_owned()),
+        );
+        let mut fields: Vec<String> = settings_known_fields().iter().cloned().collect();
+        fields.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
+        loop {
+            match Self::from_json_value(&Value::Object(current.clone())) {
+                Ok(mut settings) => {
+                    settings.rclone_bin = rclone_bin.to_owned();
+                    return settings;
+                }
+                Err(message) => {
+                    let Some(field) = fields.iter().find(|field| {
+                        message.contains(field.as_str()) && current.contains_key(*field)
+                    }) else {
+                        break;
+                    };
+                    current.remove(field.as_str());
+                }
+            }
+        }
+        default_with_bin()
+    }
+}
+
+fn settings_number(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(number) => number.as_f64(),
+        Value::String(text) => text.trim().parse::<f64>().ok(),
+        Value::Bool(value) => Some(if *value { 1.0 } else { 0.0 }),
+        _ => None,
+    }
+}
+
+fn settings_known_fields() -> &'static HashSet<String> {
+    static FIELDS: LazyLock<HashSet<String>> =
+        LazyLock::new(|| match serde_json::to_value(RuntimeSettings::default()) {
+            Ok(Value::Object(object)) => object.keys().cloned().collect(),
+            _ => HashSet::new(),
+        });
+    &FIELDS
+}
+
+fn apply_settings_patch(
+    current: &mut Map<String, Value>,
+    patch: &Map<String, Value>,
+    allow_missing_known: bool,
+) {
+    let known = settings_known_fields();
+    for (key, value) in patch {
+        if key == "rclone_bin" {
+            continue;
+        }
+        if !current.contains_key(key) && !(allow_missing_known && known.contains(key)) {
+            continue;
+        }
+        let redactable = SENSITIVE_RUNTIME_FIELDS.contains(&key.as_str())
+            || matches!(
+                key.as_str(),
+                "proxy_url" | "rclone_extra_flags" | "serverchan_api_url"
+            );
+        if redactable && value.as_str() == Some(REDACTED_PLACEHOLDER) {
+            continue;
+        }
+        if key == "selectors" && value.is_object() {
+            let mut merged = current
+                .get("selectors")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(updates) = value.as_object() {
+                for (name, item) in updates {
+                    merged.insert(name.clone(), item.clone());
+                }
+            }
+            current.insert("selectors".to_owned(), Value::Object(merged));
+        } else {
+            current.insert(key.clone(), value.clone());
+        }
+    }
+}
+
+fn validate_serverchan_patch(
+    patch: &Map<String, Value>,
+    old_url: &str,
+    updated: &mut RuntimeSettings,
+) -> Result<(), String> {
+    let Some(patch_url) = patch.get("serverchan_api_url") else {
+        return Ok(());
+    };
+    if patch_url.as_str() == Some(REDACTED_PLACEHOLDER) {
+        return Ok(());
+    }
+    updated.serverchan_api_url = normalize_serverchan_api_url(&updated.serverchan_api_url)?;
+    let old_host = urlsplit(old_url).ok().and_then(|parsed| parsed.hostname());
+    let new_host = urlsplit(&updated.serverchan_api_url)
+        .ok()
+        .and_then(|parsed| parsed.hostname());
+    let new_key = patch.get("serverchan_send_key");
+    let new_key_requires_replacement = match new_key {
+        Some(Value::String(key)) => {
+            let trimmed = key.trim();
+            trimmed.is_empty() || trimmed == REDACTED_PLACEHOLDER
+        }
+        _ => true,
+    };
+    if new_host != old_host
+        && !updated.serverchan_send_key.trim().is_empty()
+        && new_key_requires_replacement
+    {
+        return Err("修改 ServerChan 主机时请重新填写 SendKey，或清空原 SendKey".to_owned());
+    }
+    Ok(())
 }
 
 fn is_redactable_cookie_value(name: &str, value: &str) -> bool {

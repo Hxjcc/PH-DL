@@ -842,6 +842,7 @@ async function handleAddTarget() {
       )
       await store.refreshJobs()
     }
+    store.markTargetsMutated()
     addModalOpen.value = false
     newTarget.username = ''
     newTarget.preferred_quality = ''
@@ -877,6 +878,7 @@ async function handleImportSubs(
         : `已批量导入 ${res.created_count} 个追更目标`,
       'success'
     )
+    store.markTargetsMutated()
     await Promise.all([loadData({ silent: true }), store.refreshJobs()])
   } catch (err: unknown) {
     store.notify(getErrorMessage(err), 'error')
@@ -981,6 +983,7 @@ async function handleSaveTargetEdit() {
   try {
     const res = await api.updateTarget(targetId, payload)
     if (identityChanged) {
+      store.markTargetsMutated()
       await loadData({ silent: true })
     } else {
       const idx = targets.value.findIndex((x) => x.id === (res?.target?.id ?? targetId))

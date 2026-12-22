@@ -189,7 +189,10 @@ const canRetry = computed(
 )
 const isMetadataJob = computed(() => props.job.kind === 'enrich_metadata')
 const hasExportText = computed(() => props.job.has_export_text ?? Boolean(props.job.export_text))
-const isExportJob = computed(() => Boolean(props.job.params?.export_only || hasExportText.value))
+// check_updates may carry export links from a scan, but it remains an update check task.
+const isExportJob = computed(
+  () => props.job.kind !== 'check_updates' && Boolean(props.job.params?.export_only || hasExportText.value)
+)
 const hasNoJobItems = computed(
   () =>
     isExportJob.value ||

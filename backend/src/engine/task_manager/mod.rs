@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use chrono::Local;
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 use tokio::sync::Notify;
@@ -36,9 +37,9 @@ use crate::parsers::xhamster::subscriptions::extract_xhamster_subscribe_action_f
 use crate::parsers::xhamster::url::{build_xhamster_profile_url, is_xhamster_url};
 use crate::parsers::xhamster::video::xh_headers;
 use crate::services::cookie_ops::{
-    CookieOpsDeps, LoginOptions, LoginResult, check_cookie_valid_with_deps,
-    check_xhamster_cookie_valid_with_deps, format_cookie_valid_message, login_and_get_cookies,
-    login_xhamster_and_get_cookies, prefer_cased_username,
+    CookieOpsDeps, LoginOptions, LoginResult, check_cookie_valid_with_deps_cancel,
+    check_xhamster_cookie_valid_with_deps_cancel, format_cookie_valid_message,
+    login_and_get_cookies, login_xhamster_and_get_cookies, prefer_cased_username,
 };
 use crate::services::downloader::{DownloadOutcome, Mp4DownloadOptions};
 use crate::services::notifier::send_serverchan;
@@ -53,6 +54,9 @@ use self::helpers::{
 
 pub const REMOTE_UPLOAD_LIMIT_COOLDOWN_SECONDS: f64 = 6.0 * 3600.0;
 pub const REMOTE_STORAGE_FULL_COOLDOWN_SECONDS: f64 = 24.0 * 3600.0;
+/// Upper bound used when rendering cooldown hints so absurd or non-finite
+/// clock values can never overflow the readable local-time calculation.
+const MAX_COOLDOWN_HINT_SECONDS: f64 = 30.0 * 24.0 * 3600.0;
 
 #[derive(Debug, Error)]
 #[error("任务终态写入失败: {0}")]
@@ -61,6 +65,16 @@ struct FinishError(#[source] anyhow::Error);
 #[derive(Debug, Error, Clone)]
 #[error("{0}")]
 pub struct TempFilesInUse(pub String);
+
+/// Per-site credential preparation outcome for update-check jobs.
+///
+/// A failure is scoped to the sites/target types that actually require the
+/// credentials instead of failing the whole job before scanning starts.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SiteAuthState {
+    pub(crate) ph_error: Option<String>,
+    pub(crate) xh_error: Option<String>,
+}
 
 pub type DownloadOverrideFn = Arc<
     dyn Fn(Mp4DownloadOptions) -> Pin<Box<dyn Future<Output = DownloadOutcome> + Send>>
@@ -72,6 +86,8 @@ pub type ProbeSizeOverrideFn = Arc<
         + Send
         + Sync,
 >;
+/// Injectable clock (seconds) used by remote-cooldown bookkeeping.
+pub type NowSecondsFn = Arc<dyn Fn() -> f64 + Send + Sync>;
 
 /// Optional injectable overrides for deterministic offline tests.
 #[derive(Clone, Default)]
@@ -82,6 +98,7 @@ pub struct TaskManagerDeps {
     pub disk_usage_fn: Option<DiskUsageFn>,
     pub download_override: Option<DownloadOverrideFn>,
     pub probe_size_override: Option<ProbeSizeOverrideFn>,
+    pub now_seconds_fn: Option<NowSecondsFn>,
 }
 
 #[derive(Default)]
@@ -110,6 +127,7 @@ struct TaskManagerInner {
     state: Mutex<QueueState>,
     queue_lock: Arc<tokio::sync::Mutex<()>>,
     resync_queue: AtomicBool,
+    queue_recovered: AtomicBool,
     queue_notify: Notify,
     worker_task: Mutex<Option<JoinHandle<()>>>,
     stopping: AtomicBool,
@@ -120,6 +138,73 @@ struct TaskManagerInner {
 #[derive(Clone)]
 pub struct TaskManager {
     inner: Arc<TaskManagerInner>,
+}
+
+/// Result of preparing the configured rclone chain for a job.
+///
+/// Preparing the chain never mutates active cooldowns; the structure exposes
+/// the full chain, the remotes skipped because they are still cooling down,
+/// whether the whole chain is cooling down, and the earliest recovery time.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RcloneChainPreparation {
+    /// Configured remote chain in priority order.
+    pub(crate) chain: Vec<String>,
+    /// Remotes that are still inside an active cooldown window.
+    pub(crate) skipped: Vec<String>,
+    /// True when every remote in the chain is cooling down.
+    pub(crate) all_cooled_down: bool,
+    /// Earliest recovery time across the cooled remotes, expressed as seconds
+    /// remaining from the moment the chain was prepared.
+    pub(crate) earliest_recovery_in: Option<f64>,
+}
+
+impl RcloneChainPreparation {
+    /// Chain label used in logs and job errors.
+    pub(crate) fn chain_label(&self) -> String {
+        self.chain.join(", ")
+    }
+
+    /// Earliest recovery hint: relative remaining time plus the readable
+    /// local wall-clock time.
+    pub(crate) fn recovery_hint(&self) -> String {
+        format_cooldown_recovery_hint(self.earliest_recovery_in.unwrap_or(0.0))
+    }
+
+    /// Clear message used when the whole chain is cooling down.
+    pub(crate) fn all_cooled_down_message(&self) -> String {
+        format!(
+            "网盘链（{}）全部处于限额冷却中，最早解封时间：{}；已保留本地文件为待补传状态，本次未发起上传",
+            self.chain_label(),
+            self.recovery_hint()
+        )
+    }
+}
+
+/// Format a cooldown remainder as relative time plus readable local time.
+pub(crate) fn format_cooldown_recovery_hint(remaining_seconds: f64) -> String {
+    let remaining = if remaining_seconds.is_finite() {
+        remaining_seconds.clamp(0.0, MAX_COOLDOWN_HINT_SECONDS)
+    } else {
+        0.0
+    };
+    let total_seconds = remaining.ceil() as i64;
+    let hours = total_seconds / 3600;
+    let minutes = (total_seconds % 3600) / 60;
+    let seconds = total_seconds % 60;
+    let relative = if hours > 0 && minutes > 0 {
+        format!("{hours} 小时 {minutes} 分")
+    } else if hours > 0 {
+        format!("{hours} 小时")
+    } else if minutes > 0 {
+        format!("{minutes} 分 {seconds} 秒")
+    } else {
+        format!("{seconds} 秒")
+    };
+    let local_time = Local::now() + chrono::Duration::seconds(total_seconds);
+    format!(
+        "约 {relative}后（本地时间 {}）",
+        local_time.format("%Y-%m-%d %H:%M:%S")
+    )
 }
 
 impl TaskManager {
@@ -139,6 +224,9 @@ impl TaskManager {
                 state: Mutex::new(QueueState::default()),
                 queue_lock: Arc::new(tokio::sync::Mutex::new(())),
                 resync_queue: AtomicBool::new(false),
+                // No restore has been attempted yet; a failed restore flips
+                // this to false until the worker successfully reads the queue.
+                queue_recovered: AtomicBool::new(true),
                 queue_notify: Notify::new(),
                 worker_task: Mutex::new(None),
                 stopping: AtomicBool::new(false),
@@ -201,6 +289,20 @@ impl TaskManager {
         self.lock_deps().probe_size_override = hook;
     }
 
+    /// Override the clock used by remote-cooldown bookkeeping. Production uses
+    /// the process monotonic clock; tests may inject a controllable fake clock.
+    pub fn set_now_seconds_fn(&self, now_fn: Option<NowSecondsFn>) {
+        self.lock_deps().now_seconds_fn = now_fn;
+    }
+
+    fn now_seconds(&self) -> f64 {
+        let now_fn = self.lock_deps().now_seconds_fn.clone();
+        match now_fn {
+            Some(now_fn) => now_fn(),
+            None => monotonic_seconds(),
+        }
+    }
+
     pub(crate) fn deps_snapshot(&self) -> TaskManagerDeps {
         self.lock_deps().clone()
     }
@@ -244,6 +346,10 @@ impl TaskManager {
         }
     }
 
+    pub fn queue_recovered(&self) -> bool {
+        self.inner.queue_recovered.load(Ordering::SeqCst)
+    }
+
     // ------------------------------------------------------------------
     // Remote cooldown & multi-remote selection
     // ------------------------------------------------------------------
@@ -266,7 +372,7 @@ impl TaskManager {
     }
 
     pub fn get_remote_cooldowns_snapshot(&self) -> Map<String, Value> {
-        let now = monotonic_seconds();
+        let now = self.now_seconds();
         let mut state = self.lock_state();
         state.remote_cooldowns.retain(|_, (until, _)| *until > now);
         let mut out = Map::new();
@@ -316,7 +422,7 @@ impl TaskManager {
         if key.is_empty() {
             return false;
         }
-        let now = monotonic_seconds();
+        let now = self.now_seconds();
         let mut state = self.lock_state();
         let was_active = state
             .remote_cooldowns
@@ -334,25 +440,51 @@ impl TaskManager {
         !was_active
     }
 
+    /// Prepare the configured remote chain for a job.
+    ///
+    /// Preparing the chain never clears active cooldowns: they only end when
+    /// they expire, when the user changes remote settings, or when an explicit
+    /// manual reset/retest clears them. When every remote in the chain is
+    /// still cooling down the returned status reports the whole-chain
+    /// cooldown together with the earliest recovery time while leaving the
+    /// cooldown table untouched.
     pub(crate) fn prepare_rclone_chain_for_job(
         &self,
         settings: &RuntimeSettings,
-    ) -> (Vec<String>, Vec<String>) {
+    ) -> RcloneChainPreparation {
         let chain = self.effective_rclone_chain(settings);
-        let now = monotonic_seconds();
-        let skipped: Vec<String> = {
-            let mut state = self.lock_state();
-            chain
-                .iter()
-                .filter(|r| Self::is_remote_on_cooldown_in(&mut state, r, now))
-                .cloned()
-                .collect()
-        };
-        if skipped.len() >= chain.len() {
-            self.clear_remote_cooldowns(Some(&chain));
-            return (chain, Vec::new());
+        let now = self.now_seconds();
+        let mut state = self.lock_state();
+        let mut skipped = Vec::new();
+        let mut earliest_recovery_at: Option<f64> = None;
+        for remote in &chain {
+            let key = remote.trim().trim_end_matches(':').to_lowercase();
+            if key.is_empty() {
+                continue;
+            }
+            let until = match state.remote_cooldowns.get(&key) {
+                Some((until, _)) => *until,
+                None => continue,
+            };
+            if until <= now {
+                state.remote_cooldowns.remove(&key);
+                continue;
+            }
+            skipped.push(remote.clone());
+            earliest_recovery_at = Some(match earliest_recovery_at {
+                Some(current) if current <= until => current,
+                _ => until,
+            });
         }
-        (chain, skipped)
+        let all_cooled_down = !chain.is_empty() && skipped.len() >= chain.len();
+        let earliest_recovery_in = earliest_recovery_at.map(|until| (until - now).max(0.0));
+        drop(state);
+        RcloneChainPreparation {
+            chain,
+            skipped,
+            all_cooled_down,
+            earliest_recovery_in,
+        }
     }
 
     pub(crate) fn pick_upload_remote(
@@ -365,7 +497,7 @@ impl TaskManager {
         let excluded: HashSet<String> = exclude
             .map(|set| set.iter().map(|r| r.to_lowercase()).collect())
             .unwrap_or_default();
-        let now = monotonic_seconds();
+        let now = self.now_seconds();
         let mut state = self.lock_state();
         let available: Vec<String> = chain
             .into_iter()
@@ -484,7 +616,15 @@ impl TaskManager {
 
     pub async fn restore_queued_jobs(&self) -> AppResult<usize> {
         let _guard = self.inner.queue_lock.lock().await;
-        let ids = self.inner.repo.list_queued_job_ids().await?;
+        let ids = match self.inner.repo.list_queued_job_ids().await {
+            Ok(ids) => ids,
+            Err(err) => {
+                self.inner.queue_recovered.store(false, Ordering::SeqCst);
+                self.inner.resync_queue.store(true, Ordering::SeqCst);
+                self.inner.queue_notify.notify_one();
+                return Err(err.into());
+            }
+        };
         let mut state = self.lock_state();
         let mut restored = 0usize;
         for job_id in ids {
@@ -493,6 +633,8 @@ impl TaskManager {
                 restored += 1;
             }
         }
+        self.inner.queue_recovered.store(true, Ordering::SeqCst);
+        self.inner.resync_queue.store(false, Ordering::SeqCst);
         Ok(restored)
     }
 
@@ -560,6 +702,60 @@ impl TaskManager {
             .events
             .emit_log("INFO", &format!("任务已入队: {label}"), Some(job_id));
         Ok(summary)
+    }
+
+    /// Atomically create/update a target and its initial baseline job, then
+    /// register the job in the in-memory queue and notify subscribers.
+    pub async fn enqueue_target_with_baseline(
+        &self,
+        spec: &TargetUpsert,
+        pages: &str,
+    ) -> AppResult<(Map<String, Value>, Option<Map<String, Value>>)> {
+        let mgr = self.clone();
+        let spec = spec.clone();
+        let pages = pages.to_owned();
+        self.queue_change(
+            async move { mgr.enqueue_target_with_baseline_inner(&spec, &pages).await },
+        )
+        .await
+    }
+
+    async fn enqueue_target_with_baseline_inner(
+        &self,
+        spec: &TargetUpsert,
+        pages: &str,
+    ) -> AppResult<(Map<String, Value>, Option<Map<String, Value>>)> {
+        let (target, job) = {
+            let _guard = self.inner.queue_lock.lock().await;
+            let (target, job) = self
+                .inner
+                .repo
+                .upsert_target_with_baseline_job(spec, "", pages, "manual")
+                .await?;
+            if let Some(job) = job.as_ref() {
+                let job_id = json_i64(job, "id");
+                let mut state = self.lock_state();
+                self.enqueue_in(&mut state, job_id);
+            }
+            (target, job)
+        };
+        let summary = if let Some(job) = job.as_ref() {
+            let job_id = json_i64(job, "id");
+            let summary = self.inner.events.job_summary(job);
+            self.inner
+                .events
+                .broadcast("job_updated", Value::Object(job.clone()));
+            self.inner.events.broadcast("overview_changed", json!({}));
+            self.inner.events.emit_log(
+                "INFO",
+                &format!("任务已入队: {}", json_str(job, "label")),
+                Some(job_id),
+            );
+            Some(summary)
+        } else {
+            None
+        };
+        Ok((target, summary))
     }
 
     pub async fn enqueue_scheduled_job(&self, date: &str) -> AppResult<Option<i64>> {
@@ -740,10 +936,13 @@ impl TaskManager {
 
             let mut patch = Map::new();
             patch.insert("resume_mode".to_owned(), Value::String(mode));
+            // #30: a check_updates replay is a fresh scan; the previous round's
+            // export links and derived counts must not survive the requeue.
+            let clear_export_text = export_only || kind == "check_updates";
             let requeued = self
                 .inner
                 .repo
-                .requeue_job_in_place(job_id, &patch, export_only, item_resets.as_ref())
+                .requeue_job_in_place(job_id, &patch, clear_export_text, item_resets.as_ref())
                 .await?;
             let Some(requeued) = requeued else {
                 if self.inner.repo.get_job(job_id).await?.is_none() {
@@ -1134,13 +1333,17 @@ impl TaskManager {
             .emit_log("INFO", "[PornHub Cookie] 正在验证有效性...", Some(job_id));
         let deps = self.cookie_ops_deps();
         if !settings.ph_cookie.trim().is_empty() {
-            let check = check_cookie_valid_with_deps(
+            let check = check_cookie_valid_with_deps_cancel(
                 &settings.ph_cookie,
                 settings.normalized_proxy().as_deref(),
                 settings.request_timeout,
                 &deps,
+                cancel_flag,
             )
             .await;
+            if cancel_flag.is_cancelled() {
+                return Ok(None);
+            }
             let resolved_user = if check.valid {
                 prefer_cased_username(&check.logged_in_username, &settings.ph_logged_in_username)
             } else {
@@ -1243,6 +1446,9 @@ impl TaskManager {
             };
             let login_res =
                 login_and_get_cookies(&settings.ph_username, &settings.ph_password, options).await;
+            if cancel_flag.is_cancelled() {
+                return Ok(None);
+            }
             if login_res.success && !login_res.cookie_str.is_empty() {
                 let empty = persisted
                     .lock()
@@ -1304,13 +1510,17 @@ impl TaskManager {
             .emit_log("INFO", "[xHamster Cookie] 正在验证有效性...", Some(job_id));
         let deps = self.cookie_ops_deps();
         if !settings.xh_cookie.trim().is_empty() {
-            let (valid, msg, username) = check_xhamster_cookie_valid_with_deps(
+            let (valid, msg, username) = check_xhamster_cookie_valid_with_deps_cancel(
                 &settings.xh_cookie,
                 settings.normalized_proxy().as_deref(),
                 settings.request_timeout,
                 &deps,
+                Some(cancel_flag),
             )
             .await;
+            if cancel_flag.is_cancelled() {
+                return Ok(None);
+            }
             let resolved_user = if valid {
                 prefer_cased_username(&username, &settings.xh_logged_in_username)
             } else {
@@ -1416,6 +1626,9 @@ impl TaskManager {
                 options,
             )
             .await;
+            if cancel_flag.is_cancelled() {
+                return Ok(None);
+            }
             if login_res.success && !login_res.cookie_str.is_empty() {
                 let empty = persisted
                     .lock()
@@ -1654,6 +1867,11 @@ impl TaskManager {
         } else {
             ""
         };
+        // Update-check jobs keep scanning the targets that do not depend on
+        // the failed credentials; every other job kind keeps failing fast.
+        let soft_auth_failures = matches!(kind.as_str(), "auto_update" | "check_updates")
+            && resume_mode.as_deref() != Some("items");
+        let mut site_auth = SiteAuthState::default();
 
         if needs_ph_cookie {
             if cancel_flag.is_cancelled() {
@@ -1661,7 +1879,7 @@ impl TaskManager {
             }
             let notify = kind == "auto_update" && json_str(job, "trigger") == "schedule";
             let checked = self
-                .ensure_valid_cookie(settings, job_id, notify, &cancel_flag)
+                .ensure_valid_cookie(settings.clone(), job_id, notify, &cancel_flag)
                 .await?;
             if cancel_flag.is_cancelled() {
                 return self.cancel_active_job(job_id, "已取消").await;
@@ -1669,13 +1887,27 @@ impl TaskManager {
             match checked {
                 Some(updated) => settings = updated,
                 None => {
-                    let msg = format!(
-                        "{scan_error_prefix}{}",
-                        self.inner.runtime.cookie_status().message
-                    );
-                    return self
-                        .commit_job(job_id, "failed", &msg, false, Some(cancel_flag))
-                        .await;
+                    let status_msg = self.inner.runtime.cookie_status().message;
+                    if soft_auth_failures {
+                        let detail = if status_msg.trim().is_empty() {
+                            "PornHub Cookie 或账号准备失败".to_owned()
+                        } else {
+                            status_msg
+                        };
+                        self.inner.events.emit_log(
+                            "WARNING",
+                            &format!(
+                                "[PornHub 认证] 凭据准备失败，将跳过依赖 PornHub 登录的目标并继续其余目标：{detail}"
+                            ),
+                            Some(job_id),
+                        );
+                        site_auth.ph_error = Some(detail);
+                    } else {
+                        let msg = format!("{scan_error_prefix}{status_msg}");
+                        return self
+                            .commit_job(job_id, "failed", &msg, false, Some(cancel_flag))
+                            .await;
+                    }
                 }
             }
         }
@@ -1685,7 +1917,7 @@ impl TaskManager {
                 return self.cancel_active_job(job_id, "已取消").await;
             }
             let checked = self
-                .ensure_valid_xh_cookie(settings, job_id, &cancel_flag)
+                .ensure_valid_xh_cookie(settings.clone(), job_id, &cancel_flag)
                 .await?;
             if cancel_flag.is_cancelled() {
                 return self.cancel_active_job(job_id, "已取消").await;
@@ -1693,13 +1925,27 @@ impl TaskManager {
             match checked {
                 Some(updated) => settings = updated,
                 None => {
-                    let msg = format!(
-                        "{scan_error_prefix}{}",
-                        self.inner.runtime.xh_cookie_status().message
-                    );
-                    return self
-                        .commit_job(job_id, "failed", &msg, false, Some(cancel_flag))
-                        .await;
+                    let status_msg = self.inner.runtime.xh_cookie_status().message;
+                    if soft_auth_failures {
+                        let detail = if status_msg.trim().is_empty() {
+                            "xHamster 收藏夹需要有效的登录凭据".to_owned()
+                        } else {
+                            status_msg
+                        };
+                        self.inner.events.emit_log(
+                            "WARNING",
+                            &format!(
+                                "[xHamster 认证] 收藏夹凭据准备失败，将跳过 xHamster 收藏夹目标并继续其余目标：{detail}"
+                            ),
+                            Some(job_id),
+                        );
+                        site_auth.xh_error = Some(detail);
+                    } else {
+                        let msg = format!("{scan_error_prefix}{status_msg}");
+                        return self
+                            .commit_job(job_id, "failed", &msg, false, Some(cancel_flag))
+                            .await;
+                    }
                 }
             }
         } else if needs_xh_ctx
@@ -1750,6 +1996,7 @@ impl TaskManager {
                         &ctx,
                         kind == "auto_update",
                         update_targets,
+                        &site_auth,
                     )
                     .await
                 }

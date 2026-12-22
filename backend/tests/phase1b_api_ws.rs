@@ -17,7 +17,9 @@ use phdl_backend::db::Database;
 use phdl_backend::db::repo::{JobItemInput, Repository, TargetUpsert, VideoUpsert, utc_now_iso};
 use phdl_backend::events::EventBus;
 use phdl_backend::loop_monitor::EventLoopMonitor;
-use phdl_backend::services::avatar_cache::{AvatarCacheService, AvatarFetcher};
+use phdl_backend::services::avatar_cache::{
+    AvatarCacheService, AvatarFetcher, avatar_cache_version, find_cached_target_avatar,
+};
 use phdl_backend::state::AppState;
 use serde_json::{Map, Value, json};
 use tokio::net::TcpListener;
@@ -510,6 +512,610 @@ async fn auth_flow_login_me_bearer_origin_logout_and_ws_revocation() {
     .await;
     assert_eq!(still_valid.json(), json!({"authenticated": true}));
     let _ = cookie2;
+
+    cleanup(state, dir).await;
+}
+
+#[tokio::test]
+async fn target_and_initial_baseline_job_are_atomic() {
+    let (state, dir) = make_state("target-atomic", None).await;
+    let server = spawn_server(state.clone()).await;
+    let client = http_client();
+    let base = &server.base_url;
+    let (cookie, _) = login(&client, base).await;
+    let headers = cookie_and_origin(&cookie, base);
+
+    state
+        .db
+        .execute(
+            "CREATE TRIGGER fail_baseline_job_insert BEFORE INSERT ON jobs \
+             WHEN NEW.kind = 'baseline_sync' \
+             BEGIN SELECT RAISE(ABORT, 'injected baseline job insert failure'); END",
+            (),
+        )
+        .await
+        .unwrap();
+
+    let failed = post_json(
+        &client,
+        &format!("{base}/api/targets"),
+        &headers,
+        &json!({
+            "username": "atomic-target",
+            "target_type": "model",
+            "enabled": true,
+            "init_baseline": true,
+            "baseline_pages": "2",
+        }),
+    )
+    .await;
+    assert_eq!(failed.status, 500, "body: {}", failed.text());
+    assert_eq!(failed.json()["detail"], json!("内部服务器错误"));
+    let target_count = state
+        .db
+        .fetch_one(
+            "SELECT COUNT(*) AS cnt FROM targets WHERE username = ?",
+            ("atomic-target",),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(target_count["cnt"], json!(0));
+    let pending_count = state
+        .db
+        .fetch_one(
+            "SELECT COUNT(*) AS cnt FROM targets WHERE baseline_pending = 1",
+            (),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending_count["cnt"], json!(0));
+    let baseline_job_count = state
+        .db
+        .fetch_one(
+            "SELECT COUNT(*) AS cnt FROM jobs WHERE kind = 'baseline_sync'",
+            (),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(baseline_job_count["cnt"], json!(0));
+    assert_eq!(state.runtime.queued_count(), 0);
+
+    let batch_failed = post_json(
+        &client,
+        &format!("{base}/api/targets/batch"),
+        &headers,
+        &json!({
+            "items": [
+                {"username": "atomic-batch-a", "target_type": "model"},
+                {"username": "atomic-batch-b", "target_type": "model"},
+            ],
+            "init_baseline": true,
+            "baseline_pages": "1",
+        }),
+    )
+    .await;
+    assert_eq!(batch_failed.status, 500);
+    let batch_target_count = state
+        .db
+        .fetch_one(
+            "SELECT COUNT(*) AS cnt FROM targets WHERE username LIKE 'atomic-batch-%'",
+            (),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(batch_target_count["cnt"], json!(0));
+    assert_eq!(state.runtime.queued_count(), 0);
+
+    state
+        .db
+        .execute("DROP TRIGGER fail_baseline_job_insert", ())
+        .await
+        .unwrap();
+    let created = post_json(
+        &client,
+        &format!("{base}/api/targets"),
+        &headers,
+        &json!({
+            "username": "atomic-target",
+            "target_type": "model",
+            "enabled": true,
+            "init_baseline": true,
+            "baseline_pages": "2",
+        }),
+    )
+    .await;
+    assert_eq!(created.status, 200, "body: {}", created.text());
+    let body = created.json();
+    let target_id = body["target"]["id"].as_i64().expect("target id");
+    assert_eq!(body["target"]["username"], json!("atomic-target"));
+    assert_eq!(body["target"]["baseline_pending"], json!(true));
+    assert_eq!(body["baseline_job"]["kind"], json!("baseline_sync"));
+    assert_eq!(body["baseline_job"]["status"], json!("queued"));
+    assert_eq!(body["baseline_job"]["trigger"], json!("manual"));
+    assert_eq!(
+        body["baseline_job"]["params"]["target_id"],
+        json!(target_id)
+    );
+    assert_eq!(body["baseline_job"]["params"]["pages"], json!("2"));
+    assert_eq!(
+        body["baseline_job"]["label"],
+        json!("初始化基线: atomic-target (model)")
+    );
+    let job_id = body["baseline_job"]["id"].as_i64().expect("job id");
+    let stored_job = state
+        .repo
+        .get_job(job_id)
+        .await
+        .unwrap()
+        .expect("stored baseline job");
+    assert_eq!(stored_job["status"], json!("queued"));
+    let stored_target = state
+        .repo
+        .get_target(target_id)
+        .await
+        .unwrap()
+        .expect("stored target");
+    assert_eq!(stored_target["baseline_pending"], json!(true));
+    assert!(state.runtime.queued_count() >= 1);
+
+    cleanup(state, dir).await;
+}
+
+#[tokio::test]
+async fn batch_create_deduplicates_canonical_identities_and_baseline_jobs() {
+    let (state, dir) = make_state("batch-dedup", None).await;
+    let server = spawn_server(state.clone()).await;
+    let client = http_client();
+    let base = &server.base_url;
+    let (cookie, _) = login(&client, base).await;
+    let headers = cookie_and_origin(&cookie, base);
+
+    let queue = state.events.subscribe();
+    let batch = post_json(
+        &client,
+        &format!("{base}/api/targets/batch"),
+        &headers,
+        &json!({
+            "items": [
+                {"username": "example", "target_type": "model", "preferred_quality": "1080p", "display_name": "First Label"},
+                {"username": "Example", "target_type": "pornstar", "preferred_quality": "720p", "display_name": "Second Label"},
+                {"username": "EXAMPLE", "target_type": "model"},
+                {"site": "xhamster", "username": "xhname", "target_type": "creator"},
+                {"site": "xhamster", "username": "XHName", "target_type": "pornstar"},
+                {"site": "xhamster", "username": "fav-one", "target_type": "favorites"},
+                {"site": "xhamster", "username": "fav-two", "target_type": "favorites"}
+            ],
+            "init_baseline": true,
+            "baseline_pages": "1"
+        }),
+    )
+    .await;
+    assert_eq!(batch.status, 200, "body: {}", batch.text());
+    let body = batch.json();
+    // Three canonical identities: example/model, xhname/creator, xHamster favorites.
+    assert_eq!(body["created_count"], json!(3));
+    assert_eq!(body["existing_count"], json!(0));
+    assert_eq!(body["queued_baseline_count"], json!(3));
+    assert_eq!(body["reused_baseline_count"], json!(0));
+    assert_eq!(body["targets"].as_array().unwrap().len(), 3);
+    assert_eq!(body["baseline_jobs"].as_array().unwrap().len(), 3);
+
+    let target_count = state
+        .db
+        .fetch_one("SELECT COUNT(*) AS cnt FROM targets", ())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(target_count["cnt"], json!(3));
+    let job_count = state
+        .db
+        .fetch_one(
+            "SELECT COUNT(*) AS cnt FROM jobs WHERE kind = 'baseline_sync'",
+            (),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(job_count["cnt"], json!(3));
+    assert_eq!(state.runtime.queued_count(), 3);
+
+    // First occurrence wins: explicit quality/display and its type are kept.
+    let example = state
+        .repo
+        .get_target(
+            body["targets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|target| target["username"] == json!("example"))
+                .unwrap()["id"]
+                .as_i64()
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(example["target_type"], json!("model"));
+    assert_eq!(example["preferred_quality"], json!("1080p"));
+    assert_eq!(example["display_name"], json!("First Label"));
+    assert_eq!(example["enabled"], json!(true));
+
+    let xh = state
+        .repo
+        .get_target(
+            body["targets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|target| target["username"] == json!("xhname"))
+                .unwrap()["id"]
+                .as_i64()
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(xh["site"], json!("xhamster"));
+    assert_eq!(xh["target_type"], json!("creator"));
+
+    let favorites = state
+        .repo
+        .get_target(
+            body["targets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|target| target["target_type"] == json!("favorites"))
+                .unwrap()["id"]
+                .as_i64()
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(favorites["site"], json!("xhamster"));
+    assert_eq!(favorites["username"], json!("_currentUser_"));
+
+    let events = collect_events(&queue);
+    assert!(
+        events
+            .iter()
+            .any(|event| event["type"] == json!("targets_changed"))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event["type"] == json!("overview_changed"))
+    );
+
+    cleanup(state, dir).await;
+}
+
+#[tokio::test]
+async fn batch_create_import_preserves_existing_preferences_and_reuses_baseline() {
+    let (state, dir) = make_state("batch-merge", None).await;
+    let server = spawn_server(state.clone()).await;
+    let client = http_client();
+    let base = &server.base_url;
+    let (cookie, _) = login(&client, base).await;
+    let headers = cookie_and_origin(&cookie, base);
+
+    let existing = state
+        .repo
+        .upsert_target(
+            &TargetUpsert::new("paused")
+                .with_target_type("model")
+                .with_enabled(false)
+                .with_preferred_quality("720p")
+                .with_display_name("Paused Label")
+                .with_avatar_url("https://img.example/paused.jpg"),
+        )
+        .await
+        .unwrap();
+    let existing_id = existing["id"].as_i64().unwrap();
+
+    // Importing an existing paused target without explicit fields keeps its
+    // enabled state, quality and profile untouched.
+    let first = post_json(
+        &client,
+        &format!("{base}/api/targets/batch"),
+        &headers,
+        &json!({
+            "items": [{"username": "PAUSED", "target_type": "pornstar"}],
+        }),
+    )
+    .await;
+    assert_eq!(first.status, 200, "body: {}", first.text());
+    let first_body = first.json();
+    assert_eq!(first_body["created_count"], json!(0));
+    assert_eq!(first_body["existing_count"], json!(1));
+    assert_eq!(first_body["queued_baseline_count"], json!(0));
+    assert_eq!(first_body["reused_baseline_count"], json!(0));
+    assert_eq!(first_body["targets"], json!([]));
+    assert_eq!(first_body["baseline_jobs"], json!([]));
+    let row = state.repo.get_target(existing_id).await.unwrap().unwrap();
+    assert_eq!(row["enabled"], json!(false));
+    assert_eq!(row["preferred_quality"], json!("720p"));
+    assert_eq!(row["display_name"], json!("Paused Label"));
+    assert_eq!(row["avatar_url"], json!("https://img.example/paused.jpg"));
+    let job_count = state
+        .db
+        .fetch_one(
+            "SELECT COUNT(*) AS cnt FROM jobs WHERE kind = 'baseline_sync'",
+            (),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(job_count["cnt"], json!(0));
+
+    // With init_baseline, an existing target without an active baseline job
+    // queues exactly one job without enabling the target.
+    let second = post_json(
+        &client,
+        &format!("{base}/api/targets/batch"),
+        &headers,
+        &json!({
+            "items": [{"username": "paused", "target_type": "model"}],
+            "init_baseline": true,
+            "baseline_pages": "1"
+        }),
+    )
+    .await;
+    assert_eq!(second.status, 200, "body: {}", second.text());
+    let second_body = second.json();
+    assert_eq!(second_body["created_count"], json!(0));
+    assert_eq!(second_body["existing_count"], json!(1));
+    assert_eq!(second_body["queued_baseline_count"], json!(1));
+    assert_eq!(second_body["reused_baseline_count"], json!(0));
+    assert_eq!(second_body["baseline_jobs"].as_array().unwrap().len(), 1);
+    let job_id = second_body["baseline_jobs"][0]["id"].as_i64().unwrap();
+    assert_eq!(state.runtime.queued_count(), 1);
+    let row = state.repo.get_target(existing_id).await.unwrap().unwrap();
+    assert_eq!(row["enabled"], json!(false));
+    assert_eq!(row["preferred_quality"], json!("720p"));
+
+    // Repeated import with an active queued baseline job reuses it.
+    let third = post_json(
+        &client,
+        &format!("{base}/api/targets/batch"),
+        &headers,
+        &json!({
+            "items": [{"username": "paused", "target_type": "model"}],
+            "init_baseline": true,
+            "baseline_pages": "1"
+        }),
+    )
+    .await;
+    assert_eq!(third.status, 200, "body: {}", third.text());
+    let third_body = third.json();
+    assert_eq!(third_body["queued_baseline_count"], json!(0));
+    assert_eq!(third_body["reused_baseline_count"], json!(1));
+    assert_eq!(third_body["baseline_jobs"], json!([]));
+    assert_eq!(state.runtime.queued_count(), 1);
+
+    // A running baseline job is also reused, without re-registering it.
+    state
+        .db
+        .execute("UPDATE jobs SET status = 'running' WHERE id = ?", (job_id,))
+        .await
+        .unwrap();
+    let fourth = post_json(
+        &client,
+        &format!("{base}/api/targets/batch"),
+        &headers,
+        &json!({
+            "items": [{"username": "paused", "target_type": "model"}],
+            "init_baseline": true,
+            "baseline_pages": "1"
+        }),
+    )
+    .await;
+    assert_eq!(fourth.status, 200, "body: {}", fourth.text());
+    let fourth_body = fourth.json();
+    assert_eq!(fourth_body["queued_baseline_count"], json!(0));
+    assert_eq!(fourth_body["reused_baseline_count"], json!(1));
+    assert_eq!(state.runtime.queued_count(), 1);
+
+    // Explicit non-empty fields update the existing target; empty fields still
+    // must not clear anything.
+    let fifth = post_json(
+        &client,
+        &format!("{base}/api/targets/batch"),
+        &headers,
+        &json!({
+            "items": [{
+                "username": "paused",
+                "target_type": "model",
+                "preferred_quality": "1080p",
+                "display_name": "Updated Label",
+                "avatar_url": "https://img.example/new.jpg"
+            }],
+        }),
+    )
+    .await;
+    assert_eq!(fifth.status, 200, "body: {}", fifth.text());
+    let fifth_body = fifth.json();
+    assert_eq!(fifth_body["created_count"], json!(0));
+    assert_eq!(fifth_body["existing_count"], json!(1));
+    let row = state.repo.get_target(existing_id).await.unwrap().unwrap();
+    assert_eq!(row["enabled"], json!(false));
+    assert_eq!(row["preferred_quality"], json!("1080p"));
+    assert_eq!(row["display_name"], json!("Updated Label"));
+    assert_eq!(row["avatar_url"], json!("https://img.example/new.jpg"));
+
+    let sixth = post_json(
+        &client,
+        &format!("{base}/api/targets/batch"),
+        &headers,
+        &json!({
+            "items": [{
+                "username": "paused",
+                "target_type": "model",
+                "preferred_quality": "",
+                "display_name": "",
+                "avatar_url": ""
+            }],
+            "init_baseline": true,
+            "baseline_pages": "1"
+        }),
+    )
+    .await;
+    assert_eq!(sixth.status, 200, "body: {}", sixth.text());
+    let sixth_body = sixth.json();
+    assert_eq!(sixth_body["queued_baseline_count"], json!(0));
+    assert_eq!(sixth_body["reused_baseline_count"], json!(1));
+    let row = state.repo.get_target(existing_id).await.unwrap().unwrap();
+    assert_eq!(row["preferred_quality"], json!("1080p"));
+    assert_eq!(row["display_name"], json!("Updated Label"));
+    assert_eq!(row["avatar_url"], json!("https://img.example/new.jpg"));
+
+    // Once the previous baseline job is terminal, a new import queues another.
+    state
+        .db
+        .execute(
+            "UPDATE jobs SET status = 'completed' WHERE id = ?",
+            (job_id,),
+        )
+        .await
+        .unwrap();
+    let seventh = post_json(
+        &client,
+        &format!("{base}/api/targets/batch"),
+        &headers,
+        &json!({
+            "items": [{"username": "paused", "target_type": "model"}],
+            "init_baseline": true,
+            "baseline_pages": "1"
+        }),
+    )
+    .await;
+    assert_eq!(seventh.status, 200, "body: {}", seventh.text());
+    let seventh_body = seventh.json();
+    assert_eq!(seventh_body["queued_baseline_count"], json!(1));
+    assert_eq!(seventh_body["reused_baseline_count"], json!(0));
+    assert_eq!(seventh_body["baseline_jobs"].as_array().unwrap().len(), 1);
+    let job_count = state
+        .db
+        .fetch_one(
+            "SELECT COUNT(*) AS cnt FROM jobs WHERE kind = 'baseline_sync'",
+            (),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(job_count["cnt"], json!(2));
+
+    cleanup(state, dir).await;
+}
+
+#[tokio::test]
+async fn video_delete_commit_failure_keeps_db_row_and_local_file() {
+    let (state, dir) = make_state("video-delete-commit", None).await;
+    let server = spawn_server(state.clone()).await;
+    let client = http_client();
+    let base = &server.base_url;
+    let (cookie, _) = login(&client, base).await;
+    let headers = cookie_and_origin(&cookie, base);
+
+    let downloads = state.env.downloads_dir();
+    let clip_dir = downloads.join("guard");
+    std::fs::create_dir_all(&clip_dir).unwrap();
+    let clip = clip_dir.join("clip.mp4");
+    std::fs::write(&clip, b"commit-guard-video").unwrap();
+    state
+        .repo
+        .upsert_video(
+            "v_commit_guard",
+            &VideoUpsert::new("v_commit_guard")
+                .with_site("pornhub")
+                .with_title("Commit Guard")
+                .with_uploader("guard")
+                .with_target_type("model")
+                .with_status("downloaded")
+                .with_local_path(clip.to_string_lossy()),
+        )
+        .await
+        .unwrap();
+
+    state
+        .db
+        .execute(
+            "CREATE TABLE fault_video_delete_guard (
+                viewkey TEXT NOT NULL,
+                FOREIGN KEY (viewkey) REFERENCES videos(viewkey) DEFERRABLE INITIALLY DEFERRED
+            )",
+            (),
+        )
+        .await
+        .unwrap();
+    state
+        .db
+        .execute(
+            "INSERT INTO fault_video_delete_guard (viewkey) VALUES (?)",
+            ("v_commit_guard",),
+        )
+        .await
+        .unwrap();
+
+    let failed = delete(
+        &client,
+        &format!("{base}/api/videos/v_commit_guard?delete_local_file=true"),
+        &headers,
+    )
+    .await;
+    assert_eq!(failed.status, 500, "body: {}", failed.text());
+    assert_eq!(failed.json()["detail"], json!("内部服务器错误"));
+    assert!(
+        clip.exists(),
+        "local file must remain intact when COMMIT fails"
+    );
+    assert!(
+        state
+            .repo
+            .get_video("v_commit_guard")
+            .await
+            .unwrap()
+            .is_some(),
+        "video row must roll back when COMMIT fails"
+    );
+
+    state
+        .db
+        .execute("DROP TABLE fault_video_delete_guard", ())
+        .await
+        .unwrap();
+    let deleted = delete(
+        &client,
+        &format!("{base}/api/videos/v_commit_guard?delete_local_file=true"),
+        &headers,
+    )
+    .await;
+    assert_eq!(deleted.status, 200, "body: {}", deleted.text());
+    let deleted_json = deleted.json();
+    assert_eq!(deleted_json["deleted"], json!(true));
+    assert_eq!(deleted_json["deleted_local_file"], json!(true));
+    assert!(deleted_json.get("file_errors").is_none());
+    assert!(
+        !clip.exists(),
+        "local file should be removed after COMMIT succeeds"
+    );
+    assert!(
+        !clip_dir.exists(),
+        "empty download subdirectory should be cleaned"
+    );
+    assert!(
+        state
+            .repo
+            .get_video("v_commit_guard")
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     cleanup(state, dir).await;
 }
@@ -1215,7 +1821,12 @@ async fn targets_crud_batch_locked_conflicts_and_avatar_cache() {
     .await;
     assert_eq!(batch.status, 200, "body: {}", batch.text());
     let batch_json = batch.json();
-    assert_eq!(batch_json["created_count"], json!(5));
+    // The xHamster favorites target already exists (created above), so it is
+    // reported as existing while its missing baseline job is queued.
+    assert_eq!(batch_json["created_count"], json!(4));
+    assert_eq!(batch_json["existing_count"], json!(1));
+    assert_eq!(batch_json["queued_baseline_count"], json!(5));
+    assert_eq!(batch_json["reused_baseline_count"], json!(0));
     assert_eq!(batch_json["skipped_channels"], json!(["chan"]));
     assert_eq!(batch_json["baseline_jobs"].as_array().unwrap().len(), 5);
     let batch_targets = batch_json["targets"].as_array().unwrap();
@@ -1238,13 +1849,6 @@ async fn targets_crud_batch_locked_conflicts_and_avatar_cache() {
             .find(|target| target["username"] == json!("batch-xh"))
             .unwrap()["target_type"],
         json!("users")
-    );
-    assert_eq!(
-        batch_targets
-            .iter()
-            .find(|target| target["username"] == json!("_currentUser_"))
-            .unwrap()["target_type"],
-        json!("favorites")
     );
     let batch_avatar_target = batch_targets
         .iter()
@@ -1272,6 +1876,15 @@ async fn targets_crud_batch_locked_conflicts_and_avatar_cache() {
             .iter()
             .any(|target| target["username"] == json!("batch-avatar")
                 && target["avatar_cache_url"] == json!(cache_url))
+    );
+    assert!(
+        listed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|target| target["site"] == json!("xhamster")
+                && target["username"] == json!("_currentUser_")
+                && target["target_type"] == json!("favorites"))
     );
 
     // PATCH events: non-history changes only emit targets_changed + overview_changed.
@@ -1625,6 +2238,132 @@ async fn target_avatar_requests_deduplicate_inflight_fetches() {
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 
     upstream_handle.abort();
+    cleanup(state, dir).await;
+}
+
+#[tokio::test]
+async fn avatar_cache_late_fetch_never_publishes_after_delete_or_version_change() {
+    let jpg = tiny_jpg();
+    let entered = Arc::new(tokio::sync::Semaphore::new(0));
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let entered_for_fetcher = entered.clone();
+    let release_for_fetcher = release.clone();
+    let jpg_for_fetcher = jpg.clone();
+    let fetcher: AvatarFetcher = Arc::new(move |_url, _site, _proxy| {
+        let entered = entered_for_fetcher.clone();
+        let release = release_for_fetcher.clone();
+        let jpg = jpg_for_fetcher.clone();
+        Box::pin(async move {
+            entered.add_permits(1);
+            let _ = release.acquire().await;
+            Some(jpg)
+        })
+    });
+    let (state, dir) = make_state(
+        "avatar-late-write",
+        Some(AvatarCacheService::with_fetcher(fetcher)),
+    )
+    .await;
+    let server = spawn_server(state.clone()).await;
+    let client = http_client();
+    let base = &server.base_url;
+    let (cookie, _) = login(&client, base).await;
+    let headers = cookie_and_origin(&cookie, base);
+    let data_dir = state.env.resolved_data_dir();
+
+    // Scenario 1: the target is deleted while its avatar download is in flight.
+    let avatar_url = "https://ei.phncdn.com/pics/late-delete.jpg";
+    let target = state
+        .repo
+        .upsert_target(
+            &TargetUpsert::new("late-delete-model")
+                .with_site("pornhub")
+                .with_avatar_url(avatar_url),
+        )
+        .await
+        .unwrap();
+    let target_id = target["id"].as_i64().unwrap();
+    let version = avatar_cache_version(avatar_url, "pornhub");
+    let url = format!("{base}/api/targets/{target_id}/avatar/{version}");
+    let late_client = http_client();
+    let late_headers = cookie_headers(&cookie);
+    let late_url = url.clone();
+    let late_request =
+        tokio::spawn(async move { get(&late_client, &late_url, &late_headers).await });
+    let entered_permit = tokio::time::timeout(Duration::from_secs(5), entered.acquire())
+        .await
+        .expect("avatar fetch should start")
+        .expect("entered permit");
+    drop(entered_permit);
+    let deleted = delete(
+        &client,
+        &format!("{base}/api/targets/{target_id}"),
+        &headers,
+    )
+    .await;
+    assert_eq!(deleted.status, 200);
+    release.add_permits(1);
+    let late_response = tokio::time::timeout(Duration::from_secs(5), late_request)
+        .await
+        .expect("late avatar request should finish")
+        .expect("late avatar join");
+    assert_eq!(late_response.status, 404);
+    assert!(
+        find_cached_target_avatar(&data_dir, target_id, &version).is_none(),
+        "deleted target's late avatar must not be cached"
+    );
+
+    // Scenario 2: the avatar URL (and therefore its cache version) changes
+    // while the old version's download is still in flight.
+    let old_url = "https://ei.phncdn.com/pics/late-old.jpg";
+    let new_url = "https://ei.phncdn.com/pics/late-new.jpg";
+    let target = state
+        .repo
+        .upsert_target(
+            &TargetUpsert::new("late-version-model")
+                .with_site("pornhub")
+                .with_avatar_url(old_url),
+        )
+        .await
+        .unwrap();
+    let target_id = target["id"].as_i64().unwrap();
+    let old_version = avatar_cache_version(old_url, "pornhub");
+    let url = format!("{base}/api/targets/{target_id}/avatar/{old_version}");
+    let late_client = http_client();
+    let late_headers = cookie_headers(&cookie);
+    let late_url = url.clone();
+    let late_request =
+        tokio::spawn(async move { get(&late_client, &late_url, &late_headers).await });
+    let entered_permit = tokio::time::timeout(Duration::from_secs(5), entered.acquire())
+        .await
+        .expect("second avatar fetch should start")
+        .expect("entered permit");
+    drop(entered_permit);
+    let updated = state
+        .repo
+        .upsert_target(
+            &TargetUpsert::new("late-version-model")
+                .with_site("pornhub")
+                .with_avatar_url(new_url),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        updated["avatar_url"],
+        json!(new_url),
+        "avatar URL should be updated in the database"
+    );
+    release.add_permits(1);
+    let late_response = tokio::time::timeout(Duration::from_secs(5), late_request)
+        .await
+        .expect("stale-version avatar request should finish")
+        .expect("stale-version avatar join");
+    assert_eq!(late_response.status, 404);
+    assert!(
+        find_cached_target_avatar(&data_dir, target_id, &old_version).is_none(),
+        "old avatar version must not be published after the URL changed"
+    );
+
     cleanup(state, dir).await;
 }
 

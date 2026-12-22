@@ -7,11 +7,12 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rand::Rng;
 use regex::Regex;
-use scraper::ElementRef;
+use scraper::{ElementRef, Node};
 use std::sync::LazyLock;
 
 use crate::config::SelectorSettings;
@@ -38,6 +39,12 @@ static VIEWKEY_IN_HREF_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"viewkey=([a-zA-Z0-9]+)").expect("viewkey href regex"));
 static NON_ALNUM_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[^a-z0-9]+").expect("avatar name regex"));
+static SHOWING_INFO_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)showing\s+([0-9][0-9,]*)\s*[-\u{2013}\u{2014}\u{2212}]\s*([0-9][0-9,]*)\s+of\s+([0-9][0-9,]*)",
+    )
+    .expect("showing info regex")
+});
 
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 pub type OnProfileCallback = Arc<dyn Fn(String, String) -> BoxFuture<()> + Send + Sync>;
@@ -156,6 +163,30 @@ const EMPTY_LIST_STATE_SELECTORS: &[&str] = &[
     ".emptyState",
 ];
 const BUILTIN_MAIN_CONTAINERS: &[&str] = &["ul#mostRecentVideosSection", "ul#showAllChanelVideos"];
+const PAGE_UNRECOGNIZED_REASON: &str = "页面结构异常或未识别";
+const PAGE_INCOMPLETE_REASON: &str = "列表容器缺失或页面不完整";
+const PAGE_RESTRICTED_REASON: &str = "权限受限或需要登录，列表未完成识别";
+/// Bounded probe window used while pagination evidence is missing (`Unknown`).
+const UNKNOWN_PROBE_PAGES: usize = 1;
+const RESTRICTED_PAGE_MARKERS: &[&str] = &[
+    "you must be logged in",
+    "must be logged in",
+    "please log in",
+    "please login",
+    "log in to continue",
+    "login to continue",
+    "sign in to continue",
+    "sign in to view",
+    "log in to view",
+    "access denied",
+    "permission denied",
+    "verify your age",
+    "age verification required",
+    "this user has been suspended",
+    "account has been suspended",
+    "profile is private",
+    "this profile is private",
+];
 
 fn is_non_content_video_node(node: ElementRef<'_>) -> bool {
     let mut current = Some(node);
@@ -704,21 +735,118 @@ pub fn extract_target_avatar(html: &str, username: Option<&str>) -> String {
     String::new()
 }
 
+/// Explicit three-state pagination verdict for a PornHub list page.
+///
+/// `End` is only returned when the page has a trustworthy end-of-list signal;
+/// an unparseable or missing pager yields `Unknown` so the scanner may keep
+/// probing instead of treating the current page as the final one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PhPagination {
-    has_next: bool,
-    max_visible_page: i64,
+pub enum PaginationStatus {
+    More { known_upper_bound: i64 },
+    End,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ShowingInfo {
+    shown_start: i64,
+    shown_end: i64,
+    total: i64,
+}
+
+fn parse_display_count(raw: &str) -> Option<i64> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|ch| *ch != ',' && !ch.is_whitespace())
+        .collect();
+    if cleaned.is_empty() || !cleaned.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    cleaned.parse::<i64>().ok()
+}
+
+fn parse_showing_info(tree: ElementRef<'_>) -> Option<ShowingInfo> {
+    let info_selectors: [&str; 4] = [
+        "div.showingInfo",
+        ".showingInfo",
+        "div.showingCounter",
+        ".showingCounter",
+    ];
+    for selector_text in info_selectors {
+        let Some(selector) = parse_selector(selector_text) else {
+            continue;
+        };
+        for node in tree.select(&selector) {
+            let text = collapse_whitespace(&element_text(node));
+            let Some(captures) = SHOWING_INFO_RE.captures(&text) else {
+                continue;
+            };
+            let (Some(shown_start), Some(shown_end), Some(total)) = (
+                parse_display_count(&captures[1]),
+                parse_display_count(&captures[2]),
+                parse_display_count(&captures[3]),
+            ) else {
+                continue;
+            };
+            if shown_start >= 1 && shown_end >= shown_start && total >= shown_end && total > 0 {
+                return Some(ShowingInfo {
+                    shown_start,
+                    shown_end,
+                    total,
+                });
+            }
+        }
+    }
+    None
+}
+
+fn page_number_from_query(href: &str) -> Option<i64> {
+    let query = parse_query_map(href);
+    let page_str = query.get("page")?;
+    if page_str.is_empty() || !page_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    page_str.parse::<i64>().ok()
+}
+
+fn is_page_next_link(node: ElementRef<'_>) -> bool {
+    let mut current = Some(node);
+    let mut depth = 0;
+    while let Some(element) = current {
+        if depth >= 4 {
+            break;
+        }
+        depth += 1;
+        if element.value().name().eq_ignore_ascii_case("li") {
+            return element
+                .attr("class")
+                .unwrap_or("")
+                .split_whitespace()
+                .any(|cls| cls.eq_ignore_ascii_case("page_next"));
+        }
+        current = element.parent().and_then(ElementRef::wrap);
+    }
+    false
 }
 
 fn parse_pornhub_pagination(
     tree: ElementRef<'_>,
-    html: &str,
     items_len: usize,
-) -> Option<PhPagination> {
-    let pag_sel = parse_selector("div.pagination3, .pagination3");
-    if let Some(pag_node) = pag_sel.as_ref().and_then(|sel| tree.select(sel).next()) {
-        let mut max_visible_page = 1_i64;
-        if let Some(num_sel) = parse_selector("li.page_number a, li.page_current") {
+    current_page: i64,
+) -> PaginationStatus {
+    let page_floor = current_page.max(1);
+    let mut max_visible_page = page_floor;
+    let mut next_link = false;
+    let mut next_link_page: Option<i64> = None;
+    let mut disabled_next = false;
+    let mut saw_pagination_bar = false;
+
+    if let Some(pag_node) = parse_selector("div.pagination3, .pagination3")
+        .as_ref()
+        .and_then(|sel| tree.select(sel).next())
+    {
+        saw_pagination_bar = true;
+        if let Some(num_sel) = parse_selector("li.page_number a, li.page_number, li.page_current") {
             for node in pag_node.select(&num_sel) {
                 let text = element_text(node);
                 let trimmed = text.trim();
@@ -729,12 +857,19 @@ fn parse_pornhub_pagination(
                 {
                     max_visible_page = num;
                 }
+                let mut hrefs: Vec<String> = Vec::new();
                 if let Some(href) = node.attr("href") {
-                    let query = parse_query_map(href);
-                    if let Some(page_str) = query.get("page")
-                        && !page_str.is_empty()
-                        && page_str.bytes().all(|b| b.is_ascii_digit())
-                        && let Ok(num) = page_str.parse::<i64>()
+                    hrefs.push(href.to_owned());
+                }
+                if let Some(link_sel) = parse_selector("a") {
+                    for link in node.select(&link_sel) {
+                        if let Some(href) = link.attr("href") {
+                            hrefs.push(href.to_owned());
+                        }
+                    }
+                }
+                for href in hrefs {
+                    if let Some(num) = page_number_from_query(&href)
                         && num > max_visible_page
                     {
                         max_visible_page = num;
@@ -742,7 +877,21 @@ fn parse_pornhub_pagination(
                 }
             }
         }
-        let mut has_next = false;
+        // Some pager variants render plain page anchors without the expected
+        // `li.page_number` wrapper; any in-pager `?page=N` link is still a
+        // visible page number and therefore evidence of more pages.
+        if let Some(link_sel) = parse_selector("a[href]") {
+            for link in pag_node.select(&link_sel) {
+                if is_page_next_link(link) {
+                    continue;
+                }
+                if let Some(num) = link.attr("href").and_then(page_number_from_query)
+                    && num > max_visible_page
+                {
+                    max_visible_page = num;
+                }
+            }
+        }
         if let Some(next_sel) = parse_selector("li.page_next") {
             let link_sel = parse_selector("a");
             for next_li in pag_node.select(&next_sel) {
@@ -751,61 +900,213 @@ fn parse_pornhub_pagination(
                     .split_whitespace()
                     .any(|cls| cls.eq_ignore_ascii_case("disabled"));
                 if disabled {
+                    disabled_next = true;
                     continue;
                 }
-                let href = link_sel
+                let mut href = link_sel
                     .as_ref()
                     .and_then(|sel| next_li.select(sel).next())
-                    .and_then(|a| a.attr("href"))
+                    .and_then(|link| link.attr("href"))
                     .unwrap_or("")
-                    .trim();
-                if !href.is_empty() {
-                    has_next = true;
-                    let query = parse_query_map(href);
-                    if let Some(page_str) = query.get("page")
-                        && !page_str.is_empty()
-                        && page_str.bytes().all(|b| b.is_ascii_digit())
-                        && let Ok(num) = page_str.parse::<i64>()
-                        && num > max_visible_page
-                    {
+                    .trim()
+                    .to_owned();
+                if href.is_empty() {
+                    href = next_li.attr("href").unwrap_or("").trim().to_owned();
+                }
+                if href.is_empty() {
+                    continue;
+                }
+                next_link = true;
+                if let Some(num) = page_number_from_query(&href) {
+                    next_link_page = Some(next_link_page.map_or(num, |current| current.max(num)));
+                    if num > max_visible_page {
                         max_visible_page = num;
                     }
-                    break;
                 }
             }
         }
-        return Some(PhPagination {
-            has_next,
-            max_visible_page,
-        });
     }
 
-    if items_len > 0 && items_len < 32 {
-        let info_selectors: Vec<String> = [
-            "div.showingInfo",
-            ".showingInfo",
-            "div.showingCounter",
-            ".showingCounter",
-        ]
-        .iter()
-        .map(|s| (*s).to_owned())
-        .collect();
-        if select_one(tree, &info_selectors).is_some() || html.contains("page_params.lazyLoad") {
-            return Some(PhPagination {
-                has_next: false,
-                max_visible_page: 1,
-            });
+    let showing = parse_showing_info(tree);
+    let mut has_continue = false;
+    let mut upper_bound = page_floor;
+    if max_visible_page > page_floor {
+        has_continue = true;
+        upper_bound = upper_bound.max(max_visible_page);
+    }
+    if next_link {
+        has_continue = true;
+        upper_bound = upper_bound.max(page_floor + 1);
+        if let Some(num) = next_link_page {
+            upper_bound = upper_bound.max(num);
         }
     }
-    None
+    if let Some(info) = showing
+        && info.shown_end < info.total
+    {
+        has_continue = true;
+        upper_bound = upper_bound.max(page_floor + 1);
+        if items_len > 0 {
+            let items = items_len as i64;
+            let page_estimate = info.total.saturating_add(items - 1) / items;
+            upper_bound = upper_bound.max(page_estimate);
+        }
+    }
+    if has_continue {
+        return PaginationStatus::More {
+            known_upper_bound: upper_bound.max(page_floor + 1),
+        };
+    }
+    let showing_ends = showing.is_some_and(|info| info.shown_end >= info.total);
+    let disabled_ends = saw_pagination_bar && disabled_next && max_visible_page <= page_floor;
+    // Live PornHub single-page model/pornstar lists render an empty
+    // `<div class="showingInfo"> </div>` and omit `div.pagination3` completely
+    // (multi-page lists always render `div.pagination3`, and counter-based
+    // lists with more pages populate `Showing X-Y of Z` handled above).
+    let has_empty_showing_info = !saw_pagination_bar
+        && showing.is_none()
+        && parse_selector("div.showingInfo, .showingInfo").is_some_and(|sel| {
+            let mut saw_any = false;
+            let mut all_empty = true;
+            for node in tree.select(&sel) {
+                saw_any = true;
+                if !collapse_whitespace(&element_text(node)).is_empty() {
+                    all_empty = false;
+                    break;
+                }
+            }
+            saw_any && all_empty
+        });
+    let empty_showing_single_page =
+        page_floor == 1 && has_empty_showing_info && items_len > 0 && items_len < 32;
+    if showing_ends || disabled_ends || empty_showing_single_page {
+        PaginationStatus::End
+    } else {
+        PaginationStatus::Unknown
+    }
+}
+
+fn collect_visible_text(node: ElementRef<'_>, out: &mut String) {
+    for child in node.children() {
+        match child.value() {
+            Node::Text(text) => {
+                out.push_str(text);
+                out.push(' ');
+            }
+            Node::Element(element) => {
+                let tag = element.name();
+                if tag.eq_ignore_ascii_case("script")
+                    || tag.eq_ignore_ascii_case("style")
+                    || tag.eq_ignore_ascii_case("noscript")
+                    || tag.eq_ignore_ascii_case("template")
+                {
+                    continue;
+                }
+                if let Some(child_ref) = ElementRef::wrap(child) {
+                    collect_visible_text(child_ref, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn visible_element_text(node: ElementRef<'_>) -> String {
+    let mut out = String::new();
+    collect_visible_text(node, &mut out);
+    collapse_whitespace(&out)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmptyListVerdict {
+    ExplicitEmpty,
+    Incomplete(&'static str),
+    Unrecognized,
+}
+
+fn node_has_li_descendant(node: ElementRef<'_>) -> bool {
+    parse_selector("li").is_some_and(|selector| node.select(&selector).next().is_some())
+}
+
+fn classify_empty_list_page(
+    tree: ElementRef<'_>,
+    selectors: &SelectorSettings,
+) -> EmptyListVerdict {
+    let body_text = {
+        let body = parse_selector("body").and_then(|selector| tree.select(&selector).next());
+        let source = body.unwrap_or(tree);
+        visible_element_text(source).to_lowercase()
+    };
+    if RESTRICTED_PAGE_MARKERS
+        .iter()
+        .any(|marker| body_text.contains(marker))
+    {
+        return EmptyListVerdict::Incomplete(PAGE_RESTRICTED_REASON);
+    }
+    let empty_selectors: Vec<String> = EMPTY_LIST_STATE_SELECTORS
+        .iter()
+        .map(|selector| (*selector).to_owned())
+        .collect();
+    if select_one(tree, &empty_selectors).is_some() {
+        return EmptyListVerdict::ExplicitEmpty;
+    }
+    let mut container_selectors = selectors.split_list("list_page_main_containers");
+    for extra in BUILTIN_MAIN_CONTAINERS {
+        if !container_selectors.iter().any(|selector| selector == extra) {
+            container_selectors.push((*extra).to_owned());
+        }
+    }
+    let containers = collect_nodes(tree, &container_selectors, true);
+    if !containers.is_empty() {
+        if containers
+            .iter()
+            .any(|container| node_has_li_descendant(*container))
+        {
+            return EmptyListVerdict::Incomplete(PAGE_INCOMPLETE_REASON);
+        }
+        return EmptyListVerdict::ExplicitEmpty;
+    }
+    if let Some(profile_vids_sel) = parse_selector("div.profileVids")
+        && let Some(profile_vids) = tree.select(&profile_vids_sel).next()
+    {
+        if node_has_li_descendant(profile_vids) {
+            return EmptyListVerdict::Incomplete(PAGE_INCOMPLETE_REASON);
+        }
+        return EmptyListVerdict::ExplicitEmpty;
+    }
+    let shell_selectors: Vec<String> = [
+        "#profileContent",
+        "img#getAvatar",
+        "[data-subscribe-url]",
+        ".profileUserName",
+    ]
+    .iter()
+    .map(|selector| (*selector).to_owned())
+    .collect();
+    if select_one(tree, &shell_selectors).is_some() {
+        return EmptyListVerdict::Incomplete(PAGE_INCOMPLETE_REASON);
+    }
+    EmptyListVerdict::Unrecognized
 }
 
 struct ParsedListPage {
     items: Option<Vec<VideoCard>>,
+    parse_error: Option<&'static str>,
     avatar_url: String,
     display_name: String,
     subscribe_action: Option<SubscribeAction>,
-    pagination: Option<PhPagination>,
+    pagination: PaginationStatus,
+}
+
+fn empty_parsed_list_page(parse_error: Option<&'static str>) -> ParsedListPage {
+    ParsedListPage {
+        items: None,
+        parse_error,
+        avatar_url: String::new(),
+        display_name: String::new(),
+        subscribe_action: None,
+        pagination: PaginationStatus::Unknown,
+    }
 }
 
 fn parse_list_page(
@@ -815,46 +1116,29 @@ fn parse_list_page(
     profile_username: Option<&str>,
     want_profile: bool,
     want_subscribe: bool,
+    current_page: i64,
 ) -> ParsedListPage {
     if html.is_empty() {
-        return ParsedListPage {
-            items: None,
-            avatar_url: String::new(),
-            display_name: String::new(),
-            subscribe_action: None,
-            pagination: None,
-        };
+        return empty_parsed_list_page(None);
     }
     let document = parse_document(html);
     let tree = document.root_element();
     let items = extract_video_cards(tree, selectors, target_type);
     if items.is_empty() {
-        let mut recognized: Vec<String> = selectors.split_list("list_page_main_containers");
-        recognized.extend(BUILTIN_MAIN_CONTAINERS.iter().map(|s| (*s).to_owned()));
-        recognized.extend(EMPTY_LIST_STATE_SELECTORS.iter().map(|s| (*s).to_owned()));
-        recognized.extend(
-            [
-                "div.profileVids",
-                "#profileContent",
-                "img#getAvatar",
-                "[data-subscribe-url]",
-            ]
-            .iter()
-            .map(|s| (*s).to_owned()),
-        );
-        if select_one(tree, &recognized).is_none() {
-            return ParsedListPage {
-                items: None,
-                avatar_url: String::new(),
-                display_name: String::new(),
-                subscribe_action: None,
-                pagination: None,
-            };
+        match classify_empty_list_page(tree, selectors) {
+            EmptyListVerdict::ExplicitEmpty => {}
+            EmptyListVerdict::Incomplete(reason) => {
+                return empty_parsed_list_page(Some(reason));
+            }
+            EmptyListVerdict::Unrecognized => {
+                return empty_parsed_list_page(None);
+            }
         }
     }
-    let pagination = parse_pornhub_pagination(tree, html, items.len());
+    let pagination = parse_pornhub_pagination(tree, items.len(), current_page);
     ParsedListPage {
         items: Some(items),
+        parse_error: None,
         avatar_url: if want_profile {
             extract_target_avatar(html, profile_username)
         } else {
@@ -941,9 +1225,9 @@ pub async fn scan_list_pages(
     let mut any_batch_failed = false;
     let mut known_upper_bound: i64 = 0;
     let mut exact_last_page: Option<i64> = None;
-    let mut seen_pagination = false;
     let mut page1_has_next = false;
-    let mut highest_non_empty_page: i64 = 0;
+    let mut highest_valid_page: i64 = 0;
+    let mut trusted_end = false;
     let hint_pages = options.known_pages_hint.filter(|&p| p > 0);
     let mut profile_found = false;
     let mut canonical_notified = false;
@@ -955,7 +1239,9 @@ pub async fn scan_list_pages(
         .map(|value| value.trim().to_lowercase());
     let mut effective_profile_username = options.profile_username.clone();
 
+    let had_error = AtomicBool::new(false);
     let report_error = |page: i64, reason: &str| {
+        had_error.store(true, Ordering::Relaxed);
         let message = format!("[PornHub 扫描] 列表第 {page} 页: {reason}");
         ctx.emit("WARNING", &message);
         if let Some(callback) = &options.on_error {
@@ -989,16 +1275,11 @@ pub async fn scan_list_pages(
                 }
                 if next_natural_page <= safe_end {
                     ((safe_end - next_natural_page + 1) as usize).min(prefetch_size)
-                } else if seen_pagination {
-                    prefetch_size.min(2)
-                } else if let Some(hint) = hint_pages {
-                    if next_natural_page <= hint {
-                        ((hint - next_natural_page + 1) as usize).min(prefetch_size)
-                    } else {
-                        prefetch_size.min(2)
-                    }
                 } else {
-                    prefetch_size
+                    // No page-level evidence yet (or probing past the known
+                    // range): only take a small bounded window so a missing or
+                    // unparseable pager cannot cause a wide speculative fetch.
+                    prefetch_size.min(UNKNOWN_PROBE_PAGES)
                 }
             };
             let pages: Vec<i64> =
@@ -1057,6 +1338,7 @@ pub async fn scan_list_pages(
                     "INFO",
                     &format!("[PornHub 扫描] 第 {current_page} 页返回 404，已到达末页。"),
                 );
+                trusted_end = true;
                 end_reached = true;
                 break;
             }
@@ -1084,6 +1366,7 @@ pub async fn scan_list_pages(
                             response.final_url
                         ),
                     );
+                    trusted_end = true;
                     end_reached = true;
                     break;
                 }
@@ -1125,6 +1408,7 @@ pub async fn scan_list_pages(
                     ),
                 );
                 if is_natural {
+                    trusted_end = true;
                     end_reached = true;
                     break;
                 }
@@ -1178,9 +1462,13 @@ pub async fn scan_list_pages(
                 effective_profile_username.as_deref(),
                 want_profile,
                 want_subscribe,
+                current_page,
             );
             let Some(raw_items) = parsed.items else {
-                report_error(current_page, "页面结构异常或未识别");
+                report_error(
+                    current_page,
+                    parsed.parse_error.unwrap_or(PAGE_UNRECOGNIZED_REASON),
+                );
                 batch_failed = true;
                 if is_natural {
                     end_reached = true;
@@ -1212,6 +1500,7 @@ pub async fn scan_list_pages(
                     }
                 }
                 if is_natural {
+                    trusted_end = true;
                     end_reached = true;
                     break;
                 }
@@ -1223,20 +1512,25 @@ pub async fn scan_list_pages(
             let mut added_this_page = 0usize;
             let mut new_unique_on_page = 0usize;
             let total_on_page = raw_items.len() as i64;
-            if current_page > highest_non_empty_page {
-                highest_non_empty_page = current_page;
-            }
-            if let Some(pag) = parsed.pagination {
-                seen_pagination = true;
-                if current_page == 1 && pag.has_next {
-                    page1_has_next = true;
+            match parsed.pagination {
+                PaginationStatus::More {
+                    known_upper_bound: bound,
+                } => {
+                    let bound = bound.max(current_page + 1);
+                    if bound > known_upper_bound {
+                        known_upper_bound = bound;
+                    }
+                    if current_page == 1 {
+                        page1_has_next = true;
+                    }
                 }
-                if pag.max_visible_page > known_upper_bound {
-                    known_upper_bound = pag.max_visible_page;
+                PaginationStatus::End => {
+                    if is_natural {
+                        exact_last_page = Some(current_page);
+                        trusted_end = true;
+                    }
                 }
-                if is_natural && !pag.has_next {
-                    exact_last_page = Some(current_page);
-                }
+                PaginationStatus::Unknown => {}
             }
             if let Some(indices) = specific_map.get(&current_page)
                 && indices.iter().any(|index| *index >= total_on_page)
@@ -1290,6 +1584,9 @@ pub async fn scan_list_pages(
                 return collected;
             }
             collected.extend(page_videos);
+            if new_unique_on_page > 0 && current_page > highest_valid_page {
+                highest_valid_page = current_page;
+            }
             ctx.emit(
                 "INFO",
                 &format!(
@@ -1334,11 +1631,13 @@ pub async fn scan_list_pages(
     if is_natural
         && !options.catch_up
         && !any_batch_failed
+        && !had_error.load(Ordering::Relaxed)
         && !ctx.is_cancelled()
-        && highest_non_empty_page > 0
+        && trusted_end
+        && highest_valid_page > 0
         && let Some(callback) = &options.on_pages_discovered
     {
-        callback(highest_non_empty_page).await;
+        callback(highest_valid_page).await;
     }
     collected
 }

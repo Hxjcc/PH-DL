@@ -115,6 +115,54 @@ struct DeleteOutcome {
     deleted: Vec<String>,
     removed_files: i64,
     skipped: Vec<String>,
+    file_errors: Vec<String>,
+}
+
+struct PendingFileDelete {
+    viewkey: String,
+    path: PathBuf,
+    snapshot: FileSnapshot,
+}
+
+struct DeletePlan {
+    deleted: Vec<String>,
+    skipped: Vec<String>,
+    pending_files: Vec<PendingFileDelete>,
+    root: PathBuf,
+}
+
+fn remove_local_files(items: Vec<PendingFileDelete>, root: &std::path::Path) -> (i64, Vec<String>) {
+    let mut removed = 0_i64;
+    let mut errors = Vec::new();
+    for item in items {
+        let still_inside = std::fs::canonicalize(&item.path)
+            .map(|resolved| resolved.starts_with(root))
+            .unwrap_or(false);
+        if !still_inside {
+            errors.push(format!(
+                "文件已不在下载目录内，跳过删除: {}",
+                item.path.display()
+            ));
+            continue;
+        }
+        let snapshot_matches = file_snapshot(&item.path) == Some(item.snapshot);
+        if delete_verified_source(&item.path, Some(item.snapshot)) {
+            removed += 1;
+            if item.path.parent() != Some(root)
+                && let Some(parent) = item.path.parent()
+            {
+                let _ = std::fs::remove_dir(parent);
+            }
+        } else if snapshot_matches {
+            errors.push(format!("删除本地文件失败: {}", item.path.display()));
+        } else {
+            errors.push(format!(
+                "本地文件已变化或不存在，未删除: {}",
+                item.path.display()
+            ));
+        }
+    }
+    (removed, errors)
 }
 
 fn dedupe_viewkeys(viewkeys: &[String]) -> Vec<String> {
@@ -140,14 +188,15 @@ async fn delete_video_records(
             deleted: Vec::new(),
             removed_files: 0,
             skipped: Vec::new(),
+            file_errors: Vec::new(),
         });
     }
     let downloads_dir = state.env.downloads_dir();
     let keys_for_closure = keys.clone();
-    state
+    let plan = state
         .db
         .with_write_tx_opts(
-            move |conn| -> anyhow::Result<DeleteOutcome> {
+            move |conn| -> anyhow::Result<DeletePlan> {
                 let root = std::fs::canonicalize(&downloads_dir).unwrap_or(downloads_dir);
                 let blocked = video_cleanup_blocked_in(conn, &keys_for_closure, false)?;
                 let allowed: Vec<String> = keys_for_closure
@@ -221,7 +270,7 @@ async fn delete_video_records(
                     .cloned()
                     .collect();
 
-                let mut removed_files = 0_i64;
+                let mut pending_files = Vec::new();
                 if delete_local_files && !deleted.is_empty() {
                     let blocked_before_unlink =
                         video_cleanup_blocked_in(conn, &deleted, false)?;
@@ -232,20 +281,11 @@ async fn delete_video_records(
                         let Some((path, snapshot)) = candidates.get(key) else {
                             continue;
                         };
-                        let still_inside = std::fs::canonicalize(path)
-                            .map(|resolved| resolved.starts_with(&root))
-                            .unwrap_or(false);
-                        if !still_inside {
-                            continue;
-                        }
-                        if delete_verified_source(path, Some(*snapshot)) {
-                            removed_files += 1;
-                            if path.parent() != Some(root.as_path())
-                                && let Some(parent) = path.parent()
-                            {
-                                let _ = std::fs::remove_dir(parent);
-                            }
-                        }
+                        pending_files.push(PendingFileDelete {
+                            viewkey: key.clone(),
+                            path: path.clone(),
+                            snapshot: *snapshot,
+                        });
                     }
                 }
                 let skipped: Vec<String> = keys_for_closure
@@ -253,17 +293,71 @@ async fn delete_video_records(
                     .filter(|key| blocked.contains(*key))
                     .cloned()
                     .collect();
-                Ok(DeleteOutcome {
+                Ok(DeletePlan {
                     deleted,
-                    removed_files,
                     skipped,
+                    pending_files,
+                    root,
                 })
             },
             true,
             false,
         )
         .await
-        .map_err(AppError::Internal)
+        .map_err(AppError::Internal)?;
+
+    let mut outcome = DeleteOutcome {
+        deleted: plan.deleted,
+        removed_files: 0,
+        skipped: plan.skipped,
+        file_errors: Vec::new(),
+    };
+    if !delete_local_files || plan.pending_files.is_empty() {
+        return Ok(outcome);
+    }
+    let pending_keys: Vec<String> = plan
+        .pending_files
+        .iter()
+        .map(|item| item.viewkey.clone())
+        .collect();
+    // Re-check active usage after the delete has committed. The file cleanup
+    // must never run while the transaction is still open.
+    let blocked_after_commit = match state.repo.video_cleanup_blocked(&pending_keys, false).await {
+        Ok(blocked) => blocked,
+        Err(err) => {
+            outcome.file_errors.push(format!(
+                "无法复查待删除本地文件的占用状态，已跳过磁盘清理: {err}"
+            ));
+            pending_keys.into_iter().collect()
+        }
+    };
+    let removable: Vec<PendingFileDelete> = plan
+        .pending_files
+        .into_iter()
+        .filter(|item| !blocked_after_commit.contains(&item.viewkey))
+        .collect();
+    if !removable.is_empty() {
+        let root = plan.root;
+        match tokio::task::spawn_blocking(move || remove_local_files(removable, &root)).await {
+            Ok((removed, errors)) => {
+                outcome.removed_files = removed;
+                outcome.file_errors.extend(errors);
+            }
+            Err(err) => {
+                outcome
+                    .file_errors
+                    .push(format!("本地文件清理任务执行失败: {err}"));
+            }
+        }
+    }
+    for error in &outcome.file_errors {
+        state.events.emit_log(
+            "WARNING",
+            &format!("历史记录已删除，但本地文件清理未完成: {error}"),
+            None,
+        );
+    }
+    Ok(outcome)
 }
 
 fn apply_no_cache_headers(response: &mut Response) {
@@ -400,10 +494,14 @@ pub async fn delete_video_record(
     }
     state.events.broadcast("history_changed", json!({}));
     state.events.broadcast("overview_changed", json!({}));
-    Ok(Json(json!({
+    let mut body = json!({
         "deleted": true,
         "deleted_local_file": outcome.removed_files > 0,
-    })))
+    });
+    if !outcome.file_errors.is_empty() {
+        body["file_errors"] = json!(outcome.file_errors);
+    }
+    Ok(Json(body))
 }
 
 pub async fn batch_delete_video_records(
@@ -419,13 +517,17 @@ pub async fn batch_delete_video_records(
         state.events.broadcast("history_changed", json!({}));
         state.events.broadcast("overview_changed", json!({}));
     }
-    Ok(Json(json!({
+    let mut body = json!({
         "deleted_count": outcome.deleted.len(),
         "deleted_viewkeys": outcome.deleted,
         "deleted_files_count": outcome.removed_files,
         "skipped_active_count": outcome.skipped.len(),
         "skipped_viewkeys": outcome.skipped,
-    })))
+    });
+    if !outcome.file_errors.is_empty() {
+        body["file_errors"] = json!(outcome.file_errors);
+    }
+    Ok(Json(body))
 }
 
 pub async fn enrich_baseline_metadata(

@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import Input from './ui/Input.vue'
 import Select from './ui/Select.vue'
+import { MAX_PAGE_SCOPE, validatePageRange } from '../utils/formLimits'
 
 const props = withDefaults(defineProps<{ modelValue?: string; disabled?: boolean }>(), {
   modelValue: 'all',
@@ -25,12 +26,7 @@ const pages = computed(() => {
 })
 const rangeError = computed(() => {
   if (mode.value !== 'range') return ''
-  const start = startPage.value
-  const end = endPage.value
-  if (start === '' || end === '' || !Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < 1) {
-    return '起止页码必须为大于 0 的整数。'
-  }
-  return end < start ? '结束页不能小于起始页。' : ''
+  return validatePageRange(startPage.value, endPage.value).message
 })
 
 watch(() => props.modelValue, (value) => {
@@ -59,11 +55,11 @@ watch(rangeError, (value) => emit('validity-change', !value), { immediate: true 
     <div v-if="mode === 'range'" class="grid grid-cols-2 gap-3">
       <label class="block space-y-1.5">
         <span class="text-xs text-muted-foreground">起始页</span>
-        <Input v-model="startPage" type="number" :min="1" :step="1" :disabled="disabled" required />
+        <Input v-model="startPage" type="number" :min="1" :max="MAX_PAGE_SCOPE" :step="1" :disabled="disabled" required />
       </label>
       <label class="block space-y-1.5">
         <span class="text-xs text-muted-foreground">结束页</span>
-        <Input v-model="endPage" type="number" :min="Math.max(1, Number(startPage) || 1)" :step="1" :disabled="disabled" required />
+        <Input v-model="endPage" type="number" :min="1" :max="MAX_PAGE_SCOPE" :step="1" :disabled="disabled" required />
       </label>
     </div>
     <p v-if="rangeError" role="alert" class="text-[11px] text-red-500">{{ rangeError }}</p>

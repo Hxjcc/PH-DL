@@ -22,7 +22,7 @@ use tokio::sync::{Notify, Semaphore};
 use crate::config::RuntimeSettings;
 use crate::parsers::client::CancelFlag;
 pub use crate::services::file_ops::{FileSnapshot, delete_verified_source, file_snapshot};
-use crate::services::filename::is_valid_video_file;
+use crate::services::filename::{is_valid_video_file, normalize_remote_path_key};
 use crate::services::rclone_flags::{is_rclone_value_flag, parse_safe_rclone_extra_flags};
 use crate::services::subprocesses::{ProcessOptions, run_bounded_process};
 
@@ -1250,6 +1250,30 @@ pub fn build_remote_dir(
     }
 }
 
+/// Resolve the relative remote path for an upload entry, applying an optional
+/// validated custom filename while keeping the local parent directory.
+pub fn resolve_upload_remote_rel(relative: &str, custom_name: Option<&str>) -> String {
+    let custom = custom_name.map(str::trim).unwrap_or("");
+    if !custom.is_empty()
+        && !custom.contains('/')
+        && !custom.contains('\\')
+        && !custom.contains('\n')
+        && !custom.contains('\r')
+    {
+        let parent_rel = Path::new(relative)
+            .parent()
+            .map(|parent| parent.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        if parent_rel.is_empty() || parent_rel == "." {
+            custom.to_owned()
+        } else {
+            format!("{parent_rel}/{custom}")
+        }
+    } else {
+        relative.to_owned()
+    }
+}
+
 pub fn should_ignore_rclone_checksum(settings: &RuntimeSettings, effective_type: &str) -> bool {
     let mode = {
         let value = settings.rclone_checksum_mode.trim();
@@ -1432,14 +1456,103 @@ fn env_nonempty(name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-pub fn copy_budget_request(
+/// Per-file transfer and memory plan for one rclone copy/copyto command.
+///
+/// Chunked backends (PikPak, S3, SFTP, ...) run `concurrency` chunks of
+/// `chunk_bytes` per file in parallel. The plan caps that concurrency so the
+/// estimated memory of a single file fits the active upload budget, and falls
+/// back to one file transfer and one chunk when even a single chunk is larger
+/// than the whole budget.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadCopyBudgetPlan {
+    /// File transfers requested from the budget for this command.
+    pub transfers: usize,
+    /// Memory charged per granted file transfer, never above the budget.
+    pub bytes_per_file: u64,
+    /// Estimated memory per file after applying the effective concurrency.
+    pub estimated_bytes_per_file: u64,
+    /// Upload budget the plan was derived from.
+    pub budget_bytes: u64,
+    /// Effective chunk/part size for the backend; zero without a chunk model.
+    pub chunk_bytes: u64,
+    /// In-flight buffer announced to rclone (`--buffer-size`).
+    pub buffer_bytes: u64,
+    /// Chunk concurrency configured for the backend.
+    pub configured_chunk_concurrency: usize,
+    /// Chunk concurrency that fits the budget and is passed to rclone.
+    pub effective_chunk_concurrency: usize,
+    /// True when a single chunk alone is larger than the whole budget.
+    pub chunk_exceeds_budget: bool,
+    /// True when even a single chunk/file estimate cannot fit the budget.
+    pub over_budget: bool,
+    /// True when the effective chunk concurrency is below the configured one.
+    pub downgraded: bool,
+    /// rclone flag carrying the per-file chunk concurrency, if any.
+    pub concurrency_flag: Option<&'static str>,
+}
+
+impl UploadCopyBudgetPlan {
+    /// Log line describing an automatic downgrade or an over-budget setup.
+    /// Returns `None` when the configured concurrency already fits the budget.
+    pub fn adjustment_message(&self) -> Option<String> {
+        let flag_note = self
+            .concurrency_flag
+            .map(|flag| format!("（{flag}={}）", self.effective_chunk_concurrency))
+            .unwrap_or_default();
+        if self.over_budget {
+            return Some(format!(
+                "[上传预算] 配置超出内存预算：预算 {}，分块 {}，配置分块并发 {} → 生效 {}{}，--transfers 限制为 1；单文件估算内存 {} 仍超过预算，请降低分块大小或提高上传缓冲预算",
+                format_mib(self.budget_bytes),
+                format_mib(self.chunk_bytes),
+                self.configured_chunk_concurrency,
+                self.effective_chunk_concurrency,
+                flag_note,
+                format_mib(self.estimated_bytes_per_file),
+            ));
+        }
+        if !self.downgraded {
+            return None;
+        }
+        Some(format!(
+            "[上传预算] 分块并发自动降档：配置 {} → 生效 {}{}；预算 {}，分块 {}，缓冲 {}，按生效并发估算单文件内存 {}",
+            self.configured_chunk_concurrency,
+            self.effective_chunk_concurrency,
+            flag_note,
+            format_mib(self.budget_bytes),
+            format_mib(self.chunk_bytes),
+            format_mib(self.buffer_bytes),
+            format_mib(self.estimated_bytes_per_file),
+        ))
+    }
+}
+
+fn format_mib(bytes: u64) -> String {
+    if bytes.is_multiple_of(MIB) {
+        format!("{} MiB", bytes / MIB)
+    } else {
+        format!("{:.2} MiB", bytes as f64 / MIB as f64)
+    }
+}
+
+fn chunk_concurrency_flag(backend: &str) -> Option<&'static str> {
+    match backend {
+        "pikpak" => Some("--pikpak-upload-concurrency"),
+        "s3" => Some("--s3-upload-concurrency"),
+        "sftp" => Some("--sftp-concurrency"),
+        _ => None,
+    }
+}
+
+/// Derive the transfer request, effective per-file chunk concurrency and
+/// memory estimate for one rclone copy/copyto command under `budget_bytes`.
+pub fn plan_copy_budget(
     cmd: &[String],
     remote_type: Option<&str>,
     remote_options: &HashMap<String, String>,
     file_count: usize,
     largest_file: u64,
     budget_bytes: u64,
-) -> (usize, u64) {
+) -> UploadCopyBudgetPlan {
     let mut flags: HashMap<String, String> = HashMap::new();
     let mut index = 4usize;
     while index < cmd.len() {
@@ -1467,7 +1580,7 @@ pub fn copy_budget_request(
             .unwrap_or("8Mi"),
         8 * 1024 * 1024,
     );
-    let backend = remote_type.unwrap_or("").to_lowercase();
+    let backend = remote_type.unwrap_or("").trim().to_lowercase();
     let Some(default_size) = CHUNK_SIZE_DEFAULTS
         .iter()
         .find(|(name, _)| *name == backend)
@@ -1478,7 +1591,21 @@ pub fn copy_budget_request(
         } else {
             budget_bytes.max(UPLOAD_BUFFER_BUDGET)
         };
-        return (transfers, weight);
+        let charged = weight.min(budget_bytes.max(1));
+        return UploadCopyBudgetPlan {
+            transfers,
+            bytes_per_file: charged,
+            estimated_bytes_per_file: charged,
+            budget_bytes,
+            chunk_bytes: 0,
+            buffer_bytes,
+            configured_chunk_concurrency: 1,
+            effective_chunk_concurrency: 1,
+            chunk_exceeds_budget: false,
+            over_budget: false,
+            downgraded: false,
+            concurrency_flag: None,
+        };
     };
     let remote = cmd
         .get(3)
@@ -1544,18 +1671,54 @@ pub fn copy_budget_request(
             chunk_bytes = chunk_bytes.max(rounded.min(u64::MAX as u128) as u64);
         }
     }
-    if backend == "s3" {
-        let streams = flags
-            .get("--multi-thread-streams")
-            .cloned()
-            .or_else(|| env_nonempty("RCLONE_MULTI_THREAD_STREAMS"))
-            .unwrap_or_else(|| "1".to_owned());
-        concurrency = concurrency.max(positive_int(&streams, 1) as i64);
+    let configured_chunk_concurrency = concurrency.max(1) as usize;
+    let mut effective_chunk_concurrency = match budget_bytes.checked_div(chunk_bytes) {
+        Some(per_budget) => per_budget.max(1).min(configured_chunk_concurrency as u64) as usize,
+        None => configured_chunk_concurrency,
+    };
+    let mut estimated_bytes_per_file =
+        buffer_bytes.max(chunk_bytes.saturating_mul(effective_chunk_concurrency as u64));
+    let over_budget = estimated_bytes_per_file > budget_bytes;
+    if over_budget {
+        effective_chunk_concurrency = 1;
+        estimated_bytes_per_file = buffer_bytes.max(chunk_bytes);
     }
-    (
+    let transfers = if over_budget { 1 } else { transfers };
+    UploadCopyBudgetPlan {
         transfers,
-        buffer_bytes.max(chunk_bytes.saturating_mul(concurrency.max(1) as u64)),
-    )
+        bytes_per_file: estimated_bytes_per_file.min(budget_bytes.max(1)),
+        estimated_bytes_per_file,
+        budget_bytes,
+        chunk_bytes,
+        buffer_bytes,
+        configured_chunk_concurrency,
+        effective_chunk_concurrency,
+        chunk_exceeds_budget: chunk_bytes > budget_bytes,
+        over_budget,
+        downgraded: effective_chunk_concurrency < configured_chunk_concurrency,
+        concurrency_flag: chunk_concurrency_flag(&backend),
+    }
+}
+
+/// `(transfers, bytes_per_file)` view of [`plan_copy_budget`] used by callers
+/// that only need the budget reservation request.
+pub fn copy_budget_request(
+    cmd: &[String],
+    remote_type: Option<&str>,
+    remote_options: &HashMap<String, String>,
+    file_count: usize,
+    largest_file: u64,
+    budget_bytes: u64,
+) -> (usize, u64) {
+    let plan = plan_copy_budget(
+        cmd,
+        remote_type,
+        remote_options,
+        file_count,
+        largest_file,
+        budget_bytes,
+    );
+    (plan.transfers, plan.bytes_per_file)
 }
 
 pub fn can_trust_rclone_inline_verify(
@@ -3024,7 +3187,7 @@ async fn run_copy(
     let mut guard: Option<UploadBudgetGuard> = None;
     let mut cmd = cmd;
     if let Some(budget) = budget {
-        let requested_bytes = copy_budget_request(
+        let plan = plan_copy_budget(
             &cmd,
             remote_type,
             remote_options,
@@ -3036,6 +3199,21 @@ async fn run_copy(
                 .unwrap_or(0),
             budget.max_bytes(),
         );
+        if let Some(message) = plan.adjustment_message() {
+            if plan.over_budget {
+                tracing::warn!("{message}");
+            } else {
+                tracing::info!("{message}");
+            }
+        }
+        // rclone keeps the last value of a repeated flag, so append the
+        // budget-capped concurrency after any configured or extra-flag value.
+        if (plan.downgraded || plan.over_budget)
+            && let Some(flag) = plan.concurrency_flag
+        {
+            cmd.push(format!("{flag}={}", plan.effective_chunk_concurrency));
+        }
+        let requested_bytes = (plan.transfers, plan.bytes_per_file);
         let waited_clone = waited_for_budget.clone();
         let progress_clone = on_progress.clone();
         let subset_for_wait: Vec<(String, u64)> = subset
@@ -3463,26 +3641,8 @@ pub async fn upload_file_batch(
             .remote_names_by_viewkey
             .as_ref()
             .and_then(|map| map.get(vk))
-            .map(|name| name.trim().to_owned())
-            .unwrap_or_default();
-        let remote_rel = if !custom_name.is_empty()
-            && !custom_name.contains('/')
-            && !custom_name.contains('\\')
-            && !custom_name.contains('\n')
-            && !custom_name.contains('\r')
-        {
-            let parent_rel = Path::new(&relative)
-                .parent()
-                .map(|parent| parent.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_default();
-            if parent_rel.is_empty() || parent_rel == "." {
-                custom_name
-            } else {
-                format!("{parent_rel}/{custom_name}")
-            }
-        } else {
-            relative.clone()
-        };
+            .map(String::as_str);
+        let remote_rel = resolve_upload_remote_rel(&relative, custom_name);
         entries.push(UploadEntry {
             viewkey: vk.clone(),
             path: path.clone(),
@@ -3494,6 +3654,39 @@ pub async fn upload_file_batch(
     if entries.is_empty() {
         result.error = "没有可上传且完整的本地文件".to_owned();
         return result;
+    }
+    let mut paths_by_key: HashMap<String, Vec<String>> = HashMap::new();
+    for entry in &entries {
+        paths_by_key
+            .entry(normalize_remote_path_key(&entry.remote_rel))
+            .or_default()
+            .push(entry.viewkey.clone());
+    }
+    let mut conflict_keys: HashSet<String> = HashSet::new();
+    let mut conflict_paths: Vec<String> = Vec::new();
+    for (path_key, viewkeys) in &paths_by_key {
+        let distinct: HashSet<&str> = viewkeys.iter().map(String::as_str).collect();
+        if distinct.len() > 1 {
+            conflict_paths.push(path_key.clone());
+            conflict_keys.extend(viewkeys.iter().cloned());
+        }
+    }
+    if !conflict_keys.is_empty() {
+        conflict_paths.sort();
+        let keys: Vec<String> = entries
+            .iter()
+            .filter(|entry| conflict_keys.contains(&entry.viewkey))
+            .map(|entry| entry.viewkey.clone())
+            .collect();
+        result.failed_viewkeys.extend(keys);
+        result.error = format!(
+            "远端路径冲突: 不同视频映射到同一路径（{}），已拒绝覆盖并保留本地文件",
+            conflict_paths.join(", ")
+        );
+        entries.retain(|entry| !conflict_keys.contains(&entry.viewkey));
+        if entries.is_empty() {
+            return result;
+        }
     }
     let rclone = {
         let value = settings.rclone_bin.trim();
