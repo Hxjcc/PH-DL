@@ -1722,6 +1722,25 @@ impl TaskHttpContext {
                 }
                 result = self.send_raw(raw_request, use_http1_fallback) => result,
             };
+            if let Ok(ref resp) = result
+                && (resp.status_code == 403 || resp.status_code == 429)
+            {
+                // Apply rate-limit backoff and a provisional cooldown *before*
+                // dropping the semaphore permit so queued requests waking on
+                // permit release cannot burst ahead of `extend_cooldown`.
+                self.record_rate_limit_pacing();
+                if self.max_retries > 0 && self.retry_delay_base > 0.0 {
+                    let provisional =
+                        Instant::now() + Duration::from_secs_f64(self.retry_delay_base.min(0.25));
+                    let mut pacing = self.pacing.lock().unwrap_or_else(|e| e.into_inner());
+                    if pacing
+                        .cooldown_until
+                        .is_none_or(|current| provisional > current)
+                    {
+                        pacing.cooldown_until = Some(provisional);
+                    }
+                }
+            }
             drop(permit);
             let response = match result {
                 Err(SiteHttpError::PageTooLarge) => {
@@ -1996,9 +2015,6 @@ impl TaskHttpContext {
             }
 
             let status_code = raw.status_code;
-            if status_code == 403 || status_code == 429 {
-                self.record_rate_limit_pacing();
-            }
             if verb == "GET"
                 && (status_code == 403 || status_code == 429 || (500..600).contains(&status_code))
                 && retries_left > 0

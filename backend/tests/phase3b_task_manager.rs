@@ -5813,16 +5813,15 @@ async fn update_check_emits_live_target_progress_before_all_targets_finish() {
             .unwrap();
     }
 
-    let release_slow = Arc::new(tokio::sync::Notify::new());
-    let release_slow_c = release_slow.clone();
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
 
     state.set_parser_transport(Some(Arc::new(move |req| {
-        let release_slow = release_slow_c.clone();
+        let mut release_rx = release_rx.clone();
         Box::pin(async move {
             let url = url::Url::parse(&req.url).unwrap();
             let path = url.path();
             if path.contains("/model/slow_two/videos") {
-                release_slow.notified().await;
+                let _ = release_rx.wait_for(|&released| released).await;
                 let html = format!(
                     r#"<div class="showingInfo">Showing 1-1 of 1</div>{}"#,
                     ph_list_html("slow_two", &[("vkSlow2", "Slow Video")])
@@ -5892,7 +5891,7 @@ async fn update_check_emits_live_target_progress_before_all_targets_finish() {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    release_slow.notify_waiters();
+    let _ = release_tx.send(true);
     assert!(
         saw_live_progress,
         "scan_status must advance to scanned=1/2 and found_new=1 while remaining targets are still scanning: {:?}",
@@ -5988,8 +5987,8 @@ async fn baseline_scope_dedup_expands_queued_and_queues_wider_after_running() {
         .unwrap();
 
     let three_page_transport = |hold_running: Option<(
-        Arc<tokio::sync::Notify>,
-        Arc<tokio::sync::Notify>,
+        Arc<tokio::sync::Semaphore>,
+        Arc<tokio::sync::Semaphore>,
     )>|
      -> TaskTransportFn {
         Arc::new(move |req: RawHttpRequest| {
@@ -6012,8 +6011,10 @@ async fn baseline_scope_dedup_expands_queued_and_queues_wider_after_running() {
                 if page == 1
                     && let Some((entered, release)) = hold
                 {
-                    entered.notify_waiters();
-                    release.notified().await;
+                    entered.add_permits(1);
+                    if let Ok(permit) = release.acquire().await {
+                        permit.forget();
+                    }
                 }
                 let (vkey, next_li) = match page {
                     1 => (
@@ -6094,8 +6095,8 @@ async fn baseline_scope_dedup_expands_queued_and_queues_wider_after_running() {
 
     // Case B: narrower pages="1" is already running -> wider pages="all" queues a
     // follow-up job and baseline_pending stays true until the wider job finishes.
-    let entered = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Notify::new());
+    let entered = Arc::new(tokio::sync::Semaphore::new(0));
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
     state.set_parser_transport(Some(three_page_transport(Some((
         entered.clone(),
         release.clone(),
@@ -6108,9 +6109,11 @@ async fn baseline_scope_dedup_expands_queued_and_queues_wider_after_running() {
         .unwrap();
     let target_b_id = target_b["id"].as_i64().unwrap();
     let job_b1_id = job_b1.as_ref().unwrap()["id"].as_i64().unwrap();
-    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+    tokio::time::timeout(Duration::from_secs(5), entered.acquire())
         .await
-        .expect("job_b1 started");
+        .expect("job_b1 started")
+        .unwrap()
+        .forget();
 
     let (_, job_b2) = state
         .tasks
@@ -6124,13 +6127,16 @@ async fn baseline_scope_dedup_expands_queued_and_queues_wider_after_running() {
         .unwrap();
     assert_ne!(job_b1_id, job_b2_id);
 
-    release.notify_waiters();
+    release.add_permits(1);
     let done_b1 = wait_job_finished(&state.repo, job_b1_id, Duration::from_secs(10)).await;
     assert_eq!(done_b1["status"], json!("completed"));
-    // Release job_b2's page 1 barrier as well.
-    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+    // Wait for job_b2 to reach page 1 (Semaphore permit cannot be lost even if
+    // job_b2 started before wait_job_finished returned).
+    tokio::time::timeout(Duration::from_secs(5), entered.acquire())
         .await
-        .expect("job_b2 started");
+        .expect("job_b2 started")
+        .unwrap()
+        .forget();
     // While job_b2 is still running, baseline_pending must NOT have been cleared by job_b1.
     let mid_b = state.repo.get_target(target_b_id).await.unwrap().unwrap();
     assert_eq!(
@@ -6138,7 +6144,7 @@ async fn baseline_scope_dedup_expands_queued_and_queues_wider_after_running() {
         json!(true),
         "narrower baseline finishing must not clear baseline_pending while wider baseline is active"
     );
-    release.notify_waiters();
+    release.add_permits(1);
     let done_b2 = wait_job_finished(&state.repo, job_b2_id, Duration::from_secs(10)).await;
     assert_eq!(done_b2["status"], json!("completed"));
     let final_b = state.repo.get_target(target_b_id).await.unwrap().unwrap();

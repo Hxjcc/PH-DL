@@ -2255,7 +2255,9 @@ async fn avatar_cache_late_fetch_never_publishes_after_delete_or_version_change(
         let jpg = jpg_for_fetcher.clone();
         Box::pin(async move {
             entered.add_permits(1);
-            let _ = release.acquire().await;
+            if let Ok(permit) = release.acquire().await {
+                permit.forget();
+            }
             Some(jpg)
         })
     });
@@ -2294,7 +2296,7 @@ async fn avatar_cache_late_fetch_never_publishes_after_delete_or_version_change(
         .await
         .expect("avatar fetch should start")
         .expect("entered permit");
-    drop(entered_permit);
+    entered_permit.forget();
     let deleted = delete(
         &client,
         &format!("{base}/api/targets/{target_id}"),
@@ -2338,7 +2340,7 @@ async fn avatar_cache_late_fetch_never_publishes_after_delete_or_version_change(
         .await
         .expect("second avatar fetch should start")
         .expect("entered permit");
-    drop(entered_permit);
+    entered_permit.forget();
     let updated = state
         .repo
         .upsert_target(
