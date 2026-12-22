@@ -628,6 +628,9 @@ pub async fn scan_xhamster_list_pages(
     let skip_set: BTreeSet<String> = options.skip_vkeys.clone().unwrap_or_default();
     let mut pages_scanned = 0usize;
     let mut end_reached = false;
+    let mut any_batch_failed = false;
+    let mut highest_non_empty_page: i64 = 0;
+    let hint_pages = options.known_pages_hint.filter(|&p| p > 0);
     let mut profile_found = false;
     let mut canonical_notified = false;
     let mut subscribe_notified = false;
@@ -664,15 +667,20 @@ pub async fn scan_xhamster_list_pages(
             if known_max_pages.is_some_and(|max| next_natural_page > max) {
                 break;
             }
-            let mut batch_size = if options.catch_up && next_natural_page == 1 {
+            let batch_size = if next_natural_page == 1 {
                 1
+            } else if let Some(max) = known_max_pages {
+                let remaining_pages = (max - next_natural_page + 1).max(1);
+                (prefetch_size as i64).min(remaining_pages).max(1) as usize
+            } else if let Some(hint) = hint_pages {
+                if next_natural_page <= hint {
+                    ((hint - next_natural_page + 1) as usize).min(prefetch_size)
+                } else {
+                    prefetch_size.min(2)
+                }
             } else {
                 prefetch_size
             };
-            if let Some(max) = known_max_pages {
-                let remaining_pages = (max - next_natural_page + 1).max(1);
-                batch_size = (batch_size as i64).min(remaining_pages).max(1) as usize;
-            }
             let pages: Vec<i64> =
                 (next_natural_page..next_natural_page + batch_size as i64).collect();
             next_natural_page += pages.len() as i64;
@@ -945,6 +953,9 @@ pub async fn scan_xhamster_list_pages(
                 continue;
             }
             consecutive_locked_only_pages = 0;
+            if current_page > highest_non_empty_page {
+                highest_non_empty_page = current_page;
+            }
             let mut added_this_page = 0usize;
             let mut new_unique_on_page = 0usize;
             let total_on_page = selection
@@ -1046,8 +1057,27 @@ pub async fn scan_xhamster_list_pages(
                 break;
             }
         }
+        if batch_failed {
+            any_batch_failed = true;
+        }
         if is_natural && batch_failed {
             break;
+        }
+    }
+
+    if is_natural
+        && !is_shorts_list
+        && !options.catch_up
+        && !any_batch_failed
+        && any_page_succeeded
+        && !ctx.is_cancelled()
+        && let Some(callback) = &options.on_pages_discovered
+    {
+        let discovered = known_max_pages
+            .unwrap_or(highest_non_empty_page)
+            .max(highest_non_empty_page);
+        if discovered > 0 {
+            callback(discovered).await;
         }
     }
 
@@ -1092,6 +1122,8 @@ pub async fn scan_xhamster_list_pages(
             sub_options.on_subscribe_action = None;
             sub_options.on_page_progress =
                 make_sub_progress(&reported_pages, collected.len() as i64);
+            sub_options.on_pages_discovered = None;
+            sub_options.known_pages_hint = None;
             sub_options.include_bound_user = false;
             sub_options.include_shorts = include_shorts;
             sub_options.already_seen_vkeys = Some(union_seen(&seen_all_vkeys, &external_seen));
@@ -1151,6 +1183,8 @@ pub async fn scan_xhamster_list_pages(
             sub_options.on_subscribe_action = None;
             sub_options.on_page_progress =
                 make_sub_progress(&reported_pages, collected.len() as i64);
+            sub_options.on_pages_discovered = None;
+            sub_options.known_pages_hint = None;
             sub_options.include_bound_user = false;
             sub_options.include_shorts = include_shorts
                 && discovered_shorts_url.is_none()
@@ -1193,6 +1227,8 @@ pub async fn scan_xhamster_list_pages(
             sub_options.on_subscribe_action = None;
             sub_options.on_page_progress =
                 make_sub_progress(&reported_pages, collected.len() as i64);
+            sub_options.on_pages_discovered = None;
+            sub_options.known_pages_hint = None;
             sub_options.include_bound_user = false;
             sub_options.include_shorts = false;
             sub_options.already_seen_vkeys = Some(union_seen(&seen_all_vkeys, &external_seen));

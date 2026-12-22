@@ -680,7 +680,7 @@ impl RuntimeSettings {
             "max_concurrent_list_pages",
             max_concurrent_list_pages,
             1,
-            Some(10)
+            Some(20)
         );
         int_field!("download_attempts", download_attempts, 1, Some(10));
         int_field!("min_file_size_bytes", min_file_size_bytes, 1, None::<i64>);
@@ -746,7 +746,7 @@ impl RuntimeSettings {
             "update_target_concurrency",
             update_target_concurrency,
             1,
-            Some(6)
+            Some(16)
         );
         literal_field!("update_scan_mode", update_scan_mode, ["catch_up", "full"]);
         bool_field!("notify_if_no_updates", notify_if_no_updates);

@@ -968,6 +968,21 @@ impl Repository {
         Ok(())
     }
 
+    pub async fn update_target_known_pages(
+        &self,
+        target_id: i64,
+        known_pages: i64,
+    ) -> anyhow::Result<()> {
+        let clamped = known_pages.max(0);
+        self.db
+            .execute(
+                "UPDATE targets SET known_pages=? WHERE id=?",
+                (clamped, target_id),
+            )
+            .await?;
+        Ok(())
+    }
+
     pub async fn delete_target(&self, target_id: i64) -> anyhow::Result<bool> {
         let rowcount = self
             .db

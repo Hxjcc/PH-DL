@@ -1002,6 +1002,10 @@ impl CookieStore {
     }
 }
 
+const ADAPTIVE_PACING_BASE_SECS: f64 = 0.04;
+const ADAPTIVE_PACING_MAX_SECS: f64 = 0.60;
+const ADAPTIVE_PACING_HEALTHY_STEP: usize = 20;
+
 #[derive(Debug, Default)]
 struct PacingState {
     next_dispatch_at: Option<Instant>,
@@ -1009,6 +1013,8 @@ struct PacingState {
     consecutive_403: usize,
     consecutive_conn_errors: usize,
     pow_ready_at: Option<Instant>,
+    current_interval: f64,
+    healthy_streak: usize,
 }
 
 enum TaskTransport {
@@ -1046,6 +1052,7 @@ pub struct TaskHttpContext {
     retry_delay_base: f64,
     retry_delay_max: f64,
     min_request_interval: f64,
+    adaptive_pacing: bool,
     allow_url: Option<TaskAllowCallback>,
     allow_cookie_url: Option<CookieOriginMatcher>,
     cancel: CancelFlag,
@@ -1076,13 +1083,13 @@ impl TaskHttpContext {
         let max_retries = config.max_retries;
         let retry_delay_base = config.retry_delay_base;
         let retry_delay_max = config.retry_delay_max;
-        let min_request_interval = match config.min_request_interval {
-            Some(value) => value.max(0.0),
+        let (min_request_interval, adaptive_pacing) = match config.min_request_interval {
+            Some(value) => (value.max(0.0), false),
             None => {
                 if retry_delay_base > 0.0 && concurrency > 1 {
-                    0.15
+                    (ADAPTIVE_PACING_BASE_SECS, true)
                 } else {
-                    0.0
+                    (0.0, false)
                 }
             }
         };
@@ -1098,7 +1105,7 @@ impl TaskHttpContext {
         let transport = if let Some(transport) = config.transport {
             TaskTransport::Custom(transport)
         } else {
-            let pool_size = concurrency.saturating_add(2).clamp(4, 16);
+            let pool_size = concurrency.saturating_add(2).clamp(4, 32);
             let profile = choose_chrome_profile();
             let force_http1 = site_forces_http1(site.as_deref());
             let primary = build_wreq_client(
@@ -1143,13 +1150,17 @@ impl TaskHttpContext {
             retry_delay_base,
             retry_delay_max,
             min_request_interval,
+            adaptive_pacing,
             allow_url,
             allow_cookie_url,
             cancel: config.cancel.unwrap_or_default(),
             on_log: config.on_log,
             transport,
             challenge_lock: tokio::sync::Mutex::new(()),
-            pacing: Mutex::new(PacingState::default()),
+            pacing: Mutex::new(PacingState {
+                current_interval: min_request_interval,
+                ..PacingState::default()
+            }),
             challenge_generation: AtomicUsize::new(0),
             challenge_solve_count: AtomicUsize::new(0),
             challenge_reuse_count: AtomicUsize::new(0),
@@ -1357,6 +1368,28 @@ impl TaskHttpContext {
         }
     }
 
+    pub fn current_pacing_interval(&self) -> f64 {
+        if !self.adaptive_pacing {
+            return self.min_request_interval;
+        }
+        self.pacing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .current_interval
+    }
+
+    fn record_rate_limit_pacing(&self) {
+        if !self.adaptive_pacing {
+            return;
+        }
+        let mut pacing = self.pacing.lock().unwrap_or_else(|e| e.into_inner());
+        pacing.healthy_streak = 0;
+        let next = (pacing.current_interval * 2.0)
+            .max(self.min_request_interval)
+            .min(ADAPTIVE_PACING_MAX_SECS);
+        pacing.current_interval = next;
+    }
+
     async fn wait_for_pacing_and_cooldown(&self) -> bool {
         loop {
             if self.is_cancelled() {
@@ -1387,7 +1420,7 @@ impl TaskHttpContext {
                 }
                 continue;
             }
-            if self.min_request_interval <= 0.0 {
+            if !self.adaptive_pacing && self.min_request_interval <= 0.0 {
                 return true;
             }
             let wait = {
@@ -1398,12 +1431,20 @@ impl TaskHttpContext {
                 {
                     continue;
                 }
+                let interval = if self.adaptive_pacing {
+                    pacing.current_interval
+                } else {
+                    self.min_request_interval
+                };
+                if interval <= 0.0 {
+                    return true;
+                }
                 match pacing.next_dispatch_at {
                     Some(next) if next > now => next.saturating_duration_since(now),
                     _ => {
                         let jitter = rand::thread_rng().gen_range(0.75..1.25);
                         pacing.next_dispatch_at =
-                            Some(now + Duration::from_secs_f64(self.min_request_interval * jitter));
+                            Some(now + Duration::from_secs_f64(interval * jitter));
                         return true;
                     }
                 }
@@ -1469,6 +1510,14 @@ impl TaskHttpContext {
         let mut pacing = self.pacing.lock().unwrap_or_else(|e| e.into_inner());
         pacing.consecutive_403 = 0;
         pacing.consecutive_conn_errors = 0;
+        if self.adaptive_pacing && pacing.current_interval > self.min_request_interval {
+            pacing.healthy_streak += 1;
+            if pacing.healthy_streak >= ADAPTIVE_PACING_HEALTHY_STEP {
+                pacing.healthy_streak = 0;
+                pacing.current_interval =
+                    (pacing.current_interval * 0.85).max(self.min_request_interval);
+            }
+        }
     }
 
     fn pow_ready_remaining(&self) -> Duration {
@@ -1923,6 +1972,9 @@ impl TaskHttpContext {
             }
 
             let status_code = raw.status_code;
+            if status_code == 403 || status_code == 429 {
+                self.record_rate_limit_pacing();
+            }
             if verb == "GET"
                 && (status_code == 403 || status_code == 429 || (500..600).contains(&status_code))
                 && retries_left > 0

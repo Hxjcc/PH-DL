@@ -1224,8 +1224,13 @@ async function handleTestNotify() {
             <Input v-model="form.max_concurrent_video_details" type="number" :min="1" :max="40" />
           </div>
           <div class="space-y-1.5">
-            <label class="text-xs font-medium text-foreground">列表页预取并发数</label>
-            <Input v-model="form.max_concurrent_list_pages" type="number" :min="1" :max="10" />
+            <label
+              class="text-xs font-medium text-foreground"
+              title="按分页信息与历史页数精准并发扫描列表页（不会盲打无效页），全量扫描建议 8~16"
+            >
+              列表页预取并发数
+            </label>
+            <Input v-model="form.max_concurrent_list_pages" type="number" :min="1" :max="20" />
           </div>
           <div class="space-y-1.5">
             <label class="text-xs font-medium text-foreground">默认偏好画质（留空最高）</label>
@@ -1538,11 +1543,11 @@ async function handleTestNotify() {
             <div class="space-y-1.5">
               <label
                 class="text-xs font-medium text-foreground"
-                title="全量追更与仅检查更新时同时扫描的博主数，建议 1~3，过大易触发 403 限流"
+                title="全量追更与仅检查更新时同时扫描的目标数（多站点自动交错并行，触发 403/429 会自适应降速），建议 4~12"
               >
-                追更扫描目标并发（建议 1~3）
+                追更扫描目标并发（建议 4~12）
               </label>
-              <Input v-model="form.update_target_concurrency" type="number" :min="1" :max="6" />
+              <Input v-model="form.update_target_concurrency" type="number" :min="1" :max="16" />
             </div>
             <div class="space-y-1.5">
               <label class="text-xs font-medium text-foreground">网络代理 URL（可选）</label>

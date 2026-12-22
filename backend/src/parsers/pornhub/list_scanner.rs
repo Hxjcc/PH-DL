@@ -47,6 +47,7 @@ pub type OnSubscribeActionCallback =
 pub type OnPageCallback =
     Arc<dyn Fn(Vec<ListedVideo>) -> BoxFuture<anyhow::Result<()>> + Send + Sync>;
 pub type OnPageProgressCallback = Arc<dyn Fn(i64, i64, i64) + Send + Sync>;
+pub type OnPagesDiscoveredCallback = Arc<dyn Fn(i64) -> BoxFuture<()> + Send + Sync>;
 pub type OnErrorCallback = Arc<dyn Fn(String) + Send + Sync>;
 pub type LookupSkippedCallback =
     Arc<dyn Fn(Vec<String>) -> BoxFuture<BTreeSet<String>> + Send + Sync>;
@@ -83,6 +84,8 @@ pub struct ScanListOptions {
     pub on_subscribe_action: Option<OnSubscribeActionCallback>,
     pub on_page: Option<OnPageCallback>,
     pub on_page_progress: Option<OnPageProgressCallback>,
+    pub on_pages_discovered: Option<OnPagesDiscoveredCallback>,
+    pub known_pages_hint: Option<i64>,
     pub on_error: Option<OnErrorCallback>,
     pub include_bound_user: bool,
     pub include_shorts: bool,
@@ -109,6 +112,8 @@ impl Default for ScanListOptions {
             on_subscribe_action: None,
             on_page: None,
             on_page_progress: None,
+            on_pages_discovered: None,
+            known_pages_hint: None,
             on_error: None,
             include_bound_user: true,
             include_shorts: true,
@@ -699,11 +704,108 @@ pub fn extract_target_avatar(html: &str, username: Option<&str>) -> String {
     String::new()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PhPagination {
+    has_next: bool,
+    max_visible_page: i64,
+}
+
+fn parse_pornhub_pagination(
+    tree: ElementRef<'_>,
+    html: &str,
+    items_len: usize,
+) -> Option<PhPagination> {
+    let pag_sel = parse_selector("div.pagination3, .pagination3");
+    if let Some(pag_node) = pag_sel.as_ref().and_then(|sel| tree.select(sel).next()) {
+        let mut max_visible_page = 1_i64;
+        if let Some(num_sel) = parse_selector("li.page_number a, li.page_current") {
+            for node in pag_node.select(&num_sel) {
+                let text = element_text(node);
+                let trimmed = text.trim();
+                if !trimmed.is_empty()
+                    && trimmed.bytes().all(|b| b.is_ascii_digit())
+                    && let Ok(num) = trimmed.parse::<i64>()
+                    && num > max_visible_page
+                {
+                    max_visible_page = num;
+                }
+                if let Some(href) = node.attr("href") {
+                    let query = parse_query_map(href);
+                    if let Some(page_str) = query.get("page")
+                        && !page_str.is_empty()
+                        && page_str.bytes().all(|b| b.is_ascii_digit())
+                        && let Ok(num) = page_str.parse::<i64>()
+                        && num > max_visible_page
+                    {
+                        max_visible_page = num;
+                    }
+                }
+            }
+        }
+        let mut has_next = false;
+        if let Some(next_sel) = parse_selector("li.page_next") {
+            let link_sel = parse_selector("a");
+            for next_li in pag_node.select(&next_sel) {
+                let classes = next_li.attr("class").unwrap_or("");
+                let disabled = classes
+                    .split_whitespace()
+                    .any(|cls| cls.eq_ignore_ascii_case("disabled"));
+                if disabled {
+                    continue;
+                }
+                let href = link_sel
+                    .as_ref()
+                    .and_then(|sel| next_li.select(sel).next())
+                    .and_then(|a| a.attr("href"))
+                    .unwrap_or("")
+                    .trim();
+                if !href.is_empty() {
+                    has_next = true;
+                    let query = parse_query_map(href);
+                    if let Some(page_str) = query.get("page")
+                        && !page_str.is_empty()
+                        && page_str.bytes().all(|b| b.is_ascii_digit())
+                        && let Ok(num) = page_str.parse::<i64>()
+                        && num > max_visible_page
+                    {
+                        max_visible_page = num;
+                    }
+                    break;
+                }
+            }
+        }
+        return Some(PhPagination {
+            has_next,
+            max_visible_page,
+        });
+    }
+
+    if items_len > 0 && items_len < 32 {
+        let info_selectors: Vec<String> = [
+            "div.showingInfo",
+            ".showingInfo",
+            "div.showingCounter",
+            ".showingCounter",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        if select_one(tree, &info_selectors).is_some() || html.contains("page_params.lazyLoad") {
+            return Some(PhPagination {
+                has_next: false,
+                max_visible_page: 1,
+            });
+        }
+    }
+    None
+}
+
 struct ParsedListPage {
     items: Option<Vec<VideoCard>>,
     avatar_url: String,
     display_name: String,
     subscribe_action: Option<SubscribeAction>,
+    pagination: Option<PhPagination>,
 }
 
 fn parse_list_page(
@@ -720,6 +822,7 @@ fn parse_list_page(
             avatar_url: String::new(),
             display_name: String::new(),
             subscribe_action: None,
+            pagination: None,
         };
     }
     let document = parse_document(html);
@@ -745,9 +848,11 @@ fn parse_list_page(
                 avatar_url: String::new(),
                 display_name: String::new(),
                 subscribe_action: None,
+                pagination: None,
             };
         }
     }
+    let pagination = parse_pornhub_pagination(tree, html, items.len());
     ParsedListPage {
         items: Some(items),
         avatar_url: if want_profile {
@@ -765,6 +870,7 @@ fn parse_list_page(
         } else {
             None
         },
+        pagination,
     }
 }
 
@@ -832,6 +938,13 @@ pub async fn scan_list_pages(
     let skip_set: BTreeSet<String> = options.skip_vkeys.clone().unwrap_or_default();
     let mut pages_scanned: usize = 0;
     let mut end_reached = false;
+    let mut any_batch_failed = false;
+    let mut known_upper_bound: i64 = 0;
+    let mut exact_last_page: Option<i64> = None;
+    let mut seen_pagination = false;
+    let mut page1_has_next = false;
+    let mut highest_non_empty_page: i64 = 0;
+    let hint_pages = options.known_pages_hint.filter(|&p| p > 0);
     let mut profile_found = false;
     let mut canonical_notified = false;
     let mut subscribe_notified = false;
@@ -858,10 +971,35 @@ pub async fn scan_list_pages(
             let take = prefetch_size.min(explicit_remaining.len());
             explicit_remaining.drain(..take).collect()
         } else {
-            let batch_size = if options.catch_up && next_natural_page == 1 {
+            if exact_last_page.is_some_and(|last| next_natural_page > last) {
+                break;
+            }
+            let batch_size = if next_natural_page == 1 {
                 1
             } else {
-                prefetch_size
+                let mut safe_end = known_upper_bound;
+                if !options.catch_up
+                    && page1_has_next
+                    && let Some(hint) = hint_pages
+                {
+                    safe_end = safe_end.max(hint);
+                }
+                if let Some(last) = exact_last_page {
+                    safe_end = safe_end.min(last);
+                }
+                if next_natural_page <= safe_end {
+                    ((safe_end - next_natural_page + 1) as usize).min(prefetch_size)
+                } else if seen_pagination {
+                    prefetch_size.min(2)
+                } else if let Some(hint) = hint_pages {
+                    if next_natural_page <= hint {
+                        ((hint - next_natural_page + 1) as usize).min(prefetch_size)
+                    } else {
+                        prefetch_size.min(2)
+                    }
+                } else {
+                    prefetch_size
+                }
             };
             let pages: Vec<i64> =
                 (next_natural_page..next_natural_page + batch_size as i64).collect();
@@ -1085,6 +1223,21 @@ pub async fn scan_list_pages(
             let mut added_this_page = 0usize;
             let mut new_unique_on_page = 0usize;
             let total_on_page = raw_items.len() as i64;
+            if current_page > highest_non_empty_page {
+                highest_non_empty_page = current_page;
+            }
+            if let Some(pag) = parsed.pagination {
+                seen_pagination = true;
+                if current_page == 1 && pag.has_next {
+                    page1_has_next = true;
+                }
+                if pag.max_visible_page > known_upper_bound {
+                    known_upper_bound = pag.max_visible_page;
+                }
+                if is_natural && !pag.has_next {
+                    exact_last_page = Some(current_page);
+                }
+            }
             if let Some(indices) = specific_map.get(&current_page)
                 && indices.iter().any(|index| *index >= total_on_page)
             {
@@ -1146,6 +1299,10 @@ pub async fn scan_list_pages(
             if let Some(callback) = &options.on_page_progress {
                 callback(current_page, total_on_page, collected.len() as i64);
             }
+            if is_natural && exact_last_page.is_some_and(|last| current_page >= last) {
+                end_reached = true;
+                break;
+            }
             if is_natural && current_page > 1 && new_unique_on_page == 0 {
                 ctx.emit(
                     "INFO",
@@ -1167,9 +1324,21 @@ pub async fn scan_list_pages(
                 break;
             }
         }
+        if batch_failed {
+            any_batch_failed = true;
+        }
         if is_natural && batch_failed {
             break;
         }
+    }
+    if is_natural
+        && !options.catch_up
+        && !any_batch_failed
+        && !ctx.is_cancelled()
+        && highest_non_empty_page > 0
+        && let Some(callback) = &options.on_pages_discovered
+    {
+        callback(highest_non_empty_page).await;
     }
     collected
 }

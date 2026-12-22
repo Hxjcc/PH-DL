@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -4007,4 +4008,197 @@ async fn xhamster_resolve_target_with_profile_remembers_first_page_and_linked_cr
     );
     assert_eq!(linked.3, "Fragile Tempt");
     assert_eq!(linked.4, "https://ic-tt-nss.xhcdn.com/a/fragile.jpg");
+}
+
+#[tokio::test]
+async fn adaptive_pacing_backs_off_on_403_and_recovers_after_healthy_requests() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_c = calls.clone();
+    let transport: TaskTransportFn = Arc::new(move |req| {
+        let n = calls_c.fetch_add(1, Ordering::SeqCst);
+        let status = if n == 0 { 403 } else { 200 };
+        Box::pin(async move {
+            Ok(RawHttpResponse {
+                status_code: status,
+                text: "ok".to_owned(),
+                final_url: req.url,
+                location: None,
+                set_cookies: Vec::new(),
+            })
+        })
+    });
+    let ctx = TaskHttpContext::new(
+        TaskHttpClientConfig::default()
+            .site("pornhub")
+            .concurrency(4)
+            .max_retries(0)
+            .retry_delay_base(0.01)
+            .retry_delay_max(0.05)
+            .transport(transport),
+    )
+    .expect("ctx");
+    assert!((ctx.current_pacing_interval() - 0.04).abs() < 1e-6);
+
+    // First call hits 403 -> interval doubles to 0.08s even with max_retries = 0.
+    let res = ctx
+        .get("https://www.pornhub.com/model/a/videos")
+        .await
+        .unwrap();
+    assert_eq!(res.status_code, 403);
+    assert!((ctx.current_pacing_interval() - 0.08).abs() < 1e-6);
+
+    // 20 consecutive healthy calls -> interval decays by 0.85x toward 0.04s.
+    for i in 0..20 {
+        let ok = ctx
+            .get(&format!("https://www.pornhub.com/model/a/videos?page={i}"))
+            .await
+            .unwrap();
+        assert_eq!(ok.status_code, 200);
+    }
+    assert!(ctx.current_pacing_interval() < 0.08);
+    assert!(ctx.current_pacing_interval() >= 0.04);
+}
+
+#[tokio::test]
+async fn pornhub_pagination3_and_known_pages_hint_eliminate_waste_requests() {
+    // 1. Single-page PornHub model with showingInfo and no pagination3 stops in 1 request.
+    let fetched_single = Arc::new(Mutex::new(Vec::<String>::new()));
+    let fetched_single_c = fetched_single.clone();
+    let ctx_single = test_ctx(None, move |req| {
+        fetched_single_c.lock().unwrap().push(req.url.clone());
+        Ok(ok_for(
+            req,
+            r#"<div class="showingInfo"></div>
+            <ul id="mostRecentVideosSection" class="videos">
+              <li class="videoBox" data-video-vkey="vkOne"><a href="/view_video.php?viewkey=vkOne" title="One"></a></li>
+            </ul>"#,
+        ))
+    });
+    let discovered_single = Arc::new(Mutex::new(Vec::<i64>::new()));
+    let disc_single_c = discovered_single.clone();
+    let mut opts = ScanListOptions::default();
+    opts.page_concurrency = 16;
+    opts.delay_min = 0.0;
+    opts.delay_max = 0.0;
+    opts.on_pages_discovered = Some(Arc::new(move |pages| {
+        let out = disc_single_c.clone();
+        Box::pin(async move { out.lock().unwrap().push(pages) })
+    }));
+    let listed = scan_list_pages(
+        &ctx_single,
+        "https://www.pornhub.com/model/small/videos",
+        &SelectorSettings::default(),
+        opts,
+    )
+    .await;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(fetched_single.lock().unwrap().len(), 1);
+    assert_eq!(*discovered_single.lock().unwrap(), vec![1]);
+
+    // 2. Multi-page PornHub model (13 pages, page 1 only displays up to page 5, hint=12):
+    //    Fetches exact 13 pages with zero 404s and discovers growth to 13 pages.
+    let fetched_multi = Arc::new(Mutex::new(Vec::<i64>::new()));
+    let fetched_multi_c = fetched_multi.clone();
+    let ctx_multi = test_ctx(None, move |req| {
+        let page: i64 = url::Url::parse(&req.url)
+            .ok()
+            .and_then(|u| {
+                u.query_pairs()
+                    .find(|(k, _)| k == "page")
+                    .and_then(|(_, v)| v.parse::<i64>().ok())
+            })
+            .unwrap_or(1);
+        fetched_multi_c.lock().unwrap().push(page);
+        if page > 13 {
+            return Ok(RawHttpResponse {
+                status_code: 404,
+                text: String::new(),
+                final_url: req.url.clone(),
+                location: None,
+                set_cookies: Vec::new(),
+            });
+        }
+        let max_shown = if page == 1 { 5 } else { 13 };
+        let next_li = if page < 13 {
+            format!(
+                r#"<li class="page_next"><a href="/model/big/videos?page={}">Next</a></li>"#,
+                page + 1
+            )
+        } else {
+            r#"<li class="page_next disabled"><a href="">Next</a></li>"#.to_owned()
+        };
+        let html = format!(
+            r#"<ul id="mostRecentVideosSection" class="videos">
+              <li class="videoBox" data-video-vkey="vkP{page}"><a href="/view_video.php?viewkey=vkP{page}" title="P{page}"></a></li>
+            </ul>
+            <div class="pagination3"><ul>
+              <li class="page_current"><span>{page}</span></li>
+              <li class="page_number"><a href="/model/big/videos?page={max_shown}">{max_shown}</a></li>
+              {next_li}
+            </ul></div>"#
+        );
+        Ok(ok_for(req, html))
+    });
+    let discovered_multi = Arc::new(Mutex::new(Vec::<i64>::new()));
+    let disc_multi_c = discovered_multi.clone();
+    let mut opts_multi = ScanListOptions::default();
+    opts_multi.page_concurrency = 16;
+    opts_multi.known_pages_hint = Some(12);
+    opts_multi.delay_min = 0.0;
+    opts_multi.delay_max = 0.0;
+    opts_multi.on_pages_discovered = Some(Arc::new(move |pages| {
+        let out = disc_multi_c.clone();
+        Box::pin(async move { out.lock().unwrap().push(pages) })
+    }));
+    let listed_multi = scan_list_pages(
+        &ctx_multi,
+        "https://www.pornhub.com/model/big/videos",
+        &SelectorSettings::default(),
+        opts_multi,
+    )
+    .await;
+    assert_eq!(listed_multi.len(), 13);
+    let mut pages_hit = fetched_multi.lock().unwrap().clone();
+    assert_eq!(pages_hit.first().copied(), Some(1));
+    pages_hit.sort_unstable();
+    assert_eq!(pages_hit, (1..=13).collect::<Vec<_>>());
+    assert_eq!(*discovered_multi.lock().unwrap(), vec![13]);
+}
+
+#[tokio::test]
+async fn xhamster_full_scan_probes_page_one_first_for_zero_waste() {
+    let fetched = Arc::new(Mutex::new(Vec::<String>::new()));
+    let fetched_c = fetched.clone();
+    let ctx = test_ctx(None, move |req| {
+        fetched_c.lock().unwrap().push(req.url.clone());
+        let html = format!(
+            "<script>window.initials={};</script>",
+            json!({
+                "paginationComponent": {"lastPageNumber": 1},
+                "layoutPage": {"videoListProps": {"videoThumbProps": [
+                    {"idHashSlug": "xhSingle1", "title": "Single", "pageURL": "https://xhamster.com/videos/single-xhSingle1"}
+                ]}}
+            })
+        );
+        Ok(ok_for(req, html))
+    });
+    let discovered = Arc::new(Mutex::new(Vec::<i64>::new()));
+    let disc_c = discovered.clone();
+    let mut opts = ScanListOptions::default();
+    opts.target_type = Some("creator".to_owned());
+    opts.catch_up = false;
+    opts.page_concurrency = 16;
+    opts.delay_min = 0.0;
+    opts.delay_max = 0.0;
+    opts.include_bound_user = false;
+    opts.include_shorts = false;
+    opts.on_pages_discovered = Some(Arc::new(move |pages| {
+        let out = disc_c.clone();
+        Box::pin(async move { out.lock().unwrap().push(pages) })
+    }));
+    let listed =
+        scan_xhamster_list_pages(&ctx, "https://xhamster.com/creators/one/newest", &opts).await;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(fetched.lock().unwrap().len(), 1);
+    assert_eq!(*discovered.lock().unwrap(), vec![1]);
 }

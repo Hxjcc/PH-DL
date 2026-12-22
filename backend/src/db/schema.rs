@@ -1,4 +1,4 @@
-//! Unified SQLite database schema and versioned migrations (v20).
+//! Unified SQLite database schema and versioned migrations (v21).
 //!
 //! Ported from `backend/app/db/schema.py` with identical SQL statements.
 
@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 
 use crate::parsers::urls::is_site_url;
 
-pub const SCHEMA_VERSION: i64 = 20;
+pub const SCHEMA_VERSION: i64 = 21;
 pub const JOB_SUMMARY_URL_LIMIT: usize = 64;
 
 pub const BASELINE_METADATA_FILTER: &str = r#"
@@ -439,6 +439,10 @@ pub static MIGRATIONS: &[(i64, &[&str])] = &[
     AND (quality = '' OR (site != 'xhamster' AND file_size <= 0))
 ;"#,
         ],
+    ),
+    (
+        21,
+        &[r#"ALTER TABLE targets ADD COLUMN known_pages INTEGER NOT NULL DEFAULT 0;"#],
     ),
 ];
 

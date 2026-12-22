@@ -35,7 +35,7 @@ backend/
 │   ├── events.rs               内存事件总线（有界订阅队列、lag resync、滚动日志、NIC 上传速率监测）
 │   ├── redaction.rs            日志与错误诊断信息脱敏
 │   ├── db/
-│   │   ├── schema.rs           SQLite schema 定义与自动迁移（当前 version = 20，WAL 模式）
+│   │   ├── schema.rs           SQLite schema 定义与自动迁移（当前 version = 21，WAL 模式）
 │   │   ├── pool.rs             单写连接 + 只读连接池，避免写锁竞争
 │   │   └── repo/               settings / targets / videos / jobs 持久化仓储
 │   ├── parsers/

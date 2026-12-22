@@ -2,7 +2,7 @@
 //!
 //! Semantic port of the executor methods in `backend/app/engine/task_manager.py`.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -19,8 +19,8 @@ use crate::db::repo::{
 use crate::parsers::client::TaskHttpContext;
 use crate::parsers::pornhub::list_scanner::{
     ListedVideo, OnCanonicalTargetCallback, OnErrorCallback, OnPageCallback,
-    OnPageProgressCallback, OnProfileCallback, OnSubscribeActionCallback, ScanListOptions,
-    build_target_list_url, scan_list_pages,
+    OnPageProgressCallback, OnPagesDiscoveredCallback, OnProfileCallback,
+    OnSubscribeActionCallback, ScanListOptions, build_target_list_url, scan_list_pages,
 };
 use crate::parsers::pornhub::target::{SubscribeAction, resolve_target_type};
 use crate::parsers::pornhub::video::{
@@ -1436,10 +1436,10 @@ impl TaskManager {
     ) -> anyhow::Result<()> {
         let cancel = ctx.cancel_flag();
         let xh_ctx = self.current_xh_ctx();
-        let targets = match preloaded_targets {
+        let targets = interleave_targets_by_site(match preloaded_targets {
             Some(list) => list,
             None => self.update_check_targets(params).await?,
-        };
+        });
         let auto_upload = auto_download && effective_auto_upload(params, settings);
         let rescan = params.get("resume_mode").and_then(Value::as_str) == Some("rescan");
         let full_scan = settings.update_scan_mode == "full";
@@ -1468,7 +1468,7 @@ impl TaskManager {
             return Ok(());
         }
 
-        let target_concurrency = settings.update_target_concurrency.clamp(1, 8) as usize;
+        let target_concurrency = settings.update_target_concurrency.clamp(1, 16) as usize;
         let total_targets = targets.len();
         let completed_targets = Arc::new(Mutex::new(0usize));
         let target_error_count = Arc::new(Mutex::new(0usize));
@@ -1728,6 +1728,17 @@ impl TaskManager {
                     }) as Pin<Box<dyn Future<Output = BTreeSet<String>> + Send>>
                 });
 
+                let known_pages_hint = Some(json_i64(&target, "known_pages")).filter(|&p| p > 0);
+                let on_pages_discovered: OnPagesDiscoveredCallback = {
+                    let repo = mgr.repo().clone();
+                    Arc::new(move |pages: i64| {
+                        let repo = repo.clone();
+                        Box::pin(async move {
+                            let _ = repo.update_target_known_pages(tid, pages).await;
+                        })
+                    })
+                };
+
                 let scan_opts = ScanListOptions {
                     target_type: Some(orig_utype.clone()),
                     catch_up,
@@ -1739,6 +1750,8 @@ impl TaskManager {
                     profile_username: (!is_self_col).then_some(orig_uname.clone()),
                     on_profile: Some(on_profile),
                     on_canonical_target: on_canonical,
+                    on_pages_discovered: Some(on_pages_discovered),
+                    known_pages_hint,
                     on_error: Some(on_error),
                     include_bound_user: true,
                     include_shorts: true,
@@ -2358,6 +2371,17 @@ impl TaskManager {
             })
         };
 
+        let known_pages_hint = Some(json_i64(&target, "known_pages")).filter(|&p| p > 0);
+        let on_pages_discovered: OnPagesDiscoveredCallback = {
+            let repo = self.repo().clone();
+            Arc::new(move |pages: i64| {
+                let repo = repo.clone();
+                Box::pin(async move {
+                    let _ = repo.update_target_known_pages(target_id, pages).await;
+                })
+            })
+        };
+
         let scan_opts = ScanListOptions {
             target_type: Some(utype.clone()),
             pages_spec: (!pages_spec.is_empty()).then_some(pages_spec),
@@ -2370,6 +2394,8 @@ impl TaskManager {
             on_profile: Some(on_profile),
             on_page: Some(on_page),
             on_page_progress: Some(self.scan_progress(job_id, &identity, None, 0)),
+            on_pages_discovered: Some(on_pages_discovered),
+            known_pages_hint,
             on_canonical_target: (!is_self_col)
                 .then(|| self.scan_canonical_target(&identity, Some(target_id), &page_errors)),
             on_error: Some(on_error),
@@ -3242,6 +3268,46 @@ impl TaskManager {
     }
 }
 
+fn interleave_targets_by_site(targets: Vec<Map<String, Value>>) -> Vec<Map<String, Value>> {
+    if targets.len() <= 2 {
+        return targets;
+    }
+    let mut site_order: Vec<String> = Vec::new();
+    let mut buckets: HashMap<String, VecDeque<Map<String, Value>>> = HashMap::new();
+    for target in targets {
+        let site = normalize_site(json_str(&target, "site"));
+        if !buckets.contains_key(&site) {
+            site_order.push(site.clone());
+        }
+        buckets.entry(site).or_default().push_back(target);
+    }
+    if site_order.len() <= 1 {
+        return site_order
+            .into_iter()
+            .next()
+            .and_then(|s| buckets.remove(&s))
+            .map(Vec::from)
+            .unwrap_or_default();
+    }
+    let total: usize = buckets.values().map(VecDeque::len).sum();
+    let mut interleaved = Vec::with_capacity(total);
+    loop {
+        let mut progressed = false;
+        for site in &site_order {
+            if let Some(queue) = buckets.get_mut(site)
+                && let Some(item) = queue.pop_front()
+            {
+                interleaved.push(item);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    interleaved
+}
+
 fn candidate_site(candidate: &Map<String, Value>) -> String {
     let raw = json_str(candidate, "site").trim();
     if !raw.is_empty() {
@@ -3350,5 +3416,25 @@ mod resume_tests {
             .unwrap();
         assert!(ctx.get("https://www.pornhub.com/").await.is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn interleave_targets_alternates_sites_while_preserving_per_site_order() {
+        let make = |id: i64, site: &str| {
+            let mut m = Map::new();
+            m.insert("id".to_owned(), json!(id));
+            m.insert("site".to_owned(), json!(site));
+            m
+        };
+        let input = vec![
+            make(1, "pornhub"),
+            make(2, "pornhub"),
+            make(3, "pornhub"),
+            make(4, "xhamster"),
+            make(5, "xhamster"),
+        ];
+        let out = interleave_targets_by_site(input);
+        let ids: Vec<i64> = out.iter().map(|m| json_i64(m, "id")).collect();
+        assert_eq!(ids, vec![1, 4, 2, 5, 3]);
     }
 }

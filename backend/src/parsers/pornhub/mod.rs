@@ -5,9 +5,10 @@ pub mod target;
 pub mod video;
 
 pub use list_scanner::{
-    ListedVideo, ScanListOptions, build_target_list_url, extract_canonical_target_from_url,
-    extract_target_avatar, extract_target_display_name, extract_video_cards_from_list_page,
-    extract_video_links_from_list_page, parse_page_specs, parse_page_video_specs, scan_list_pages,
+    ListedVideo, OnPagesDiscoveredCallback, ScanListOptions, build_target_list_url,
+    extract_canonical_target_from_url, extract_target_avatar, extract_target_display_name,
+    extract_video_cards_from_list_page, extract_video_links_from_list_page, parse_page_specs,
+    parse_page_video_specs, scan_list_pages,
 };
 pub use target::{
     PH_ORIGIN, SubscribeAction, SubscribeResult, SubscriptionFetchError, SubscriptionList,

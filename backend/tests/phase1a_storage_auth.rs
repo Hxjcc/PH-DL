@@ -144,15 +144,22 @@ async fn refuses_newer_database_version_without_touching_schema() {
     {
         let conn = rusqlite::Connection::open(&path).unwrap();
         conn.execute_batch(SCHEMA_SQL).unwrap();
-        conn.execute_batch("PRAGMA user_version = 21").unwrap();
+        let future_version = SCHEMA_VERSION + 1;
+        conn.execute_batch(&format!("PRAGMA user_version = {future_version}"))
+            .unwrap();
         conn.execute_batch("CREATE TABLE marker (id INTEGER PRIMARY KEY)")
             .unwrap();
     }
     let db = Database::new(&path);
-    let err = db.connect().await.expect_err("v21 must be refused");
+    let err = db
+        .connect()
+        .await
+        .expect_err("future version must be refused");
     let message = err.to_string();
+    let expected_future = format!("数据库版本为 {}", SCHEMA_VERSION + 1);
+    let expected_max = format!("最高支持 {SCHEMA_VERSION}");
     assert!(
-        message.contains("数据库版本为 21") && message.contains("最高支持 20"),
+        message.contains(&expected_future) && message.contains(&expected_max),
         "unexpected error: {message}"
     );
     drop(db);
@@ -160,7 +167,7 @@ async fn refuses_newer_database_version_without_touching_schema() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 21);
+    assert_eq!(version, SCHEMA_VERSION + 1);
     let marker: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='marker'",
@@ -187,7 +194,7 @@ async fn legacy_v1_database_upgrades_to_v20() {
     raw_setup(&path, 1, 2, |_| {}).await;
     let db = Database::new(&path);
     db.connect().await.unwrap();
-    assert_eq!(db.schema_version().await.unwrap(), 20);
+    assert_eq!(db.schema_version().await.unwrap(), SCHEMA_VERSION);
     let columns = db
         .fetch_all("PRAGMA table_info(targets)", ())
         .await
@@ -199,6 +206,7 @@ async fn legacy_v1_database_upgrades_to_v20() {
         "site",
         "baseline_pending",
         "download_gap",
+        "known_pages",
     ] {
         assert!(
             names.contains(expected),
@@ -411,7 +419,7 @@ async fn v19_metadata_backfill_and_v20_params_summary_backfill() {
     let db = Database::new(&path);
     db.connect().await.unwrap();
     let repo = Repository::new(db.clone());
-    assert_eq!(db.schema_version().await.unwrap(), 20);
+    assert_eq!(db.schema_version().await.unwrap(), SCHEMA_VERSION);
     let bad = repo.get_video("v_bad").await.unwrap().unwrap();
     assert_eq!(i64_field(&bad, "metadata_unavailable"), 1);
     let ok = repo.get_video("v_ok").await.unwrap().unwrap();
