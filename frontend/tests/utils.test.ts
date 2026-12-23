@@ -998,3 +998,78 @@ test('avatarCache prefers same-origin cache url, falls back on error, and tracks
     resetAvatarCacheForTests()
   }
 })
+
+test('computeJobLiveMetrics applies 70/30 upload weighting, caps active percent at 99.9%, and avoids stale retry/progress inflation', () => {
+  // 1) Concurrent download (2 at 90%) + cloud upload (7 at 50%) + 1 done = 82.1%, NOT 100%
+  const uploadJob = {
+    id: 182,
+    kind: 'auto_update',
+    status: 'running',
+    params: {},
+    total_items: 10,
+    done_items: 8,
+    uploaded_items: 1,
+    failed_items: 0,
+    skipped_items: 0,
+  } satisfies Partial<JobRecord>
+  const concurrentLive = {
+    1: { job_id: 182, item_id: 1, bytes_downloaded: 90, bytes_total: 100, speed_bps: 15_000_000, phase: 'downloading' },
+    2: { job_id: 182, item_id: 2, bytes_downloaded: 90, bytes_total: 100, speed_bps: 16_000_000, phase: 'downloading' },
+    3: { job_id: 182, item_id: 3, bytes_downloaded: 50, bytes_total: 100, speed_bps: 20_000_000, phase: 'uploading' },
+    4: { job_id: 182, item_id: 4, bytes_downloaded: 50, bytes_total: 100, speed_bps: 20_000_000, phase: 'uploading' },
+    5: { job_id: 182, item_id: 5, bytes_downloaded: 50, bytes_total: 100, speed_bps: 20_000_000, phase: 'uploading' },
+    6: { job_id: 182, item_id: 6, bytes_downloaded: 50, bytes_total: 100, speed_bps: 20_000_000, phase: 'uploading' },
+    7: { job_id: 182, item_id: 7, bytes_downloaded: 50, bytes_total: 100, speed_bps: 10_000_000, phase: 'uploading' },
+    8: { job_id: 182, item_id: 8, bytes_downloaded: 50, bytes_total: 100, speed_bps: 10_000_000, phase: 'uploading' },
+    9: { job_id: 182, item_id: 9, bytes_downloaded: 50, bytes_total: 100, speed_bps: 12_000_000, phase: 'uploading' },
+  }
+  const m1 = computeJobLiveMetrics(uploadJob, concurrentLive, null, null, { uploadExpected: true })
+  assert.equal(m1.percent, 82.1)
+  assert.equal(m1.indeterminate, false)
+
+  // 2) All 10 downloaded, 7 uploaded, 3 uploading at 50% -> 95.5% determinate (not stuck at 100% or hidden)
+  const uploadingOnlyJob = {
+    ...uploadJob,
+    done_items: 10,
+    uploaded_items: 7,
+  } satisfies Partial<JobRecord>
+  const uploadingOnlyLive = {
+    3: { job_id: 182, item_id: 3, bytes_downloaded: 50, bytes_total: 100, speed_bps: 20_000_000, phase: 'uploading' },
+    4: { job_id: 182, item_id: 4, bytes_downloaded: 50, bytes_total: 100, speed_bps: 20_000_000, phase: 'uploading' },
+    5: { job_id: 182, item_id: 5, bytes_downloaded: 50, bytes_total: 100, speed_bps: 20_000_000, phase: 'uploading' },
+  }
+  const m2 = computeJobLiveMetrics(uploadingOnlyJob, uploadingOnlyLive, null, null, { uploadExpected: true })
+  assert.equal(m2.percent, 95.5)
+  assert.equal(m2.indeterminate, false)
+
+  // 3) Near-complete active job (99.8%) NEVER rounds up to 100%
+  const nearDone = computeJobLiveMetrics(
+    { id: 183, kind: 'manual_target', status: 'running', params: { auto_upload: false }, total_items: 100, done_items: 99 },
+    { 1: { job_id: 183, item_id: 1, bytes_downloaded: 80, bytes_total: 100, speed_bps: 1_000_000, phase: 'downloading' } },
+    null,
+    null,
+    { uploadExpected: true },
+  )
+  assert.equal(nearDone.percent, 99.8)
+
+  // 4) Pass-2 retry with stale failed_items=2 while 2 items are actively downloading must not hit 100%
+  const pass2Stale = computeJobLiveMetrics(
+    { id: 184, kind: 'manual_target', status: 'running', params: { auto_upload: false }, total_items: 10, done_items: 8, failed_items: 2 },
+    {
+      1: { job_id: 184, item_id: 1, bytes_downloaded: 20, bytes_total: 100, speed_bps: 1_000_000, phase: 'downloading' },
+      2: { job_id: 184, item_id: 2, bytes_downloaded: 30, bytes_total: 100, speed_bps: 1_000_000, phase: 'downloading' },
+    },
+    null,
+  )
+  assert.equal(pass2Stale.percent, 85)
+
+  // 5) Stale download liveProgress during 120ms flush window after done_items already reached total cannot double-count
+  const staleLive = computeJobLiveMetrics(
+    { id: 185, kind: 'manual_target', status: 'running', params: { auto_upload: true }, total_items: 10, done_items: 10, uploaded_items: 0 },
+    { 1: { job_id: 185, item_id: 1, bytes_downloaded: 99, bytes_total: 100, speed_bps: 1_000_000, phase: 'downloading' } },
+    null,
+    null,
+    { uploadExpected: true },
+  )
+  assert.equal(staleLive.percent, 70)
+})

@@ -1147,7 +1147,28 @@ fn record_speed_delta(
         } else {
             ((known_done_bytes as f64 / done_count as f64) * meta.total_segments as f64) as u64
         };
-        reported_dl.saturating_add(1).max(raw_est)
+        // `reported_dl` includes `in_flight_bytes` from up to `next_fetch_idx`
+        // started segments. Prevent a tiny early segment from clamping
+        // `est_total` down to `reported_dl + 1` (which would spike progress to
+        // 99.9% right at the start of an HLS download and then drop sharply).
+        let started_count = state
+            .next_fetch_idx
+            .max(done_count)
+            .min(meta.total_segments);
+        let max_ratio = if meta.has_durations && meta.total_duration > 0.0 {
+            let started_dur = meta
+                .prefix_dur
+                .get(started_count)
+                .copied()
+                .unwrap_or(meta.total_duration);
+            (started_dur / meta.total_duration).clamp(0.01, 0.99)
+        } else if meta.total_segments > 0 {
+            (started_count as f64 / meta.total_segments as f64).clamp(0.01, 0.99)
+        } else {
+            0.99
+        };
+        let floor_est = ((reported_dl as f64) / max_ratio).ceil().max(0.0) as u64;
+        reported_dl.saturating_add(1).max(floor_est).max(raw_est)
     } else {
         0
     };
@@ -3949,5 +3970,51 @@ mod tests {
         assert_eq!(budget.used_bytes(), 100);
         budget.release(100);
         assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn hls_progress_estimate_never_spikes_to_99_percent_on_tiny_early_segment() {
+        let total_segments = 100usize;
+        let prefix_dur: Vec<f64> = (0..=total_segments).map(|i| (i as f64) * 4.0).collect();
+        let meta = HlsProgressMeta {
+            has_durations: true,
+            prefix_dur,
+            total_duration: 400.0,
+            total_segments,
+        };
+        let shared = Arc::new(Mutex::new(HlsShared {
+            next_fetch_idx: 12,
+            ready_buffers: HashMap::new(),
+            ready_buffered_bytes: 0,
+            ready_buffered_duration: 0.0,
+            in_flight_bytes: 15 * 1024 * 1024,
+            stream_bytes: 50 * 1024,
+            completed_segments: 1,
+            next_write_idx: 1,
+            abort: false,
+            fatal_outcome: None,
+            speed_window: VecDeque::new(),
+            speed_window_bytes: 0,
+            last_tick_at: 0.0,
+            best_reported_bytes: 0,
+            started: Instant::now(),
+            init_bytes: 0,
+            init_written: false,
+        }));
+        let recorded = Arc::new(Mutex::new(Vec::<(u64, u64)>::new()));
+        let recorded_c = recorded.clone();
+        let on_tick = Arc::new(move |dl: u64, total: u64, _speed: f64| {
+            recorded_c.lock().unwrap().push((dl, total));
+        }) as Arc<dyn Fn(u64, u64, f64) + Send + Sync>;
+
+        record_speed_delta(&shared, &meta, 1024, true, &on_tick);
+        let samples = recorded.lock().unwrap();
+        assert_eq!(samples.len(), 1);
+        let (dl, est_total) = samples[0];
+        let ratio = dl as f64 / est_total as f64;
+        assert!(
+            ratio <= 0.13,
+            "early HLS estimate spiked ratio to {ratio:.4} (dl={dl}, est_total={est_total})"
+        );
     }
 }

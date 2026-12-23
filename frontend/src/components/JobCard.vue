@@ -137,7 +137,8 @@ const liveMetrics = computed(() =>
     props.job,
     tracksLiveProgress.value ? store.liveProgress : null,
     isActive.value ? (itemMeta.value?.status_counts ?? store.jobItems[props.job.id]) : null,
-    tracksLiveProgress.value ? store.scanStatus : null
+    tracksLiveProgress.value ? store.scanStatus : null,
+    { uploadExpected: Boolean(store.settingsCache?.uploader_enabled ?? store.overview?.uploader_enabled) },
   )
 )
 

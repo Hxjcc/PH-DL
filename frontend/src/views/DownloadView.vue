@@ -379,7 +379,8 @@ const recentJobCards = computed(() => {
       job,
       showLive ? store.liveProgress : null,
       showLive ? (store.jobItemMeta[job.id]?.status_counts ?? store.jobItems[job.id]) : null,
-      showLive ? store.scanStatus : null
+      showLive ? store.scanStatus : null,
+      { uploadExpected: Boolean(store.settingsCache?.uploader_enabled ?? store.overview?.uploader_enabled) },
     )
     return {
       job,

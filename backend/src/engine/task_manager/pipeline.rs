@@ -3163,6 +3163,22 @@ impl TaskManager {
                 }
             }
             if !retry_ids.is_empty() && !cancel.is_cancelled() {
+                // Reset retryable pass-1 failures back to `pending` before pass 2
+                // starts so `jobs.failed_items` does not stay inflated alongside
+                // active pass-2 downloads (which caused total progress to show
+                // 100% and then drop back when counts later refreshed).
+                for &iid in &retry_ids {
+                    let mut reset_patch = Map::new();
+                    reset_patch.insert("status".to_owned(), Value::String("pending".to_owned()));
+                    reset_patch.insert("error_message".to_owned(), Value::String(String::new()));
+                    if let Ok(Some(updated)) = self.repo().update_job_item(iid, &reset_patch).await
+                    {
+                        shared.emit_item_updated(Some(updated));
+                    }
+                }
+                self.events()
+                    .broadcast("job_items_changed", json!({"job_id": job_id}));
+                shared.refresh_job_progress(true).await;
                 let _ = shared.run_pass(retry_ids, 2, Some(retry_specs)).await;
             }
         }

@@ -10,8 +10,11 @@ type TargetLookup = {
   bySiteName: Map<string, VisualTarget>
 }
 type Capsule = { text: string; handle?: boolean; mono?: boolean; tone?: 'emerald' | 'amber' | 'brand' }
-type JobMetricInput = Partial<Pick<JobRecord, 'id' | 'kind' | 'status' | 'total_items' | 'done_items' | 'uploaded_items' |
+type JobMetricInput = Partial<Pick<JobRecord, 'id' | 'kind' | 'status' | 'params' | 'total_items' | 'done_items' | 'uploaded_items' |
   'skipped_items' | 'failed_items' | 'started_at' | 'finished_at'>>
+type JobLiveMetricOptions = {
+  uploadExpected?: boolean
+}
 type ItemMetricInput = Pick<JobItemRecord, 'id' | 'status' | 'progress_phase'>
 type ProgressMetricInput = Pick<LiveProgressEntry, 'job_id'> & Partial<LiveProgressEntry>
 
@@ -522,11 +525,15 @@ export function formatDurationCompact(startedAt: string | null | undefined, fini
   return `${hr}h ${min % 60}m`
 }
 
+const DOWNLOAD_PROGRESS_WEIGHT = 0.7
+const UPLOAD_PROGRESS_WEIGHT = 0.3
+
 export function computeJobLiveMetrics(
   job: JobMetricInput | null | undefined,
   liveProgressMap: Partial<Record<number, ProgressMetricInput>> | null = {},
   jobItemsOrCounts: ItemMetricInput[] | JobStatusCounts | null | undefined = null,
   scanStatusMap: Partial<Record<number, ScanProgress>> | null = null,
+  options?: JobLiveMetricOptions,
 ) {
   let total = Number(job?.total_items || 0)
   let done = Number(job?.done_items || 0)
@@ -539,36 +546,70 @@ export function computeJobLiveMetrics(
 
   let downloadSpeedBps = 0
   let uploadSpeedBps = 0
-  let fractional = 0
+  let downloadFractional = 0
+  let uploadFractional = 0
   let liveDlCount = 0
   let liveRemuxCount = 0
   let liveUpCount = 0
+  const itemStatusById = Array.isArray(jobItemsOrCounts) && jobItemsOrCounts.length > 0
+    ? new Map(jobItemsOrCounts.map((it) => [it.id, it.status]))
+    : null
   const jobIdNum = Number(job?.id)
   if (liveProgressMap && jobIdNum > 0) {
     for (const prog of Object.values(liveProgressMap)) {
       if (!prog || Number(prog.job_id) !== jobIdNum) continue
       const phase = String(prog.phase || 'downloading').toLowerCase()
       const spd = Number(prog.speed_bps || 0)
+      const knownStatus = prog.item_id != null ? itemStatusById?.get(Number(prog.item_id)) : undefined
       if (phase === 'uploading' || phase === 'verifying' || phase === 'queued') {
         liveUpCount += 1
         if (spd > 0) {
           uploadSpeedBps += spd
         }
+        if (knownStatus === 'done' || knownStatus === 'skipped' || knownStatus === 'failed') {
+          continue
+        }
+        if (phase === 'verifying') {
+          uploadFractional += 0.95
+        } else if (phase === 'uploading') {
+          const bDone = Number(prog.bytes_downloaded || 0)
+          const bTotal = Number(prog.bytes_total || 0)
+          if (bTotal > 0 && bDone > 0) {
+            uploadFractional += Math.min(0.95, Math.max(0, bDone / bTotal))
+          }
+        }
         continue
       }
       if (phase === 'remuxing') {
         liveRemuxCount += 1
-        fractional += 0.99
+        if (
+          knownStatus !== 'done' &&
+          knownStatus !== 'downloaded' &&
+          knownStatus !== 'uploading' &&
+          knownStatus !== 'skipped' &&
+          knownStatus !== 'failed'
+        ) {
+          downloadFractional += 0.99
+        }
         continue
       }
       liveDlCount += 1
       if (spd > 0) {
         downloadSpeedBps += spd
       }
+      if (
+        knownStatus === 'done' ||
+        knownStatus === 'downloaded' ||
+        knownStatus === 'uploading' ||
+        knownStatus === 'skipped' ||
+        knownStatus === 'failed'
+      ) {
+        continue
+      }
       const bDone = Number(prog.bytes_downloaded || 0)
       const bTotal = Number(prog.bytes_total || 0)
       if (bTotal > 0 && bDone > 0) {
-        fractional += Math.min(0.99, Math.max(0, bDone / bTotal))
+        downloadFractional += Math.min(0.99, Math.max(0, bDone / bTotal))
       }
     }
   }
@@ -634,8 +675,22 @@ export function computeJobLiveMetrics(
   uploadingCount = Math.max(uploadingCount, liveUpCount)
   const speedBps = downloadSpeedBps
 
-  const finishedCount = done + skipped + failed
   const isActive = job?.status === 'queued' || job?.status === 'scanning' || job?.status === 'running'
+  // During Pass-2 retry, stale `failed_items` must never inflate finishedCount
+  // past the items still actively downloading or remuxing.
+  const activeLiveDownloadItems = isActive ? liveDlCount + liveRemuxCount : 0
+  const effectiveFailed = total > 0
+    ? Math.min(failed, Math.max(0, total - done - skipped - activeLiveDownloadItems))
+    : failed
+  const finishedCount = done + skipped + effectiveFailed
+  const isUploadWeighted =
+    !job?.params?.export_only &&
+    job?.kind !== 'enrich_metadata' &&
+    job?.kind !== 'baseline_sync' &&
+    job?.kind !== 'check_updates' &&
+    (job?.params?.auto_upload === true ||
+      (job?.params?.auto_upload === undefined && Boolean(options?.uploadExpected)))
+
   const scanState =
     isActive && scanStatusMap && jobIdNum > 0 && typeof scanStatusMap === 'object'
       ? scanStatusMap[jobIdNum] || null
@@ -652,22 +707,49 @@ export function computeJobLiveMetrics(
     percent = Math.min(100, Math.round((scanned / scanTotal) * 100))
     hasScanProgress = true
   } else if (total > 0) {
-    const effective = Math.min(total, finishedCount + (isActive ? fractional : 0))
+    const undownloadedCount = Math.max(0, total - finishedCount)
+    const cappedDlFrac = isActive ? Math.min(undownloadedCount * 0.99, downloadFractional) : 0
+    const terminalUploaded = Math.min(done, uploaded)
+    const pendingUploadCount = Math.max(0, done - terminalUploaded)
+    const cappedUpFrac = isActive ? Math.min(pendingUploadCount * 0.95, uploadFractional) : 0
+    const terminalFinished = terminalUploaded + skipped + effectiveFailed
+
+    const effective = isUploadWeighted
+      ? Math.min(
+          total,
+          terminalFinished +
+            pendingUploadCount * DOWNLOAD_PROGRESS_WEIGHT +
+            cappedDlFrac * DOWNLOAD_PROGRESS_WEIGHT +
+            cappedUpFrac * UPLOAD_PROGRESS_WEIGHT,
+        )
+      : Math.min(total, finishedCount + cappedDlFrac)
+
     const rawPct = (effective / total) * 100
-    percent = isActive && rawPct > 0 && rawPct < 99.5
-      ? Math.round(rawPct * 10) / 10
-      : Math.min(100, Math.round(rawPct))
+    const hasUnfinishedWork =
+      isActive &&
+      (downloadingCount > 0 ||
+        remuxingCount > 0 ||
+        uploadingCount > 0 ||
+        finishedCount < total ||
+        (isUploadWeighted && terminalFinished < total))
+    if (hasUnfinishedWork) {
+      percent = rawPct <= 0 ? 0 : Math.min(99.9, Math.floor(rawPct * 10 + 1e-6) / 10)
+    } else {
+      percent = Math.min(100, Math.round(rawPct))
+    }
   } else if (job?.status === 'completed') {
     percent = 100
   }
 
   const allRemainingRemuxing =
+    !isUploadWeighted &&
     isActive &&
     total > 0 &&
     remuxingCount > 0 &&
     downloadingCount === 0 &&
     finishedCount + remuxingCount >= total
   const allRemainingUploading =
+    !isUploadWeighted &&
     isActive &&
     total > 0 &&
     uploadingCount > 0 &&
