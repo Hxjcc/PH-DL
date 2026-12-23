@@ -739,3 +739,52 @@ test('validateSettingsForm reports empty numeric fields without flagging numeric
   assert.ok(validateSettingsForm({ ...base, max_concurrent_downloads: 17 }).some((issue) => issue.field === 'max_concurrent_downloads'))
   assert.ok(validateSettingsForm({ ...base, max_concurrent_downloads: 1.5 }).some((issue) => issue.field === 'max_concurrent_downloads'))
 })
+
+test('unsubscribeSubscription, deleteTarget(unsubscribe), and removeCachedSubscription sync subscription state cleanly', async () => {
+  mockSessionStorage('/targets')
+  const fetchMock = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ ok: true, status: 'unsubscribed', message: 'Unsubscribed', removed_target_ids: [7] }))
+    .mockResolvedValueOnce(Response.json({ deleted: true, unsubscribe: { ok: true, status: 'unsubscribed', message: 'Removed' } }))
+    .mockResolvedValueOnce(Response.json({ deleted: true }))
+  vi.stubGlobal('fetch', fetchMock)
+
+  const unsubRes = await api.unsubscribeSubscription({
+    site: 'xhamster',
+    type: 'users',
+    username: 'scarlettxxx1',
+    entities: [{ entity_model: 'userModel', entity_id: 314739930 }],
+    remove_target: true,
+  })
+  assert.equal(unsubRes.ok, true)
+  assert.deepEqual(unsubRes.removed_target_ids, [7])
+  assert.equal(fetchMock.mock.calls[0][0], '/api/subscriptions/unsubscribe')
+  assert.equal((fetchMock.mock.calls[0][1] as RequestInit).method, 'POST')
+
+  const delWithUnsub = await api.deleteTarget(12, { unsubscribe: true })
+  assert.equal(delWithUnsub.deleted, true)
+  assert.equal(delWithUnsub.unsubscribe?.ok, true)
+  assert.equal(fetchMock.mock.calls[1][0], '/api/targets/12?unsubscribe=true')
+  assert.equal((fetchMock.mock.calls[1][1] as RequestInit).method, 'DELETE')
+
+  const delPlain = await api.deleteTarget(13)
+  assert.equal(delPlain.deleted, true)
+  assert.equal(fetchMock.mock.calls[2][0], '/api/targets/13')
+
+  const store = useAppStore(createPinia())
+  store.subscriptionsCache = {
+    'xhamster:self': {
+      site: 'xhamster',
+      username: 'NativePea222',
+      fetchedAt: Date.now(),
+      subscriptions: [
+        { site: 'xhamster', type: 'creator', username: 'maiski', display_name: 'Maiski', avatar_url: '', bound_username: 'maiski' },
+        { site: 'xhamster', type: 'users', username: 'scarlettxxx1', display_name: 'scarlettxxx1', avatar_url: '', bound_username: '' },
+      ],
+    },
+  }
+  store.removeCachedSubscription('xhamster', 'users', 'scarlettxxx1')
+  assert.deepEqual(
+    store.subscriptionsCache['xhamster:self']?.subscriptions.map((s) => s.username),
+    ['maiski'],
+  )
+})

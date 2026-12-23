@@ -21,17 +21,28 @@ use crate::parsers::util::{quote, raw_path_parts, url_path, urljoin};
 pub const PH_ORIGIN: &str = "https://www.pornhub.com";
 
 static SUBSCRIBE_TAG_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)<(?:button|a)\b[^>]*\bdata-subscribe-url\s*=\s*["']([^"']+)["'][^>]*>"#)
-        .expect("subscribe tag regex")
+    Regex::new(
+        r#"(?i)<(?:button|a)\b[^>]*\bdata-(?:un)?subscribe-url\s*=\s*["']([^"']+)["'][^>]*>"#,
+    )
+    .expect("subscribe tag regex")
 });
 static HTML_ATTR_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)\b(data-(?:subscribe-url|subscribed|login|id))\s*=\s*["']([^"']*)["']"#)
-        .expect("html attr regex")
+    Regex::new(
+        r#"(?i)\b(data-(?:subscribe-url|unsubscribe-url|subscribed|login|id))\s*=\s*["']([^"']*)["']"#,
+    )
+    .expect("html attr regex")
+});
+static PH_SUB_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)(?:subscribe_(?:remove|add)_json|user/block|api/v1/user/\d+/flag)\?[^"'<>]*\btoken=([A-Za-z0-9._~%\-]+)"#,
+    )
+    .expect("ph token regex")
 });
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubscribeAction {
     pub subscribe_url: String,
+    pub unsubscribe_url: String,
     pub already_subscribed: bool,
     pub login_required: bool,
     pub creator_id: String,
@@ -44,6 +55,7 @@ impl Default for SubscribeAction {
     fn default() -> Self {
         Self {
             subscribe_url: String::new(),
+            unsubscribe_url: String::new(),
             already_subscribed: false,
             login_required: false,
             creator_id: String::new(),
@@ -134,8 +146,14 @@ pub fn extract_subscribe_action(html: &str) -> Option<SubscribeAction> {
         if sub_url.is_empty() || !sub_url.contains("subscribe_add_json") {
             continue;
         }
+        let unsub_url = attrs
+            .get("data-unsubscribe-url")
+            .filter(|url| url.contains("subscribe_remove_json"))
+            .cloned()
+            .unwrap_or_default();
         return Some(SubscribeAction {
             subscribe_url: sub_url,
+            unsubscribe_url: unsub_url,
             already_subscribed: attrs.get("data-subscribed").map(String::as_str) == Some("1"),
             login_required: attrs.get("data-login").map(String::as_str) == Some("1"),
             creator_id: attrs.get("data-id").cloned().unwrap_or_default(),
@@ -143,6 +161,73 @@ pub fn extract_subscribe_action(html: &str) -> Option<SubscribeAction> {
         });
     }
     None
+}
+
+/// Extract PornHub unsubscribe button metadata from profile HTML.
+pub fn extract_unsubscribe_action(html: &str) -> Option<SubscribeAction> {
+    if html.is_empty() || !html.to_lowercase().contains("data-unsubscribe-url") {
+        return None;
+    }
+    for capture in SUBSCRIBE_TAG_RE.captures_iter(html) {
+        let tag_html = capture.get(0)?.as_str();
+        let mut attrs = std::collections::BTreeMap::new();
+        for attr_match in HTML_ATTR_RE.captures_iter(tag_html) {
+            let key = attr_match[1].to_lowercase();
+            let raw_value = attr_match.get(2).map(|m| m.as_str()).unwrap_or("");
+            let value = html_escape::decode_html_entities(raw_value)
+                .trim()
+                .to_owned();
+            attrs.insert(key, value);
+        }
+        let unsub_url = attrs
+            .get("data-unsubscribe-url")
+            .cloned()
+            .unwrap_or_default();
+        if unsub_url.is_empty() || !unsub_url.contains("subscribe_remove_json") {
+            continue;
+        }
+        let sub_url = attrs
+            .get("data-subscribe-url")
+            .filter(|url| url.contains("subscribe_add_json"))
+            .cloned()
+            .unwrap_or_default();
+        return Some(SubscribeAction {
+            subscribe_url: sub_url,
+            unsubscribe_url: unsub_url,
+            already_subscribed: attrs.get("data-subscribed").map(String::as_str) != Some("0"),
+            login_required: attrs.get("data-login").map(String::as_str) == Some("1"),
+            creator_id: attrs.get("data-id").cloned().unwrap_or_default(),
+            ..SubscribeAction::default()
+        });
+    }
+    None
+}
+
+fn extract_ph_csrf_token(html: &str) -> Option<String> {
+    let captures = PH_SUB_TOKEN_RE.captures(html)?;
+    let raw = captures.get(1)?.as_str();
+    let decoded = html_escape::decode_html_entities(raw).trim().to_owned();
+    (!decoded.is_empty()).then_some(decoded)
+}
+
+fn is_already_unsubscribed_message(lower_msg: &str) -> bool {
+    [
+        "not subscribed",
+        "already unsubscribed",
+        "unsubscribed",
+        "isn't subscribed",
+        "haven't subscribed",
+        "未订阅",
+        "已取消订阅",
+    ]
+    .iter()
+    .any(|needle| lower_msg.contains(needle))
+}
+
+fn is_login_required_message(lower_msg: &str) -> bool {
+    ["login", "log in", "sign in", "logged in", "未登录", "登录"]
+        .iter()
+        .any(|needle| lower_msg.contains(needle))
 }
 
 fn is_pornhub_url(url: &str) -> bool {
@@ -337,6 +422,480 @@ pub async fn subscribe_from_action(
     timeout: f64,
 ) -> SubscribeResult {
     perform_subscribe(ctx, action, referer_url, label, timeout).await
+}
+
+/// Invoke PornHub's JSON unsubscribe endpoint (`subscribe_remove_json`) or
+/// delegate xHamster actions to the xHamster unsubscribe client.
+pub async fn perform_unsubscribe(
+    ctx: &TaskHttpContext,
+    action: Option<&SubscribeAction>,
+    referer_url: &str,
+    label: &str,
+    timeout: f64,
+) -> SubscribeResult {
+    if let Some(action) = action
+        && action.site == "xhamster"
+    {
+        return crate::parsers::xhamster::subscriptions::unsubscribe_xhamster_from_action(
+            ctx,
+            Some(action),
+            referer_url,
+            label,
+            timeout,
+        )
+        .await;
+    }
+    let Some(action) = action else {
+        return SubscribeResult::new(false, "not_found", "页面未找到取消订阅按钮");
+    };
+    if action.unsubscribe_url.is_empty()
+        || !action.unsubscribe_url.contains("subscribe_remove_json")
+    {
+        return SubscribeResult::new(false, "not_found", "页面未找到取消订阅按钮");
+    }
+    if action.login_required {
+        return SubscribeResult::new(false, "login_required", "Cookie 未登录或已失效");
+    }
+    if !action.already_subscribed {
+        return SubscribeResult::new(true, "already_unsubscribed", "当前未订阅");
+    }
+
+    let full_url = urljoin(PH_ORIGIN, &action.unsubscribe_url);
+    if !is_pornhub_url(&full_url) {
+        return SubscribeResult::new(false, "failed", "取消订阅接口地址不受信任");
+    }
+
+    let mut headers = std::collections::BTreeMap::new();
+    headers.insert("X-Requested-With".to_owned(), "XMLHttpRequest".to_owned());
+    headers.insert("Origin".to_owned(), PH_ORIGIN.to_owned());
+    headers.insert(
+        "Referer".to_owned(),
+        if referer_url.is_empty() {
+            format!("{PH_ORIGIN}/")
+        } else {
+            referer_url.to_owned()
+        },
+    );
+    headers.insert(
+        "Accept".to_owned(),
+        "application/json, text/javascript, */*; q=0.01".to_owned(),
+    );
+    let label_text = if !label.is_empty() {
+        label.to_owned()
+    } else if !action.creator_id.is_empty() {
+        action.creator_id.clone()
+    } else {
+        "博主".to_owned()
+    };
+    let options = FetchOptions::post()
+        .headers(headers)
+        .timeout_secs(timeout.max(5.0))
+        .max_retries(1)
+        .log_label(format!("取消订阅 {label_text}"));
+    let response = match ctx.fetch_with_pow(&full_url, options).await {
+        Ok(response) => response,
+        Err(TaskHttpError::Cancelled) => {
+            return SubscribeResult::new(false, "failed", "操作已取消");
+        }
+        Err(err) => {
+            return SubscribeResult::new(
+                false,
+                "failed",
+                if err.message().is_empty() {
+                    "取消订阅请求失败".to_owned()
+                } else {
+                    err.message()
+                },
+            );
+        }
+    };
+    if !response.final_url.is_empty() && !is_pornhub_url(&response.final_url) {
+        return SubscribeResult::new(false, "failed", "取消订阅接口地址不受信任");
+    }
+    if response.status_code == 401 || response.status_code == 403 {
+        return SubscribeResult::new(false, "login_required", "Cookie 未登录或已失效");
+    }
+    if response.status_code >= 400 {
+        return SubscribeResult::new(false, "failed", format!("HTTP {}", response.status_code));
+    }
+    let payload: Value = match serde_json::from_str(&response.text) {
+        Ok(value) => value,
+        Err(_) => {
+            return SubscribeResult::new(false, "failed", "取消订阅响应不是有效 JSON");
+        }
+    };
+    let Some(payload_map) = payload.as_object() else {
+        return SubscribeResult::new(false, "failed", "取消订阅响应格式异常");
+    };
+    let raw_success = payload_map.get("success");
+    let passed = match raw_success {
+        Some(Value::Bool(true)) => true,
+        Some(Value::Bool(false)) | None | Some(Value::Null) => false,
+        Some(Value::Number(number)) => {
+            let text = number.to_string();
+            matches!(text.to_uppercase().as_str(), "PASS" | "TRUE" | "1" | "OK")
+        }
+        Some(Value::String(text)) => matches!(
+            text.trim().to_uppercase().as_str(),
+            "PASS" | "TRUE" | "1" | "OK"
+        ),
+        Some(_) => false,
+    };
+    let message = truthy_scalar_string(payload_map.get("message"))
+        .trim()
+        .to_owned();
+    let lower_msg = message.to_lowercase();
+    if passed {
+        return SubscribeResult::new(
+            true,
+            "unsubscribed",
+            if message.is_empty() {
+                "Subscription removed.".to_owned()
+            } else {
+                message
+            },
+        );
+    }
+    if is_already_unsubscribed_message(&lower_msg) {
+        return SubscribeResult::new(
+            true,
+            "already_unsubscribed",
+            if message.is_empty() {
+                "当前未订阅".to_owned()
+            } else {
+                message
+            },
+        );
+    }
+    if is_login_required_message(&lower_msg) {
+        return SubscribeResult::new(
+            false,
+            "login_required",
+            if message.is_empty() {
+                "Cookie 未登录或已失效".to_owned()
+            } else {
+                message
+            },
+        );
+    }
+    SubscribeResult::new(
+        false,
+        "failed",
+        if message.is_empty() {
+            "取消订阅未成功".to_owned()
+        } else {
+            message
+        },
+    )
+}
+
+fn find_ph_subscription_card_user_id(
+    link: ElementRef<'_>,
+    container_root: Option<ElementRef<'_>>,
+) -> String {
+    if let Some(uid) = link
+        .attr("data-userid")
+        .or_else(|| link.attr("data-user-id"))
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return uid.to_owned();
+    }
+    let mut parent = link.parent().and_then(ElementRef::wrap);
+    for _ in 0..5 {
+        let Some(el) = parent else {
+            break;
+        };
+        if let Some(uid) = el
+            .attr("data-userid")
+            .or_else(|| el.attr("data-user-id"))
+            .map(str::trim)
+            .filter(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return uid.to_owned();
+        }
+        let tag = el.value().name();
+        if tag == "li" || tag == "article" {
+            for candidate in select_many(
+                el,
+                &[
+                    "[data-userid]".to_owned(),
+                    "[data-user-id]".to_owned(),
+                    "a.flagUserProfile".to_owned(),
+                ],
+            ) {
+                if let Some(uid) = candidate
+                    .attr("data-userid")
+                    .or_else(|| candidate.attr("data-user-id"))
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
+                {
+                    return uid.to_owned();
+                }
+            }
+            break;
+        }
+        if container_root.is_some_and(|root| root.id() == el.id()) {
+            break;
+        }
+        parent = el.parent().and_then(ElementRef::wrap);
+    }
+    String::new()
+}
+
+/// Resolve a PornHub creator/model/pornstar/channel and invoke its JSON
+/// unsubscribe endpoint. Falls back to scanning the logged-in user's
+/// `/users/{me}/subscriptions` page when the target profile returns 404.
+pub async fn unsubscribe_pornhub_target(
+    ctx: &TaskHttpContext,
+    target_type: &str,
+    username: &str,
+    logged_in_username: &str,
+    selectors: &SelectorSettings,
+    timeout: f64,
+) -> SubscribeResult {
+    let norm_user = username.trim();
+    let norm_type = target_type.trim().to_lowercase();
+    if norm_user.is_empty()
+        || norm_user == "_currentUser_"
+        || matches!(norm_type.as_str(), "liked" | "favorites")
+    {
+        return SubscribeResult::new(false, "failed", "该目标类型不支持取消站内订阅");
+    }
+    if !ctx.has_base_cookies() || ctx.cookie_string(true).trim().is_empty() {
+        return SubscribeResult::new(
+            false,
+            "login_required",
+            "未配置 PornHub Cookie，无法取消订阅",
+        );
+    }
+
+    let quoted = quote(norm_user, "");
+    let mut profile_urls: Vec<String> = Vec::new();
+    match norm_type.as_str() {
+        "model" => {
+            profile_urls.push(format!("{PH_ORIGIN}/model/{quoted}"));
+            profile_urls.push(format!("{PH_ORIGIN}/pornstar/{quoted}"));
+        }
+        "pornstar" => {
+            profile_urls.push(format!("{PH_ORIGIN}/pornstar/{quoted}"));
+            profile_urls.push(format!("{PH_ORIGIN}/model/{quoted}"));
+        }
+        "channel" | "channels" => {
+            profile_urls.push(format!("{PH_ORIGIN}/channels/{quoted}"));
+        }
+        "users" | "user" => {
+            profile_urls.push(format!("{PH_ORIGIN}/users/{quoted}"));
+        }
+        _ => {
+            profile_urls.push(format!("{PH_ORIGIN}/model/{quoted}"));
+            profile_urls.push(format!("{PH_ORIGIN}/pornstar/{quoted}"));
+        }
+    }
+
+    let mut no_cache_headers = std::collections::BTreeMap::new();
+    no_cache_headers.insert("Cache-Control".to_owned(), "no-cache".to_owned());
+    no_cache_headers.insert("Pragma".to_owned(), "no-cache".to_owned());
+
+    let mut last_error = String::new();
+    for url in &profile_urls {
+        if ctx.is_cancelled() {
+            return SubscribeResult::new(false, "failed", "操作已取消");
+        }
+        let options = FetchOptions::get()
+            .headers(no_cache_headers.clone())
+            .timeout_secs(timeout.max(5.0))
+            .max_retries(1)
+            .log_label(format!("获取 {norm_user} 取消订阅入口"));
+        let response = match ctx.fetch_with_pow(url, options).await {
+            Ok(resp) => resp,
+            Err(TaskHttpError::Cancelled) => {
+                return SubscribeResult::new(false, "failed", "操作已取消");
+            }
+            Err(err) => {
+                last_error = err.message();
+                continue;
+            }
+        };
+        let final_path = url_path(&response.final_url).to_lowercase();
+        if final_path.contains("/login") {
+            return SubscribeResult::new(false, "login_required", "PornHub Cookie 未登录或已失效");
+        }
+        if response.status_code == 404 {
+            continue;
+        }
+        if response.status_code >= 400 {
+            last_error = format!("HTTP {}", response.status_code);
+            continue;
+        }
+        if let Some(action) = extract_unsubscribe_action(&response.text) {
+            let referer = if response.final_url.is_empty() {
+                url.as_str()
+            } else {
+                response.final_url.as_str()
+            };
+            return perform_unsubscribe(ctx, Some(&action), referer, norm_user, timeout).await;
+        }
+    }
+
+    // Fallback when profile page is 404 / deleted or omits the button:
+    // scan `/users/{logged_in_username}/subscriptions` to locate `data-userid`
+    // and the page CSRF token, then invoke `/user/subscribe_remove_json`.
+    let me = logged_in_username.trim();
+    if !me.is_empty() {
+        let subs_url = format!(
+            "{PH_ORIGIN}/users/{}/subscriptions",
+            quote(&me.to_lowercase(), "")
+        );
+        let main_sels = selectors.split_list("subs_page_main_container");
+        let link_sels = selectors.split_list("subs_page_user_link_in_container");
+        let target_low = norm_user.to_lowercase();
+        let wanted_type = if norm_type == "channels" {
+            "channel".to_owned()
+        } else {
+            norm_type.clone()
+        };
+        let mut fallback_match: Option<(String, String, String, String)> = None;
+        let mut scan_complete = true;
+        let mut page_num: i64 = 1;
+
+        while page_num <= 50 {
+            if ctx.is_cancelled() {
+                return SubscribeResult::new(false, "failed", "操作已取消");
+            }
+            let current_url = format!("{subs_url}?page={page_num}");
+            let options = FetchOptions::get()
+                .headers(no_cache_headers.clone())
+                .timeout_secs(timeout.max(5.0))
+                .max_retries(1)
+                .log_label(format!("查找 {norm_user} 订阅记录（第 {page_num} 页）"));
+            let response = match ctx.fetch_with_pow(&current_url, options).await {
+                Ok(resp) => resp,
+                Err(TaskHttpError::Cancelled) => {
+                    return SubscribeResult::new(false, "failed", "操作已取消");
+                }
+                Err(err) => {
+                    scan_complete = false;
+                    last_error = err.message();
+                    break;
+                }
+            };
+            if response.status_code == 404 && page_num > 1 {
+                break;
+            }
+            if response.status_code >= 400 {
+                scan_complete = false;
+                last_error = format!("HTTP {}", response.status_code);
+                break;
+            }
+            let final_path = url_path(&response.final_url).to_lowercase();
+            if final_path.contains("/login") {
+                return SubscribeResult::new(
+                    false,
+                    "login_required",
+                    "PornHub Cookie 未登录或已失效",
+                );
+            }
+            if !final_path.is_empty() && !final_path.contains("/subscriptions") {
+                scan_complete = false;
+                break;
+            }
+
+            let page_token = extract_ph_csrf_token(&response.text);
+            let (has_links, matched_exact) = {
+                let document = parse_document(&response.text);
+                let tree = document.root_element();
+                let Some(container) = select_one(tree, &main_sels) else {
+                    break;
+                };
+                let links = select_many(container, &link_sels);
+                if links.is_empty() {
+                    (false, None)
+                } else {
+                    let mut exact: Option<(String, String, String, String)> = None;
+                    for link in links {
+                        let href = link.attr("href").unwrap_or("").trim();
+                        let parts = subscription_url_parts(href);
+                        if parts.len() != 2 {
+                            continue;
+                        }
+                        let mut utype = parts[0].to_lowercase();
+                        if utype == "channels" {
+                            utype = "channel".to_owned();
+                        }
+                        if !parts[1].eq_ignore_ascii_case(&target_low) {
+                            continue;
+                        }
+                        let uid = find_ph_subscription_card_user_id(link, Some(container));
+                        if uid.is_empty() {
+                            continue;
+                        }
+                        if let Some(ref token) = page_token {
+                            let candidate =
+                                (utype.clone(), uid, token.clone(), current_url.clone());
+                            if wanted_type.is_empty() || utype == wanted_type {
+                                exact = Some(candidate);
+                                break;
+                            } else if fallback_match.is_none() {
+                                fallback_match = Some(candidate);
+                            }
+                        }
+                    }
+                    (true, exact)
+                }
+            };
+            if !has_links {
+                break;
+            }
+            if let Some((utype, uid, token, referer)) = matched_exact {
+                let unsub_path = if utype == "channel" {
+                    format!("/channel/subscribe_remove_json?id={uid}&token={token}")
+                } else {
+                    format!("/user/subscribe_remove_json?id={uid}&token={token}")
+                };
+                let action = SubscribeAction {
+                    unsubscribe_url: unsub_path,
+                    already_subscribed: true,
+                    creator_id: uid,
+                    ..SubscribeAction::default()
+                };
+                return perform_unsubscribe(ctx, Some(&action), &referer, norm_user, timeout).await;
+            }
+            page_num += 1;
+        }
+
+        if let Some((utype, uid, token, referer)) = fallback_match {
+            let unsub_path = if utype == "channel" {
+                format!("/channel/subscribe_remove_json?id={uid}&token={token}")
+            } else {
+                format!("/user/subscribe_remove_json?id={uid}&token={token}")
+            };
+            let action = SubscribeAction {
+                unsubscribe_url: unsub_path,
+                already_subscribed: true,
+                creator_id: uid,
+                ..SubscribeAction::default()
+            };
+            return perform_unsubscribe(ctx, Some(&action), &referer, norm_user, timeout).await;
+        }
+        if scan_complete && page_num <= 50 {
+            return SubscribeResult::new(
+                true,
+                "already_unsubscribed",
+                "PornHub 订阅列表中已不存在该账号",
+            );
+        }
+    }
+
+    SubscribeResult::new(
+        false,
+        "failed",
+        if last_error.is_empty() {
+            "未找到该 PornHub 账号的取消订阅入口".to_owned()
+        } else {
+            format!("获取取消订阅入口失败：{last_error}")
+        },
+    )
 }
 
 pub fn parse_target_type_from_url(final_url: &str) -> Option<String> {

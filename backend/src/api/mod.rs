@@ -124,6 +124,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/overview", get(overview::get_overview))
         .route("/api/subscriptions", get(overview::get_subscriptions))
         .route(
+            "/api/subscriptions/unsubscribe",
+            post(overview::unsubscribe_subscription),
+        )
+        .route(
             "/api/settings",
             get(settings::get_settings).put(settings::update_settings),
         )

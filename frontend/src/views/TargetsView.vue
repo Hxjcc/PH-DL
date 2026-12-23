@@ -49,6 +49,7 @@ import Input from '../components/ui/Input.vue'
 import Textarea from '../components/ui/Textarea.vue'
 import Select from '../components/ui/Select.vue'
 import Switch from '../components/ui/Switch.vue'
+import Checkbox from '../components/ui/Checkbox.vue'
 import Dialog from '../components/ui/Dialog.vue'
 import ConfirmPopover from '../components/ui/ConfirmPopover.vue'
 import SubsPickerModal from '../components/SubsPickerModal.vue'
@@ -477,6 +478,18 @@ const renderAllTargets = ref(typeof requestAnimationFrame !== 'function')
 let cancelTargetsHydrate: (() => void) | null = null
 const activeDeleteTargetId = ref<number | null>(null)
 const deleteTargetPopoverOpen = ref(false)
+const deleteAlsoUnsubscribe = ref(false)
+const deletingTargetId = ref<number | null>(null)
+
+function canUnsubscribeTarget(t: TargetRecord): boolean {
+  return Boolean(
+    t &&
+      t.username &&
+      t.username !== '_currentUser_' &&
+      t.target_type !== 'liked' &&
+      t.target_type !== 'favorites'
+  )
+}
 
 function scheduleFullTargetsRender() {
   if (renderAllTargets.value) return
@@ -490,13 +503,24 @@ function scheduleFullTargetsRender() {
 function warmDeleteTargetPopover(id: number) {
   if (activeDeleteTargetId.value !== id) {
     deleteTargetPopoverOpen.value = false
+    deleteAlsoUnsubscribe.value = false
     activeDeleteTargetId.value = id
   }
 }
 
 function openDeleteTargetPopoverNow(id: number) {
+  if (activeDeleteTargetId.value !== id) {
+    deleteAlsoUnsubscribe.value = false
+  }
   activeDeleteTargetId.value = id
   deleteTargetPopoverOpen.value = true
+}
+
+function handleDeletePopoverChange(open: boolean) {
+  if (!open) {
+    deleteTargetPopoverOpen.value = false
+    deleteAlsoUnsubscribe.value = false
+  }
 }
 
 const pagedTargets = computed(() => {
@@ -1020,13 +1044,34 @@ async function handleSyncBaseline() {
 }
 
 async function handleDelete(t: TargetRecord) {
+  const alsoUnsub = canUnsubscribeTarget(t) && deleteAlsoUnsubscribe.value
+  deleteAlsoUnsubscribe.value = false
+  deleteTargetPopoverOpen.value = false
+  deletingTargetId.value = t.id
   try {
-    await api.deleteTarget(t.id)
+    const res = await api.deleteTarget(t.id, alsoUnsub ? { unsubscribe: true } : undefined)
     targets.value = targets.value.filter((x) => x.id !== t.id)
     store.setTargetsCache(targets.value)
-    store.notify(`已移除 '${targetDisplayName(t)}'`, 'info')
+    const name = targetDisplayName(t)
+    if (alsoUnsub && res?.unsubscribe) {
+      if (res.unsubscribe.ok) {
+        store.clearSubscriptionsCache(t.site === 'xhamster' ? 'xhamster' : 'pornhub')
+        store.notify(`已移除 '${name}' 并取消站内订阅`, 'success')
+      } else {
+        store.notify(
+          `已移除 '${name}'，但站内取消订阅失败：${res.unsubscribe.message || '请稍后重试'}`,
+          'warning'
+        )
+      }
+    } else {
+      store.notify(`已移除 '${name}'`, 'info')
+    }
   } catch (err: unknown) {
     store.notify(getErrorMessage(err), 'error')
+  } finally {
+    if (deletingTargetId.value === t.id) {
+      deletingTargetId.value = null
+    }
   }
 }
 </script>
@@ -1440,29 +1485,39 @@ async function handleDelete(t: TargetRecord) {
                 description="不会删除已有视频的去重历史记录。"
                 confirm-text="移除"
                 :default-open="deleteTargetPopoverOpen"
-                @open-change="(val) => { if (!val) deleteTargetPopoverOpen = false }"
+                @open-change="handleDeletePopoverChange"
                 @confirm="handleDelete(t)"
               >
+                <template v-if="canUnsubscribeTarget(t)" #extra>
+                  <label class="flex items-center gap-2 text-xs leading-4 text-foreground cursor-pointer select-none">
+                    <Checkbox v-model="deleteAlsoUnsubscribe" />
+                    <span>同时取消源站账号订阅</span>
+                  </label>
+                </template>
                 <Button
                   variant="ghost"
                   size="icon"
+                  :disabled="deletingTargetId === t.id"
                   class="h-8 w-8 sm:h-7 sm:w-7 text-muted-foreground hover:text-red-500 hover:bg-red-500/10"
                   title="移除目标"
                 >
-                  <Trash2 class="w-3.5 h-3.5" />
+                  <Loader2 v-if="deletingTargetId === t.id" class="w-3.5 h-3.5 animate-spin" />
+                  <Trash2 v-else class="w-3.5 h-3.5" />
                 </Button>
               </ConfirmPopover>
               <Button
                 v-else
                 variant="ghost"
                 size="icon"
+                :disabled="deletingTargetId === t.id"
                 class="h-8 w-8 sm:h-7 sm:w-7 text-muted-foreground hover:text-red-500 hover:bg-red-500/10"
                 title="移除目标"
                 @pointerenter="warmDeleteTargetPopover(t.id)"
                 @focus="warmDeleteTargetPopover(t.id)"
                 @click="openDeleteTargetPopoverNow(t.id)"
               >
-                <Trash2 class="w-3.5 h-3.5" />
+                <Loader2 v-if="deletingTargetId === t.id" class="w-3.5 h-3.5 animate-spin" />
+                <Trash2 v-else class="w-3.5 h-3.5" />
               </Button>
             </div>
           </div>
@@ -1670,29 +1725,39 @@ async function handleDelete(t: TargetRecord) {
                       description="不会删除已有视频的去重历史记录。"
                       confirm-text="移除"
                       :default-open="deleteTargetPopoverOpen"
-                      @open-change="(val) => { if (!val) deleteTargetPopoverOpen = false }"
+                      @open-change="handleDeletePopoverChange"
                       @confirm="handleDelete(t)"
                     >
+                      <template v-if="canUnsubscribeTarget(t)" #extra>
+                        <label class="flex items-center gap-2 text-xs leading-4 text-foreground cursor-pointer select-none">
+                          <Checkbox v-model="deleteAlsoUnsubscribe" />
+                          <span>同时取消源站账号订阅</span>
+                        </label>
+                      </template>
                       <Button
                         variant="ghost"
                         size="icon"
+                        :disabled="deletingTargetId === t.id"
                         class="h-7 w-7 text-muted-foreground hover:text-red-500 hover:bg-red-500/10"
                         title="移除目标"
                       >
-                        <Trash2 class="w-3.5 h-3.5" />
+                        <Loader2 v-if="deletingTargetId === t.id" class="w-3.5 h-3.5 animate-spin" />
+                        <Trash2 v-else class="w-3.5 h-3.5" />
                       </Button>
                     </ConfirmPopover>
                     <Button
                       v-else
                       variant="ghost"
                       size="icon"
+                      :disabled="deletingTargetId === t.id"
                       class="h-7 w-7 text-muted-foreground hover:text-red-500 hover:bg-red-500/10"
                       title="移除目标"
                       @pointerenter="warmDeleteTargetPopover(t.id)"
                       @focus="warmDeleteTargetPopover(t.id)"
                       @click="openDeleteTargetPopoverNow(t.id)"
                     >
-                      <Trash2 class="w-3.5 h-3.5" />
+                      <Loader2 v-if="deletingTargetId === t.id" class="w-3.5 h-3.5 animate-spin" />
+                      <Trash2 v-else class="w-3.5 h-3.5" />
                     </Button>
                   </div>
                 </td>

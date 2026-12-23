@@ -191,6 +191,11 @@ export interface TargetRecord {
   video_baseline_count?: number
 }
 
+export interface SubscriptionEntityRef {
+  entity_model: string
+  entity_id: number
+}
+
 export interface SubscriptionItem {
   site?: SiteKey
   type: TargetType | 'user'
@@ -199,6 +204,7 @@ export interface SubscriptionItem {
   avatar_url: string
   bound_username?: string
   bound_display_name?: string
+  entities?: SubscriptionEntityRef[]
 }
 
 export interface SubscriptionsResponse {
@@ -207,6 +213,31 @@ export interface SubscriptionsResponse {
   site: SiteKey
   username: string
   subscriptions: SubscriptionItem[]
+}
+
+export interface UnsubscribeRequest {
+  site: SiteKey
+  type: string
+  username: string
+  bound_username?: string
+  display_name?: string
+  entities?: SubscriptionEntityRef[]
+  remove_target?: boolean
+}
+
+export interface UnsubscribeResult {
+  ok: boolean
+  status: string
+  message: string
+}
+
+export interface UnsubscribeResponse extends UnsubscribeResult {
+  removed_target_ids?: number[]
+}
+
+export interface DeleteTargetResponse {
+  deleted: true
+  unsubscribe?: UnsubscribeResult
 }
 
 export type VideoStatus = 'baseline' | 'downloaded' | 'uploaded'

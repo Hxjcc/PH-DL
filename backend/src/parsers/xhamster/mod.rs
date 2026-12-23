@@ -16,11 +16,12 @@ pub use profile::{
     resolve_xhamster_target, resolve_xhamster_target_type, resolve_xhamster_target_with_profile,
 };
 pub use subscriptions::{
-    XH_DEFAULT_CSRF_TOKEN, XH_SUBSCRIBE_API_URL, XHamsterSubscriptionItem,
+    XH_DEFAULT_CSRF_TOKEN, XH_SUBSCRIBE_API_URL, XHamsterSubscriptionItem, XhSubscribeEntity,
     check_xhamster_cookie_valid, check_xhamster_cookie_valid_with_context,
     extract_xhamster_subscribe_action, extract_xhamster_subscribe_action_from_html,
-    fetch_xhamster_subscriptions, fetch_xhamster_subscriptions_detailed,
-    perform_xhamster_subscribe, subscribe_xhamster_from_action,
+    fetch_xhamster_subscriptions, fetch_xhamster_subscriptions_detailed, normalize_xh_entity_model,
+    perform_xhamster_subscribe, subscribe_xhamster_from_action, unsubscribe_xhamster_entity,
+    unsubscribe_xhamster_from_action, unsubscribe_xhamster_target,
 };
 pub use url::{
     XH_ORIGIN, build_xhamster_list_url, build_xhamster_profile_url, build_xhamster_short_page_url,

@@ -3,6 +3,7 @@ import type {
   CookieCheckResult,
   CreateJobRequest,
   CreateTargetRequest,
+  DeleteTargetResponse,
   JobDetailQuery,
   JobDetailResponse,
   JobRecord,
@@ -19,6 +20,8 @@ import type {
   SubscriptionsResponse,
   TargetRecord,
   TempFileEntry,
+  UnsubscribeRequest,
+  UnsubscribeResponse,
   UpdateTargetRequest,
   VideoFilters,
   VideoListResponse,
@@ -112,6 +115,8 @@ export const api = {
     const qs = sp.toString() ? `?${sp.toString()}` : ''
     return request(`/api/subscriptions${qs}`, { cache: 'no-store', signal })
   },
+  unsubscribeSubscription: (payload: UnsubscribeRequest): Promise<UnsubscribeResponse> =>
+    request('/api/subscriptions/unsubscribe', { method: 'POST', body: payload }),
 
   // Targets
   listTargets: (): Promise<ItemsResponse<TargetRecord>> => request('/api/targets'),
@@ -122,7 +127,10 @@ export const api = {
   }> => request('/api/targets/batch', { method: 'POST', body: payload }),
   updateTarget: (id: number, payload: UpdateTargetRequest): Promise<{ target: TargetRecord }> =>
     request(`/api/targets/${id}`, { method: 'PATCH', body: payload }),
-  deleteTarget: (id: number): Promise<{ deleted: true }> => request(`/api/targets/${id}`, { method: 'DELETE' }),
+  deleteTarget: (id: number, options?: { unsubscribe?: boolean }): Promise<DeleteTargetResponse> => {
+    const qs = options?.unsubscribe ? '?unsubscribe=true' : ''
+    return request(`/api/targets/${id}${qs}`, { method: 'DELETE' })
+  },
   syncTargetBaseline: (id: number, pages = ''): Promise<JobResponse> => {
     const qs = pages ? `?pages=${encodeURIComponent(pages)}` : ''
     return request(`/api/targets/${id}/sync-baseline${qs}`, { method: 'POST' })

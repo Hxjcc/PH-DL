@@ -2118,6 +2118,12 @@ async fn subscriptions_xhamster_complete_partial_and_errors() {
                 "avatar_url": "https://ic-ut-nss.xhcdn.com/a/xxx/webp/136/694/167/avatar_150.jpg",
                 "bound_username": "sweethot69",
                 "bound_display_name": "SweetHot69",
+                "entities": [
+                    {
+                        "entity_model": "userModel",
+                        "entity_id": 136694167,
+                    }
+                ],
             },
             {
                 "site": "xhamster",
@@ -2127,6 +2133,7 @@ async fn subscriptions_xhamster_complete_partial_and_errors() {
                 "avatar_url": "https://ic-nss.xhcdn.com/ch.jpg",
                 "bound_username": "",
                 "bound_display_name": "",
+                "entities": [],
             },
         ])
     );

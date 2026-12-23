@@ -1443,6 +1443,36 @@ export const useAppStore = defineStore('app', {
       this.persistCache()
     },
 
+    removeCachedSubscription(site: SiteKey, type: string, username: string) {
+      const targetSite = normalizeSubscriptionSite(site)
+      const normType = String(type || '').trim().toLowerCase()
+      const normUser = String(username || '').trim().toLowerCase()
+      if (!normUser) return
+      let changed = false
+      const next: Record<string, SubscriptionsCacheEntry> = {}
+      for (const [key, entry] of Object.entries(this.subscriptionsCache)) {
+        if (normalizeSubscriptionSite(entry?.site) !== targetSite || !Array.isArray(entry.subscriptions)) {
+          next[key] = entry
+          continue
+        }
+        const filtered = entry.subscriptions.filter((sub) => {
+          const sameUser = String(sub?.username || '').trim().toLowerCase() === normUser
+          const sameType = !normType || String(sub?.type || '').trim().toLowerCase() === normType
+          return !(sameUser && sameType)
+        })
+        if (filtered.length !== entry.subscriptions.length) {
+          changed = true
+          next[key] = { ...entry, subscriptions: filtered }
+        } else {
+          next[key] = entry
+        }
+      }
+      if (changed) {
+        this.subscriptionsCache = next
+        this.persistCache()
+      }
+    },
+
     async loadSubscriptions(username = '', force = false, site: SiteKey = 'pornhub', signal?: AbortSignal): Promise<SubscriptionsResult> {
       const normSite = normalizeSubscriptionSite(site)
       if (normSite === 'pornhub' && !username.trim() && this.settingsCache === null) await this.ensureSettings()

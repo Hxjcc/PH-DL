@@ -944,7 +944,24 @@ pub async fn update_target(
 pub async fn delete_target(
     State(state): State<AppState>,
     Path(target_id): Path<i64>,
+    RawQuery(raw_query): RawQuery,
 ) -> AppResult<Json<Value>> {
+    let query = parse_query(raw_query.as_deref());
+    let should_unsubscribe = query_get(&query, "unsubscribe").is_some_and(|raw| {
+        matches!(
+            raw.trim().to_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    });
+    let target_before_delete = if should_unsubscribe {
+        let Some(target) = state.repo.get_target(target_id).await? else {
+            return Err(AppError::NotFound("目标不存在".to_owned()));
+        };
+        Some(target)
+    } else {
+        None
+    };
+
     let ok = state.repo.delete_target(target_id).await?;
     if !ok {
         return Err(AppError::NotFound("目标不存在".to_owned()));
@@ -959,6 +976,93 @@ pub async fn delete_target(
         .events
         .broadcast("targets_changed", json!({"affects_history": false}));
     state.events.broadcast("overview_changed", json!({}));
+
+    if let Some(target) = target_before_delete {
+        let site = normalize_site(
+            target
+                .get("site")
+                .and_then(Value::as_str)
+                .unwrap_or("pornhub"),
+        );
+        let target_type = target
+            .get("target_type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        let username = target
+            .get("username")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let display_name = target
+            .get("display_name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let label = if !display_name.is_empty() {
+            display_name
+        } else {
+            username.clone()
+        };
+        if !matches!(target_type.as_str(), "liked" | "favorites")
+            && !username.is_empty()
+            && username != "_currentUser_"
+        {
+            let settings = state.repo.get_settings().await?;
+            let site_label = if site == "xhamster" {
+                "xHamster"
+            } else {
+                "PornHub"
+            };
+            let unsub_outcome = match super::overview::execute_site_unsubscribe(
+                &state,
+                &settings,
+                &site,
+                &target_type,
+                &username,
+                "",
+                &[],
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(err) => crate::parsers::pornhub::target::SubscribeResult {
+                    ok: false,
+                    status: "failed".to_owned(),
+                    message: settings.redact_diagnostic(&err.to_string()),
+                    avatar_url: String::new(),
+                    profile_path: String::new(),
+                },
+            };
+            let clean_msg = settings.redact_diagnostic(&unsub_outcome.message);
+            if unsub_outcome.ok {
+                state.events.broadcast("subscriptions_changed", json!({}));
+                state.events.emit_log(
+                    "INFO",
+                    &format!("[站内取消订阅] {site_label} {label}: {clean_msg}"),
+                    None,
+                );
+            } else {
+                state.events.emit_log(
+                    "WARNING",
+                    &format!("[站内取消订阅失败] {site_label} {label}: {clean_msg}"),
+                    None,
+                );
+            }
+            return Ok(Json(json!({
+                "deleted": true,
+                "unsubscribe": {
+                    "ok": unsub_outcome.ok,
+                    "status": unsub_outcome.status,
+                    "message": clean_msg,
+                },
+            })));
+        }
+    }
+
     Ok(Json(json!({"deleted": true})))
 }
 

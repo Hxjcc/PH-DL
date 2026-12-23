@@ -3679,3 +3679,213 @@ async fn websocket_origin_unauth_snapshot_broadcast_resync_and_logout() {
 
     cleanup(state, dir).await;
 }
+
+#[tokio::test]
+async fn subscriptions_unsubscribe_and_target_delete_with_unsubscribe() {
+    let (state, dir) = make_state("unsubscribe-api", None).await;
+    let server = spawn_server(state.clone()).await;
+    let client = http_client();
+    let base = &server.base_url;
+    let (cookie, _) = login(&client, base).await;
+    let headers = cookie_and_origin(&cookie, base);
+
+    let settings_patch = json!({
+        "ph_cookie": "ss=ph_cookie_ok",
+        "ph_logged_in_username": "hxiay",
+        "xh_cookie": "UID=99; x_csrf_token=xh_csrf_1",
+        "xh_logged_in_username": "NativePea222"
+    });
+    state
+        .repo
+        .patch_settings(settings_patch.as_object().unwrap())
+        .await
+        .unwrap();
+
+    let unsub_calls = Arc::new(std::sync::Mutex::new(Vec::<(String, String, String)>::new()));
+    let unsub_calls_c = unsub_calls.clone();
+    state.set_parser_transport(Some(Arc::new(move |req| {
+        let calls = unsub_calls_c.clone();
+        Box::pin(async move {
+            if req.method == "POST" {
+                let body_text = req
+                    .body
+                    .as_deref()
+                    .map(|b| String::from_utf8_lossy(b).into_owned())
+                    .unwrap_or_default();
+                calls
+                    .lock()
+                    .unwrap()
+                    .push((req.method.clone(), req.url.clone(), body_text));
+                if req.url.contains("/api/front/subscribe/entity") {
+                    return Ok(phdl_backend::parsers::client::RawHttpResponse {
+                        status_code: 200,
+                        text: json!({"message": "Unsubscribed"}).to_string(),
+                        final_url: req.url,
+                        ..phdl_backend::parsers::client::RawHttpResponse::default()
+                    });
+                }
+                if req.url.contains("subscribe_remove_json") {
+                    return Ok(phdl_backend::parsers::client::RawHttpResponse {
+                        status_code: 200,
+                        text: json!({"success": "PASS", "message": "Removed"}).to_string(),
+                        final_url: req.url,
+                        ..phdl_backend::parsers::client::RawHttpResponse::default()
+                    });
+                }
+            }
+            if req.url.contains("/model/ph-alice") {
+                return Ok(phdl_backend::parsers::client::RawHttpResponse {
+                    status_code: 200,
+                    text: r#"<button class="buttonBase" data-id="555111" data-login="0"
+                        data-unsubscribe-url="/user/subscribe_remove_json?id=555111&amp;token=phtok"
+                        data-subscribed="1" type="button">Subscribed</button>"#
+                        .to_owned(),
+                    final_url: req.url,
+                    ..phdl_backend::parsers::client::RawHttpResponse::default()
+                });
+            }
+            if req.url.contains("/my/subscriptions/pornstars") {
+                let init = json!({
+                    "layoutPage": { "pornstars": [] },
+                    "paginationProps": { "lastPageNumber": 1 }
+                });
+                return Ok(phdl_backend::parsers::client::RawHttpResponse {
+                    status_code: 200,
+                    text: format!("<script>window.initials={init};</script>"),
+                    final_url: req.url,
+                    ..phdl_backend::parsers::client::RawHttpResponse::default()
+                });
+            }
+            if req.url.contains("/my/subscriptions/channels") {
+                let init = json!({
+                    "layoutPage": { "channels": [] },
+                    "paginationProps": { "lastPageNumber": 1 }
+                });
+                return Ok(phdl_backend::parsers::client::RawHttpResponse {
+                    status_code: 200,
+                    text: format!("<script>window.initials={init};</script>"),
+                    final_url: req.url,
+                    ..phdl_backend::parsers::client::RawHttpResponse::default()
+                });
+            }
+            if req.url.contains("/my/subscriptions/users") {
+                let init = json!({
+                    "subscriptionsUsersCollection": [{
+                        "modelName": "userModel",
+                        "id": 314739930,
+                        "name": "scarlettxxx1",
+                        "pageURL": "https://xhamster.com/users/scarlettxxx1"
+                    }],
+                    "subscriptionsUsersPaging": { "maxPages": 1 }
+                });
+                return Ok(phdl_backend::parsers::client::RawHttpResponse {
+                    status_code: 200,
+                    text: format!("<script>window.initials={init};</script>"),
+                    final_url: req.url,
+                    ..phdl_backend::parsers::client::RawHttpResponse::default()
+                });
+            }
+            Ok(phdl_backend::parsers::client::RawHttpResponse {
+                status_code: 404,
+                text: String::new(),
+                final_url: req.url,
+                ..phdl_backend::parsers::client::RawHttpResponse::default()
+            })
+        })
+    })));
+
+    // Create two local targets
+    let xh_target = state
+        .repo
+        .upsert_target(
+            &TargetUpsert::new("scarlettxxx1")
+                .with_site("xhamster")
+                .with_target_type("creator"),
+        )
+        .await
+        .unwrap();
+    let xh_tid = xh_target["id"].as_i64().unwrap();
+    let ph_target = state
+        .repo
+        .upsert_target(
+            &TargetUpsert::new("ph-alice")
+                .with_site("pornhub")
+                .with_target_type("model"),
+        )
+        .await
+        .unwrap();
+    let ph_tid = ph_target["id"].as_i64().unwrap();
+
+    // 1. GET /api/subscriptions?site=xhamster exposes unsubscribe entities
+    let subs_resp = get(
+        &client,
+        &format!("{base}/api/subscriptions?site=xhamster"),
+        &headers,
+    )
+    .await;
+    assert_eq!(subs_resp.status, 200, "body={}", subs_resp.text());
+    let subs_json = subs_resp.json();
+    assert_eq!(
+        subs_json["subscriptions"][0]["entities"],
+        json!([{"entity_model": "userModel", "entity_id": 314739930}])
+    );
+
+    // 2. POST /api/subscriptions/unsubscribe with remove_target=true removes both remote sub and local target
+    let unsub_resp = post_json(
+        &client,
+        &format!("{base}/api/subscriptions/unsubscribe"),
+        &headers,
+        &json!({
+            "site": "xhamster",
+            "type": "users",
+            "username": "scarlettxxx1",
+            "entities": [{"entity_model": "userModel", "entity_id": 314739930}],
+            "remove_target": true
+        }),
+    )
+    .await;
+    assert_eq!(unsub_resp.status, 200, "body={}", unsub_resp.text());
+    let unsub_json = unsub_resp.json();
+    assert_eq!(unsub_json["ok"], json!(true));
+    assert_eq!(unsub_json["status"], json!("unsubscribed"));
+    assert_eq!(unsub_json["removed_target_ids"], json!([xh_tid]));
+    assert!(state.repo.get_target(xh_tid).await.unwrap().is_none());
+
+    // 3. DELETE /api/targets/{ph_tid}?unsubscribe=true removes local target AND calls PornHub unsubscribe
+    let del_resp = request(
+        &client,
+        wreq::Method::DELETE,
+        &format!("{base}/api/targets/{ph_tid}?unsubscribe=true"),
+        &headers,
+        None,
+    )
+    .await;
+    assert_eq!(del_resp.status, 200, "body={}", del_resp.text());
+    let del_json = del_resp.json();
+    assert_eq!(del_json["deleted"], json!(true));
+    assert_eq!(del_json["unsubscribe"]["ok"], json!(true));
+    assert_eq!(del_json["unsubscribe"]["status"], json!("unsubscribed"));
+    assert!(state.repo.get_target(ph_tid).await.unwrap().is_none());
+
+    // 4. Rejects unsupported collection types (liked / favorites)
+    let bad_resp = post_json(
+        &client,
+        &format!("{base}/api/subscriptions/unsubscribe"),
+        &headers,
+        &json!({ "site": "pornhub", "type": "liked", "username": "_currentUser_" }),
+    )
+    .await;
+    assert_eq!(bad_resp.status, 400);
+
+    let calls = unsub_calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0].1.contains("/api/front/subscribe/entity"));
+    assert!(calls[0].2.contains("\"state\":false"));
+    assert!(
+        calls[1]
+            .1
+            .contains("/user/subscribe_remove_json?id=555111&token=phtok")
+    );
+
+    cleanup(state, dir).await;
+}

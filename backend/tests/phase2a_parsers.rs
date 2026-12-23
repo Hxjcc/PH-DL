@@ -26,8 +26,9 @@ use phdl_backend::parsers::pornhub::list_scanner::{
     extract_video_cards_from_list_page, extract_video_links_from_list_page, scan_list_pages,
 };
 use phdl_backend::parsers::pornhub::target::{
-    SubscribeAction, extract_subscribe_action, fetch_subscriptions, parse_target_type_from_url,
-    perform_subscribe, resolve_target_type, subscribe_from_action,
+    SubscribeAction, extract_subscribe_action, extract_unsubscribe_action, fetch_subscriptions,
+    parse_target_type_from_url, perform_subscribe, perform_unsubscribe, resolve_target_type,
+    subscribe_from_action, unsubscribe_pornhub_target,
 };
 use phdl_backend::parsers::pornhub::video::{
     DetailFetchOptions, collect_video_urls, detect_pornhub_unavailable_reason,
@@ -43,9 +44,10 @@ use phdl_backend::parsers::xhamster::profile::{
     resolve_xhamster_target_with_profile,
 };
 use phdl_backend::parsers::xhamster::subscriptions::{
-    check_xhamster_cookie_valid, check_xhamster_cookie_valid_with_context,
+    XhSubscribeEntity, check_xhamster_cookie_valid, check_xhamster_cookie_valid_with_context,
     extract_xhamster_subscribe_action, fetch_xhamster_subscriptions,
     fetch_xhamster_subscriptions_detailed, subscribe_xhamster_from_action,
+    unsubscribe_xhamster_target,
 };
 use phdl_backend::parsers::xhamster::url::{
     detect_site_from_url, extract_xhamster_viewkey, is_xhamster_short_url, is_xhamster_url,
@@ -1902,6 +1904,7 @@ async fn pornhub_subscribe_action_extraction_and_execution() {
         action,
         SubscribeAction {
             subscribe_url: "/user/subscribe_add_json?id=1495232871&token=tok123".to_owned(),
+            unsubscribe_url: String::new(),
             already_subscribed: false,
             login_required: false,
             creator_id: "1495232871".to_owned(),
@@ -4969,5 +4972,302 @@ async fn http_429_cooldown_blocks_requests_already_waiting_on_semaphore() {
     assert!(
         queued_times.iter().all(|&ms| ms >= 260),
         "queued requests burst during 429 cooldown instead of waiting: {times:?}"
+    );
+}
+
+#[tokio::test]
+async fn pornhub_unsubscribe_action_extraction_and_404_fallback() {
+    let model_html = r#"
+    <button class="buttonBase" data-id="2645214961" data-login="0"
+      data-subscribe-url="/user/subscribe_add_json?id=2645214961&amp;token=tok1"
+      data-unsubscribe-url="/user/subscribe_remove_json?id=2645214961&amp;token=tok1"
+      data-subscribed="1" type="button">Subscribed</button>
+    "#;
+    let action = extract_unsubscribe_action(model_html).unwrap();
+    assert_eq!(
+        action.unsubscribe_url,
+        "/user/subscribe_remove_json?id=2645214961&token=tok1"
+    );
+    assert!(action.already_subscribed);
+
+    let posted = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let posted_c = posted.clone();
+    let ctx = TaskHttpContext::new(
+        TaskHttpClientConfig::default()
+            .site("pornhub")
+            .cookie_str("ss=valid_cookie")
+            .transport(Arc::new(move |req: RawHttpRequest| {
+                let posted = posted_c.clone();
+                Box::pin(async move {
+                    if req.method == "POST" {
+                        posted.lock().unwrap().push((req.method.clone(), req.url.clone()));
+                        return Ok(ok_for(
+                            &req,
+                            json!({"success": "PASS", "message": "Subscription removed."})
+                                .to_string(),
+                        ));
+                    }
+                    if req.url.contains("/pornstar/star-one") {
+                        return Ok(ok_for(
+                            &req,
+                            r#"<button class="buttonBase" data-id="354831" data-login="0"
+                                 data-unsubscribe-url="/api/v1/pornstar/354831/subscribe_remove_json?token=pstok"
+                                 data-subscribed="1" type="button">Subscribed</button>"#,
+                        ));
+                    }
+                    if req.url.contains("/model/gone-model") || req.url.contains("/pornstar/gone-model")
+                    {
+                        return Ok(RawHttpResponse {
+                            status_code: 404,
+                            text: "not found".to_owned(),
+                            final_url: req.url,
+                            ..RawHttpResponse::default()
+                        });
+                    }
+                    if req.url.contains("/users/hxiay/subscriptions?page=1") {
+                        return Ok(ok_for(
+                            &req,
+                            r#"<html><body>
+                              <script>var u = "\/user\/subscribe_remove_json?token=fallbacktok";</script>
+                              <ul id="moreData">
+                                <li>
+                                  <div class="user-flag">
+                                    <a class="userLink" href="/model/gone-model" data-userid="99887766">
+                                      <img alt="Gone Model" src="/a.jpg">
+                                    </a>
+                                  </div>
+                                </li>
+                              </ul>
+                            </body></html>"#,
+                        ));
+                    }
+                    Ok(ok_for(&req, "<html><body></body></html>"))
+                })
+            })),
+    )
+    .unwrap();
+
+    // Direct perform_unsubscribe
+    let direct = perform_unsubscribe(
+        &ctx,
+        Some(&action),
+        "https://www.pornhub.com/model/test",
+        "test",
+        10.0,
+    )
+    .await;
+    assert!(direct.ok, "direct={direct:?}");
+    assert_eq!(direct.status, "unsubscribed");
+
+    // Pornstar profile -> /api/v1/pornstar/<id>/subscribe_remove_json
+    let ps = unsubscribe_pornhub_target(
+        &ctx,
+        "pornstar",
+        "star-one",
+        "hxiay",
+        &SelectorSettings::default(),
+        10.0,
+    )
+    .await;
+    assert!(ps.ok, "ps={ps:?}");
+    assert_eq!(ps.status, "unsubscribed");
+
+    // 404 deleted model -> falls back to /users/hxiay/subscriptions and extracts data-userid + token
+    let gone = unsubscribe_pornhub_target(
+        &ctx,
+        "model",
+        "gone-model",
+        "hxiay",
+        &SelectorSettings::default(),
+        10.0,
+    )
+    .await;
+    assert!(gone.ok, "gone={gone:?}");
+    assert_eq!(gone.status, "unsubscribed");
+
+    let urls: Vec<String> = posted
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, u)| u.clone())
+        .collect();
+    assert_eq!(
+        urls,
+        vec![
+            "https://www.pornhub.com/user/subscribe_remove_json?id=2645214961&token=tok1",
+            "https://www.pornhub.com/api/v1/pornstar/354831/subscribe_remove_json?token=pstok",
+            "https://www.pornhub.com/user/subscribe_remove_json?id=99887766&token=fallbacktok",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn xhamster_unsubscribe_handles_creator_plus_bound_user_and_404_ghost_user() {
+    let calls = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let calls_c = calls.clone();
+    let ctx = TaskHttpContext::new(
+        TaskHttpClientConfig::default()
+            .site("xhamster")
+            .cookie_str("UID=123; x_csrf_token=tok_xh")
+            .transport(Arc::new(move |req: RawHttpRequest| {
+                let calls = calls_c.clone();
+                Box::pin(async move {
+                    if req.url.contains("/api/front/subscribe/entity") {
+                        let body_text = req
+                            .body
+                            .as_deref()
+                            .map(|b| String::from_utf8_lossy(b).into_owned())
+                            .unwrap_or_default();
+                        let body: Value = serde_json::from_str(&body_text).unwrap_or(Value::Null);
+                        let csrf = req
+                            .headers
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("X-CSRF-Token"))
+                            .map(|(_, v)| v.clone())
+                            .unwrap_or_default();
+                        calls.lock().unwrap().push((csrf, body));
+                        return Ok(ok_for(&req, json!({"message": "Unsubscribed"}).to_string()));
+                    }
+                    if req.url.contains("/my/subscriptions/pornstars") {
+                        let initials = json!({
+                            "layoutPage": {
+                                "pornstars": [{
+                                    "id": 376970,
+                                    "type": "creator",
+                                    "inurl": "darkscorpion",
+                                    "name": "DarkScorpion",
+                                    "pageURL": "https://xhamster.com/creators/darkscorpion",
+                                    "subscriptionModel": {
+                                        "modelName": "pornstarModel",
+                                        "id": 376970,
+                                        "subscribed": true
+                                    },
+                                    "displayUserModel": {
+                                        "id": 550011,
+                                        "name": "ScorpionDark11",
+                                        "pageURL": "https://xhamster.com/users/scorpiondark11"
+                                    }
+                                }]
+                            },
+                            "paginationProps": { "lastPageNumber": 1 }
+                        });
+                        return Ok(ok_for(
+                            &req,
+                            format!("<script>window.initials={initials};</script>"),
+                        ));
+                    }
+                    if req.url.contains("/my/subscriptions/channels") {
+                        let initials = json!({
+                            "layoutPage": { "channels": [] },
+                            "paginationProps": { "lastPageNumber": 1 }
+                        });
+                        return Ok(ok_for(
+                            &req,
+                            format!("<script>window.initials={initials};</script>"),
+                        ));
+                    }
+                    if req.url.contains("/my/subscriptions/users") {
+                        let initials = json!({
+                            "subscriptionsUsersCollection": [
+                                {
+                                    "modelName": "userModel",
+                                    "id": 550011,
+                                    "name": "ScorpionDark11",
+                                    "pageURL": "https://xhamster.com/users/scorpiondark11"
+                                },
+                                {
+                                    "modelName": "userModel",
+                                    "id": 314739930,
+                                    "name": "scarlettxxx1",
+                                    "pageURL": "https://xhamster.com/users/scarlettxxx1"
+                                }
+                            ],
+                            "subscriptionsUsersPaging": { "maxPages": 1 }
+                        });
+                        return Ok(ok_for(
+                            &req,
+                            format!("<script>window.initials={initials};</script>"),
+                        ));
+                    }
+                    Ok(RawHttpResponse {
+                        status_code: 404,
+                        text: String::new(),
+                        final_url: req.url,
+                        ..RawHttpResponse::default()
+                    })
+                })
+            })),
+    )
+    .unwrap();
+
+    // 1. Detailed fetch captures both creator entity and bound user entity
+    let subs = fetch_xhamster_subscriptions_detailed(&ctx, 10.0)
+        .await
+        .unwrap();
+    assert_eq!(subs.items.len(), 2);
+    let creator = subs
+        .items
+        .iter()
+        .find(|i| i.username == "darkscorpion")
+        .unwrap();
+    assert_eq!(
+        creator.unsubscribe_entities(),
+        vec![
+            XhSubscribeEntity {
+                entity_model: "pornstarModel".to_owned(),
+                entity_id: 376970,
+            },
+            XhSubscribeEntity {
+                entity_model: "userModel".to_owned(),
+                entity_id: 550011,
+            },
+        ]
+    );
+    let ghost = subs
+        .items
+        .iter()
+        .find(|i| i.username == "scarlettxxx1")
+        .unwrap();
+    assert_eq!(
+        ghost.unsubscribe_entities(),
+        vec![XhSubscribeEntity {
+            entity_model: "userModel".to_owned(),
+            entity_id: 314739930,
+        }]
+    );
+
+    // 2. Unsubscribing Creator +1 with hinted entities cancels both pornstarModel and userModel
+    let res1 = unsubscribe_xhamster_target(
+        &ctx,
+        "creator",
+        "darkscorpion",
+        "scorpiondark11",
+        &creator.unsubscribe_entities(),
+        10.0,
+    )
+    .await;
+    assert!(res1.ok, "res1={res1:?}");
+    assert_eq!(res1.status, "unsubscribed");
+
+    // 3. Unsubscribing a 404 creator target with NO hinted entities (e.g. from TargetsView)
+    //    resolves the remaining bound userModel via /my/subscriptions/users!
+    let res2 = unsubscribe_xhamster_target(&ctx, "creator", "scarlettxxx1", "", &[], 10.0).await;
+    assert!(res2.ok, "res2={res2:?}");
+    assert_eq!(res2.status, "unsubscribed");
+
+    let recorded = calls.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 3);
+    assert!(recorded.iter().all(|(csrf, _)| csrf == "tok_xh"));
+    assert_eq!(
+        recorded[0].1,
+        json!({"entityModel": "pornstarModel", "entityID": 376970, "state": false})
+    );
+    assert_eq!(
+        recorded[1].1,
+        json!({"entityModel": "userModel", "entityID": 550011, "state": false})
+    );
+    assert_eq!(
+        recorded[2].1,
+        json!({"entityModel": "userModel", "entityID": 314739930, "state": false})
     );
 }

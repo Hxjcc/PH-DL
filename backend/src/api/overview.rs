@@ -2,14 +2,19 @@
 
 use axum::Json;
 use axum::extract::{RawQuery, State};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::config::RuntimeSettings;
 use crate::db::repo::normalize_site;
 use crate::error::{AppError, AppResult};
 use crate::parsers::client::{TaskHttpClientConfig, TaskHttpContext};
-use crate::parsers::pornhub::target::{SubscriptionFetchError, fetch_subscriptions};
-use crate::parsers::xhamster::subscriptions::fetch_xhamster_subscriptions_detailed;
+use crate::parsers::pornhub::target::{
+    SubscribeResult, SubscriptionFetchError, fetch_subscriptions, unsubscribe_pornhub_target,
+};
+use crate::parsers::xhamster::subscriptions::{
+    XhSubscribeEntity, fetch_xhamster_subscriptions_detailed, unsubscribe_xhamster_target,
+};
 use crate::state::{AppState, CookieStatus};
 
 use super::{parse_query, query_get};
@@ -168,6 +173,7 @@ pub async fn get_subscriptions(
                     "avatar_url": item.avatar_url,
                     "bound_username": item.bound_username,
                     "bound_display_name": item.bound_display_name,
+                    "entities": item.unsubscribe_entities(),
                 })
             })
             .collect();
@@ -222,5 +228,205 @@ pub async fn get_subscriptions(
         "site": "pornhub",
         "username": source_user,
         "subscriptions": subscriptions,
+    })))
+}
+
+fn default_unsub_site() -> String {
+    "pornhub".to_owned()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UnsubscribeRequest {
+    #[serde(default = "default_unsub_site")]
+    pub site: String,
+    #[serde(rename = "type", default)]
+    pub target_type: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub bound_username: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub entities: Vec<XhSubscribeEntity>,
+    #[serde(default)]
+    pub remove_target: bool,
+}
+
+pub(crate) async fn execute_site_unsubscribe(
+    state: &AppState,
+    settings: &RuntimeSettings,
+    site: &str,
+    target_type: &str,
+    username: &str,
+    bound_username: &str,
+    hinted_entities: &[XhSubscribeEntity],
+) -> AppResult<SubscribeResult> {
+    let norm_site = normalize_site(site);
+    if norm_site == "xhamster" {
+        let xh_cookie = settings.xh_cookie.trim();
+        if xh_cookie.is_empty() {
+            return Ok(SubscribeResult {
+                ok: false,
+                status: "login_required".to_owned(),
+                message: "请前往【系统设置 → Cookie 与账号】刷新 xHamster 登录或导入有效 Cookie"
+                    .to_owned(),
+                avatar_url: String::new(),
+                profile_path: String::new(),
+            });
+        }
+        let ctx = subscriptions_context(state, settings, "xhamster", xh_cookie)?;
+        return Ok(unsubscribe_xhamster_target(
+            &ctx,
+            target_type,
+            username,
+            bound_username,
+            hinted_entities,
+            settings.request_timeout,
+        )
+        .await);
+    }
+
+    let ph_cookie = settings.ph_cookie.trim();
+    if ph_cookie.is_empty() {
+        return Ok(SubscribeResult {
+            ok: false,
+            status: "login_required".to_owned(),
+            message: "请先在【系统设置】中配置有效 PornHub Cookie".to_owned(),
+            avatar_url: String::new(),
+            profile_path: String::new(),
+        });
+    }
+    let logged_in_user = if !settings.ph_logged_in_username.trim().is_empty() {
+        settings.ph_logged_in_username.trim()
+    } else {
+        settings.ph_username.trim()
+    };
+    let ctx = subscriptions_context(state, settings, "pornhub", ph_cookie)?;
+    Ok(unsubscribe_pornhub_target(
+        &ctx,
+        target_type,
+        username,
+        logged_in_user,
+        &settings.selectors,
+        settings.request_timeout,
+    )
+    .await)
+}
+
+pub async fn unsubscribe_subscription(
+    State(state): State<AppState>,
+    Json(payload): Json<UnsubscribeRequest>,
+) -> AppResult<Json<Value>> {
+    let norm_site = normalize_site(&payload.site);
+    let norm_type = payload.target_type.trim().to_lowercase();
+    let norm_user = payload.username.trim().to_owned();
+    let norm_bound = payload.bound_username.trim().to_owned();
+    if matches!(norm_type.as_str(), "liked" | "favorites") || norm_user == "_currentUser_" {
+        return Err(AppError::BadRequest("该类型不支持取消站内订阅".to_owned()));
+    }
+    if norm_user.is_empty() && (norm_site != "xhamster" || payload.entities.is_empty()) {
+        return Err(AppError::BadRequest("缺少要取消订阅的用户名".to_owned()));
+    }
+
+    let settings = state.repo.get_settings().await?;
+    let result = execute_site_unsubscribe(
+        &state,
+        &settings,
+        &norm_site,
+        &norm_type,
+        &norm_user,
+        &norm_bound,
+        &payload.entities,
+    )
+    .await?;
+
+    let display = if !payload.display_name.trim().is_empty() {
+        payload.display_name.trim().to_owned()
+    } else if !norm_user.is_empty() {
+        norm_user.clone()
+    } else {
+        "目标".to_owned()
+    };
+    let site_label = if norm_site == "xhamster" {
+        "xHamster"
+    } else {
+        "PornHub"
+    };
+
+    if !result.ok {
+        let msg = settings.redact_diagnostic(&result.message);
+        state.events.emit_log(
+            "WARNING",
+            &format!("[站内取消订阅失败] {site_label} {display}: {msg}"),
+            None,
+        );
+        if result.status == "login_required" {
+            return Err(AppError::BadRequest(msg));
+        }
+        return Err(AppError::BadGateway(msg));
+    }
+
+    let mut removed_target_ids: Vec<i64> = Vec::new();
+    if payload.remove_target {
+        let existing = state
+            .repo
+            .list_targets_filtered(false, Some(&norm_site), false)
+            .await?;
+        let data_dir = state.env.resolved_data_dir();
+        for row in existing {
+            let row_type = row
+                .get("target_type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_lowercase();
+            if matches!(row_type.as_str(), "liked" | "favorites") {
+                continue;
+            }
+            let row_user = row
+                .get("username")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let matches_user = (!norm_user.is_empty() && row_user.eq_ignore_ascii_case(&norm_user))
+                || (!norm_bound.is_empty() && row_user.eq_ignore_ascii_case(&norm_bound));
+            if !matches_user {
+                continue;
+            }
+            if let Some(tid) = row.get("id").and_then(Value::as_i64)
+                && state.repo.delete_target(tid).await?
+            {
+                state
+                    .avatars
+                    .remove_target_avatar_files(&data_dir, tid)
+                    .await;
+                removed_target_ids.push(tid);
+            }
+        }
+        if !removed_target_ids.is_empty() {
+            state.events.broadcast("history_changed", json!({}));
+            state
+                .events
+                .broadcast("targets_changed", json!({"affects_history": false}));
+            state.events.broadcast("overview_changed", json!({}));
+        }
+    }
+
+    state.events.broadcast("subscriptions_changed", json!({}));
+    state.events.emit_log(
+        "INFO",
+        &format!(
+            "[站内取消订阅] {site_label} {display}: {}",
+            settings.redact_diagnostic(&result.message)
+        ),
+        None,
+    );
+
+    Ok(Json(json!({
+        "ok": true,
+        "status": result.status,
+        "message": result.message,
+        "removed_target_ids": removed_target_ids,
     })))
 }

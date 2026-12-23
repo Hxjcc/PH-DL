@@ -12,8 +12,9 @@ pub use list_scanner::{
 };
 pub use target::{
     PH_ORIGIN, SubscribeAction, SubscribeResult, SubscriptionFetchError, SubscriptionList,
-    extract_subscribe_action, fetch_subscriptions, parse_target_type_from_url, perform_subscribe,
-    resolve_target_type, subscribe_from_action,
+    extract_subscribe_action, extract_unsubscribe_action, fetch_subscriptions,
+    parse_target_type_from_url, perform_subscribe, perform_unsubscribe, resolve_target_type,
+    subscribe_from_action, unsubscribe_pornhub_target,
 };
 pub use video::{
     DetailFetchOptions, MediaSource, VideoDetail, build_video_page_url, collect_video_urls,

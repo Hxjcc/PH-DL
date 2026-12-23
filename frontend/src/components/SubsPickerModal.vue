@@ -2,7 +2,8 @@
 import { getErrorMessage } from '../utils/errors'
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { onViewDeactivated } from '../composables/useViewActivation'
-import { Search, Check, RefreshCw, UserRound, Camera } from 'lucide-vue-next'
+import { Search, Check, RefreshCw, UserRound, Camera, UserMinus } from 'lucide-vue-next'
+import { api } from '../api/client'
 import { useAppStore } from '../stores/app'
 import type { SiteKey, SubscriptionItem, TargetRecord } from '../types/api'
 import { targetTypeMeta } from '../utils/format'
@@ -14,6 +15,8 @@ import Input from './ui/Input.vue'
 import Select from './ui/Select.vue'
 import Button from './ui/Button.vue'
 import Badge from './ui/Badge.vue'
+import Checkbox from './ui/Checkbox.vue'
+import ConfirmPopover from './ui/ConfirmPopover.vue'
 import Switch from './ui/Switch.vue'
 import Spinner from './ui/Spinner.vue'
 import SegmentedControl from './ui/SegmentedControl.vue'
@@ -54,6 +57,10 @@ const baselinePagesValid = ref(true)
 const fetchedAt = ref(0)
 const fromCache = ref(false)
 const failedAvatarUrls = ref(new Set<string>())
+const activeUnsubSubKey = ref<string | null>(null)
+const unsubPopoverOpen = ref(false)
+const unsubRemoveTarget = ref(false)
+const unsubscribingKey = ref<string | null>(null)
 let requestVersion = 0
 let subscriptionRequest: AbortController | null = null
 
@@ -234,6 +241,9 @@ function switchSite(nextSite: SiteKey) {
   activeSite.value = nextSite
   items.value = []
   selected.value = new Set()
+  activeUnsubSubKey.value = null
+  unsubPopoverOpen.value = false
+  unsubRemoveTarget.value = false
   query.value = ''
   typeFilter.value = 'all'
   trackFilter.value = 'all'
@@ -249,6 +259,9 @@ watch(() => props.open, (isOpen) => {
     failedAvatarUrls.value.clear()
     selected.value = new Set()
     items.value = []
+    activeUnsubSubKey.value = null
+    unsubPopoverOpen.value = false
+    unsubRemoveTarget.value = false
     query.value = ''
     typeFilter.value = 'all'
     trackFilter.value = 'all'
@@ -260,6 +273,9 @@ watch(() => props.open, (isOpen) => {
     loadSubs()
   } else {
     cancelSubscriptionRequest()
+    activeUnsubSubKey.value = null
+    unsubPopoverOpen.value = false
+    unsubRemoveTarget.value = false
   }
 }, { immediate: true })
 
@@ -317,6 +333,81 @@ function selectAllFiltered() {
   selected.value = new Set([...selected.value, ...filtered.value.map(subKey)])
 }
 function clearSelection() { selected.value = new Set() }
+
+function warmUnsubPopover(key: string) {
+  if (activeUnsubSubKey.value !== key) {
+    unsubPopoverOpen.value = false
+    unsubRemoveTarget.value = false
+    activeUnsubSubKey.value = key
+  }
+}
+
+function openUnsubPopoverNow(key: string) {
+  if (activeUnsubSubKey.value !== key) {
+    unsubRemoveTarget.value = false
+  }
+  activeUnsubSubKey.value = key
+  unsubPopoverOpen.value = true
+}
+
+function handleUnsubPopoverChange(open: boolean) {
+  if (!open) {
+    unsubPopoverOpen.value = false
+    unsubRemoveTarget.value = false
+  }
+}
+
+function unsubscribeDescription(sub: SubscriptionItem) {
+  const siteName = activeSite.value === 'xhamster' ? 'xHamster' : 'PornHub'
+  const bound = boundUserLabel(sub)
+  if (activeSite.value === 'xhamster' && bound) {
+    return `将从当前 ${siteName} 账号取消订阅该创作者及关联上传号（${bound}）。`
+  }
+  return `将从当前 ${siteName} 账号取消订阅。`
+}
+
+async function handleUnsubscribe(sub: SubscriptionItem) {
+  const key = subKey(sub)
+  if (unsubscribingKey.value) return
+  const removeTarget = Boolean(trackedTargetFor(sub) && unsubRemoveTarget.value)
+  unsubRemoveTarget.value = false
+  unsubPopoverOpen.value = false
+  unsubscribingKey.value = key
+  const site = activeSite.value
+  const label = sub.display_name || sub.username
+  try {
+    const res = await api.unsubscribeSubscription({
+      site,
+      type: sub.type,
+      username: sub.username,
+      bound_username: sub.bound_username || '',
+      display_name: label,
+      entities: sub.entities || [],
+      remove_target: removeTarget,
+    })
+    items.value = items.value.filter((it) => subKey(it) !== key)
+    if (selected.value.has(key)) {
+      const nextSel = new Set(selected.value)
+      nextSel.delete(key)
+      selected.value = nextSel
+    }
+    store.removeCachedSubscription(site, sub.type, sub.username)
+    const removedIds = res.removed_target_ids || []
+    if (removedIds.length > 0 && Array.isArray(store.targetsCache)) {
+      const idSet = new Set(removedIds)
+      store.setTargetsCache(store.targetsCache.filter((t) => !idSet.has(t.id)))
+    }
+    const suffix = removedIds.length > 0 ? '，并已移除本地追更' : ''
+    store.notify(`已取消站内订阅「${label}」${suffix}`, 'success')
+  } catch (err: unknown) {
+    store.notify(getErrorMessage(err, '取消站内订阅失败'), 'error')
+  } finally {
+    if (unsubscribingKey.value === key) {
+      unsubscribingKey.value = null
+    }
+  }
+}
+
 function confirm() {
   if (props.showBaselineOption && initBaseline.value && !baselinePagesValid.value) return
   const picked = availableItems.value
@@ -452,79 +543,125 @@ function confirm() {
           {{ error ? '获取失败，可点击“刷新订阅”重试' : availableItems.length ? '没有符合筛选条件的订阅' : '该账号暂无可导入的订阅' }}
         </div>
         <div v-else class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-          <button
+          <div
             v-for="sub in filtered"
             :key="subKey(sub)"
-            type="button"
-            :aria-pressed="selected.has(subKey(sub))"
             :class="[
-              'flex min-w-0 items-center gap-2.5 sm:gap-3 rounded-xl border px-2.5 sm:px-3 py-2.5 sm:py-3 text-left transition-colors cursor-pointer',
+              'group flex min-w-0 items-center rounded-xl border transition-colors',
               selected.has(subKey(sub)) ? 'border-brand/45 bg-brand/5 text-foreground' : 'border-border bg-card text-foreground hover:bg-accent',
             ]"
-            @click="toggle(sub)"
           >
-            <span class="relative shrink-0">
-              <SoftAvatar
-                :src="avatarDisplayFor(sub).primary"
-                :fallback-src="avatarDisplayFor(sub).fallback"
-                :width="40"
-                :height="40"
-                loading="lazy"
-                container-class="w-9 h-9 sm:w-10 sm:h-10 rounded-full"
-                fallback-class="bg-secondary text-sm font-semibold text-muted-foreground"
-              >
-                <template #fallback>
-                  <span>{{ (sub.display_name || sub.username).slice(0, 1).toUpperCase() }}</span>
-                </template>
-              </SoftAvatar>
-              <span v-if="selected.has(subKey(sub))" class="absolute -bottom-0.5 -right-0.5 flex w-4 h-4 items-center justify-center rounded-full bg-primary text-primary-foreground ring-2 ring-card" aria-hidden="true">
-                <Check class="w-2.5 h-2.5" />
+            <button
+              type="button"
+              :aria-pressed="selected.has(subKey(sub))"
+              class="flex min-w-0 flex-1 items-center gap-2.5 sm:gap-3 rounded-l-xl px-2.5 sm:px-3 py-2.5 sm:py-3 text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/40"
+              @click="toggle(sub)"
+            >
+              <span class="relative shrink-0">
+                <SoftAvatar
+                  :src="avatarDisplayFor(sub).primary"
+                  :fallback-src="avatarDisplayFor(sub).fallback"
+                  :width="40"
+                  :height="40"
+                  loading="lazy"
+                  container-class="w-9 h-9 sm:w-10 sm:h-10 rounded-full"
+                  fallback-class="bg-secondary text-sm font-semibold text-muted-foreground"
+                >
+                  <template #fallback>
+                    <span>{{ (sub.display_name || sub.username).slice(0, 1).toUpperCase() }}</span>
+                  </template>
+                </SoftAvatar>
+                <span v-if="selected.has(subKey(sub))" class="absolute -bottom-0.5 -right-0.5 flex w-4 h-4 items-center justify-center rounded-full bg-primary text-primary-foreground ring-2 ring-card" aria-hidden="true">
+                  <Check class="w-2.5 h-2.5" />
+                </span>
               </span>
-            </span>
-            <span class="min-w-0 flex-1">
-              <span class="block truncate text-sm font-medium" :title="sub.display_name || sub.username">{{ sub.display_name || sub.username }}</span>
-              <span
-                v-if="matchedBoundUserLabel(sub)"
-                class="mt-0.5 block truncate text-[11px] font-medium text-foreground"
-                :title="`已自动合并绑定上传号 ${matchedBoundUserLabel(sub)}`"
-              >
-                匹配上传号 · {{ matchedBoundUserLabel(sub) }}
-              </span>
-              <span
-                v-else-if="sub.display_name && sub.display_name !== sub.username"
-                class="mt-0.5 block truncate text-[11px] text-muted-foreground"
-                :title="boundUserLabel(sub) ? `${sub.username}（已自动合并绑定上传号 ${boundUserLabel(sub)}）` : sub.username"
-              >
-                {{ sub.username }}
-              </span>
-            </span>
-            <span class="flex shrink-0 items-center gap-1 sm:gap-1.5">
-              <span
-                v-if="trackedTargetFor(sub)"
-                :class="[
-                  'inline-flex items-center gap-1 rounded-full border px-1.5 sm:px-2 py-0.5 text-[10px] font-medium whitespace-nowrap',
-                  trackedTargetFor(sub)?.enabled
-                    ? 'border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                    : 'border-border bg-secondary text-muted-foreground',
-                ]"
-              >
+              <span class="min-w-0 flex-1">
+                <span class="block truncate text-sm font-medium" :title="sub.display_name || sub.username">{{ sub.display_name || sub.username }}</span>
                 <span
-                  :class="[
-                    'h-1.5 w-1.5 rounded-full',
-                    trackedTargetFor(sub)?.enabled ? 'bg-emerald-500' : 'bg-zinc-400',
-                  ]"
-                />
-                {{ trackedTargetFor(sub)?.enabled ? '已追更' : '已暂停' }}
+                  v-if="matchedBoundUserLabel(sub)"
+                  class="mt-0.5 block truncate text-[11px] font-medium text-foreground"
+                  :title="`已自动合并绑定上传号 ${matchedBoundUserLabel(sub)}`"
+                >
+                  匹配上传号 · {{ matchedBoundUserLabel(sub) }}
+                </span>
+                <span
+                  v-else-if="sub.display_name && sub.display_name !== sub.username"
+                  class="mt-0.5 block truncate text-[11px] text-muted-foreground"
+                  :title="boundUserLabel(sub) ? `${sub.username}（已自动合并绑定上传号 ${boundUserLabel(sub)}）` : sub.username"
+                >
+                  {{ sub.username }}
+                </span>
               </span>
-              <Badge
-                variant="outline"
-                class="h-6 shrink-0 rounded-md px-1.5 sm:px-2 text-[11px] sm:text-xs"
-                :title="boundUserLabel(sub) ? `已自动合并绑定上传号 ${boundUserLabel(sub)}，下载与追更自动同步两边视频` : undefined"
+              <span class="flex shrink-0 items-center gap-1 sm:gap-1.5">
+                <span
+                  v-if="trackedTargetFor(sub)"
+                  :class="[
+                    'inline-flex items-center gap-1 rounded-full border px-1.5 sm:px-2 py-0.5 text-[10px] font-medium whitespace-nowrap',
+                    trackedTargetFor(sub)?.enabled
+                      ? 'border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                      : 'border-border bg-secondary text-muted-foreground',
+                  ]"
+                >
+                  <span
+                    :class="[
+                      'h-1.5 w-1.5 rounded-full',
+                      trackedTargetFor(sub)?.enabled ? 'bg-emerald-500' : 'bg-zinc-400',
+                    ]"
+                  />
+                  {{ trackedTargetFor(sub)?.enabled ? '已追更' : '已暂停' }}
+                </span>
+                <Badge
+                  variant="outline"
+                  class="h-6 shrink-0 rounded-md px-1.5 sm:px-2 text-[11px] sm:text-xs"
+                  :title="boundUserLabel(sub) ? `已自动合并绑定上传号 ${boundUserLabel(sub)}，下载与追更自动同步两边视频` : undefined"
+                >
+                  {{ targetTypeMeta(sub.type) }}<span v-if="boundUserLabel(sub)" class="ml-0.5 opacity-70">+1</span>
+                </Badge>
+              </span>
+            </button>
+            <div class="shrink-0 pr-2">
+              <ConfirmPopover
+                v-if="activeUnsubSubKey === subKey(sub)"
+                :title="`取消站内订阅「${sub.display_name || sub.username}」？`"
+                :description="unsubscribeDescription(sub)"
+                confirm-text="取消订阅"
+                :default-open="unsubPopoverOpen"
+                @open-change="handleUnsubPopoverChange"
+                @confirm="handleUnsubscribe(sub)"
               >
-                {{ targetTypeMeta(sub.type) }}<span v-if="boundUserLabel(sub)" class="ml-0.5 opacity-70">+1</span>
-              </Badge>
-            </span>
-          </button>
+                <template v-if="trackedTargetFor(sub)" #extra>
+                  <label class="flex items-center gap-2 text-xs leading-4 text-foreground cursor-pointer select-none">
+                    <Checkbox v-model="unsubRemoveTarget" />
+                    <span>同时移除本地追更目标</span>
+                  </label>
+                </template>
+                <button
+                  type="button"
+                  :disabled="unsubscribingKey !== null"
+                  :aria-label="`取消站内订阅 ${sub.display_name || sub.username}`"
+                  :title="`取消站内订阅 ${sub.display_name || sub.username}`"
+                  class="inline-flex h-7 w-7 items-center justify-center rounded-lg text-muted-foreground/75 transition-colors hover:bg-red-500/10 hover:text-red-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500/35 cursor-pointer disabled:pointer-events-none disabled:opacity-50"
+                >
+                  <Spinner v-if="unsubscribingKey === subKey(sub)" class="w-3.5 h-3.5" />
+                  <UserMinus v-else class="w-3.5 h-3.5" />
+                </button>
+              </ConfirmPopover>
+              <button
+                v-else
+                type="button"
+                :disabled="unsubscribingKey !== null"
+                :aria-label="`取消站内订阅 ${sub.display_name || sub.username}`"
+                :title="`取消站内订阅 ${sub.display_name || sub.username}`"
+                class="inline-flex h-7 w-7 items-center justify-center rounded-lg text-muted-foreground/75 transition-colors hover:bg-red-500/10 hover:text-red-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500/35 cursor-pointer disabled:pointer-events-none disabled:opacity-50"
+                @pointerenter="warmUnsubPopover(subKey(sub))"
+                @focus="warmUnsubPopover(subKey(sub))"
+                @click="openUnsubPopoverNow(subKey(sub))"
+              >
+                <Spinner v-if="unsubscribingKey === subKey(sub)" class="w-3.5 h-3.5" />
+                <UserMinus v-else class="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
         </div>
       </div>
 
