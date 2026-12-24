@@ -1330,6 +1330,7 @@ async fn temp_files_endpoints_409_in_use_cancel_and_retry_failed_in_place() {
     assert_eq!(cleared["removed"], json!(1));
 
     // Now test in-place retry-failed: fail first download, then succeed on retry-failed!
+    let retry_events = state.events.subscribe();
     let dl_calls = Arc::new(AtomicUsize::new(0));
     let dl_calls_c = dl_calls.clone();
     let transport: TaskTransportFn = Arc::new(move |req: RawHttpRequest| {
@@ -1408,6 +1409,24 @@ async fn temp_files_endpoints_409_in_use_cancel_and_retry_failed_in_place() {
     let failed_job = wait_job_finished(&state.repo, jid, Duration::from_secs(10)).await;
     assert_eq!(failed_job["status"], json!("partial_failed"));
     assert_eq!(failed_job["failed_items"], json!(1));
+    let mut attempts = 0;
+    let mut saw_pending_retry = false;
+    while let Some(event) = retry_events.try_pop() {
+        let data = &event["data"];
+        if event["type"] == "item_updated" && data["job_id"] == jid {
+            match data["status"].as_str() {
+                Some("downloading") => attempts += 1,
+                Some("pending") if attempts == 1 => saw_pending_retry = true,
+                Some("failed") => assert_eq!(attempts, 2, "automatic retry still available"),
+                _ => {}
+            }
+        }
+        if event["type"] == "job_updated" && data["id"] == jid && attempts < 2 {
+            assert_eq!(data["failed_items"], 0);
+        }
+    }
+    state.events.unsubscribe(&retry_events);
+    assert!(saw_pending_retry);
     assert_eq!(
         dl_calls.load(Ordering::SeqCst),
         2,
@@ -4832,6 +4851,7 @@ async fn remote_cooldown_persists_across_jobs_and_resumes_after_expiry_or_manual
     // Jobs 2 and 3 run inside the same cooldown window and pick up the
     // pending local file. They must not issue any new rclone copy nor clear
     // the cooldown, and must end as a clear partial failure.
+    let mut false_successes = Vec::new();
     for attempt in 0..2 {
         let job = enqueue(&state, "auto_update", json!({"auto_upload": true})).await;
         let done = wait_job_finished(&state.repo, job, Duration::from_secs(20)).await;
@@ -4856,6 +4876,22 @@ async fn remote_cooldown_persists_across_jobs_and_resumes_after_expiry_or_manual
             1,
             "attempt={attempt}: cooldown must prevent extra rclone copy"
         );
+        let logs = state.events.recent_logs(500);
+        assert!(logs.iter().any(|log| {
+            log["job_id"] == job
+                && log["message"]
+                    .as_str()
+                    .is_some_and(|msg| msg.contains("成功 0 个，待处理 1 个"))
+        }));
+        for log in logs {
+            if log["job_id"] == job
+                && log["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("已补偿上传 1 个"))
+            {
+                false_successes.push(log["message"].clone());
+            }
+        }
         let snapshot = state.tasks.get_remote_cooldowns_snapshot();
         assert!(
             snapshot.contains_key("pikpak"),
@@ -4907,6 +4943,12 @@ async fn remote_cooldown_persists_across_jobs_and_resumes_after_expiry_or_manual
         json!(1),
         "recovered={recovered_done:?}"
     );
+    assert!(state.events.recent_logs(500).iter().any(|log| {
+        log["job_id"] == recovered
+            && log["message"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("成功 1 个，待处理 0 个"))
+    }));
     assert_eq!(
         rclone_copy_calls(&copy_counter),
         2,
@@ -4990,6 +5032,10 @@ async fn remote_cooldown_persists_across_jobs_and_resumes_after_expiry_or_manual
     let _ = state.db.close().await;
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&script_dir);
+    assert!(
+        false_successes.is_empty(),
+        "no files uploaded during cooldown: {false_successes:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------

@@ -1,9 +1,11 @@
 import type {
   BatchCreateTargetsRequest,
+  BatchDeleteVideosResponse,
   CookieCheckResult,
   CreateJobRequest,
   CreateTargetRequest,
   DeleteTargetResponse,
+  DeleteVideoResponse,
   JobDetailQuery,
   JobDetailResponse,
   JobRecord,
@@ -131,7 +133,7 @@ export const api = {
     const qs = options?.unsubscribe ? '?unsubscribe=true' : ''
     return request(`/api/targets/${id}${qs}`, { method: 'DELETE' })
   },
-  syncTargetBaseline: (id: number, pages = ''): Promise<JobResponse> => {
+  syncTargetBaseline: (id: number, pages = ''): Promise<JobResponse & { reused?: boolean }> => {
     const qs = pages ? `?pages=${encodeURIComponent(pages)}` : ''
     return request(`/api/targets/${id}/sync-baseline${qs}`, { method: 'POST' })
   },
@@ -183,18 +185,12 @@ export const api = {
     void response.body?.cancel().catch(() => {})
     return response.status
   },
-  deleteVideo: (viewkey: string, deleteLocalFile = false): Promise<{ deleted: true; deleted_local_file: boolean }> =>
+  deleteVideo: (viewkey: string, deleteLocalFile = false): Promise<DeleteVideoResponse> =>
     request(
       `/api/videos/${encodeURIComponent(viewkey)}${deleteLocalFile ? '?delete_local_file=true' : ''}`,
       { method: 'DELETE' }
     ),
-  batchDeleteVideos: (viewkeys: string[], deleteLocalFiles = false): Promise<{
-    deleted_count: number
-    deleted_viewkeys: string[]
-    deleted_files_count: number
-    skipped_active_count?: number
-    skipped_viewkeys?: string[]
-  }> =>
+  batchDeleteVideos: (viewkeys: string[], deleteLocalFiles = false): Promise<BatchDeleteVideosResponse> =>
     request('/api/videos/batch-delete', {
       method: 'POST',
       body: { viewkeys, delete_local_files: Boolean(deleteLocalFiles) },

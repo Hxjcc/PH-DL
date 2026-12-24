@@ -540,6 +540,7 @@ export function computeJobLiveMetrics(
   let uploaded = Number(job?.uploaded_items || 0)
   let skipped = Number(job?.skipped_items || 0)
   let failed = Number(job?.failed_items || 0)
+  let unfinishedDownloads = 0
   let downloadingCount = 0
   let remuxingCount = 0
   let uploadingCount = 0
@@ -620,6 +621,7 @@ export function computeJobLiveMetrics(
     let iSkipped = 0
     let iFailed = 0
     for (const it of jobItemsOrCounts) {
+      if (it.status === 'pending' || it.status === 'downloading' || it.status === 'remuxing') unfinishedDownloads += 1
       if (it.status === 'done') {
         iDone += 1
         if (job?.kind !== 'enrich_metadata') iUploaded += 1
@@ -657,6 +659,7 @@ export function computeJobLiveMetrics(
       const cUploading = Math.max(0, Number(jobItemsOrCounts.uploading || 0))
       const cRemuxing = Math.max(0, Number(jobItemsOrCounts.remuxing || 0))
       const cDownloading = Math.max(0, Number(jobItemsOrCounts.downloading || 0))
+      unfinishedDownloads = cDownloading + cRemuxing + Math.max(0, Number(jobItemsOrCounts.pending || 0))
       const cSkipped = Math.max(0, Number(jobItemsOrCounts.skipped || 0))
       const cFailed = Math.max(0, Number(jobItemsOrCounts.failed || 0))
       total = Math.max(total, countSum)
@@ -676,9 +679,9 @@ export function computeJobLiveMetrics(
   const speedBps = downloadSpeedBps
 
   const isActive = job?.status === 'queued' || job?.status === 'scanning' || job?.status === 'running'
-  // During Pass-2 retry, stale `failed_items` must never inflate finishedCount
-  // past the items still actively downloading or remuxing.
-  const activeLiveDownloadItems = isActive ? liveDlCount + liveRemuxCount : 0
+  // The item reset can reach the browser before the aggregate refresh and
+  // before the first byte of a retry. Live data and item counts overlap.
+  const activeLiveDownloadItems = isActive ? Math.max(unfinishedDownloads, liveDlCount + liveRemuxCount) : 0
   const effectiveFailed = total > 0
     ? Math.min(failed, Math.max(0, total - done - skipped - activeLiveDownloadItems))
     : failed
@@ -727,7 +730,8 @@ export function computeJobLiveMetrics(
     const rawPct = (effective / total) * 100
     const hasUnfinishedWork =
       isActive &&
-      (downloadingCount > 0 ||
+      (activeLiveDownloadItems > 0 ||
+        downloadingCount > 0 ||
         remuxingCount > 0 ||
         uploadingCount > 0 ||
         finishedCount < total ||
@@ -824,7 +828,7 @@ export function computeJobLiveMetrics(
     done,
     uploaded,
     skipped,
-    failed,
+    failed: activeLiveDownloadItems > 0 ? effectiveFailed : failed,
     finishedCount,
     percent,
     hasScanProgress,

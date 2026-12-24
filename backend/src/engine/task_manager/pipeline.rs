@@ -2045,8 +2045,20 @@ impl PipelineShared {
             } else {
                 outcome.error.clone()
             };
+            // A retryable first attempt is not a terminal failure. Persist its
+            // checkpoint but keep the item pending, even before the next tick.
+            let will_retry = pass_num == 1
+                && self.options.allow_reparse_retry
+                && !page_url.is_empty()
+                && outcome.retryable
+                && !["磁盘", "写入", "单文件"]
+                    .iter()
+                    .any(|prefix| err_msg.starts_with(prefix));
             let mut patch = Map::new();
-            patch.insert("status".to_owned(), Value::String("failed".to_owned()));
+            patch.insert(
+                "status".to_owned(),
+                json!(if will_retry { "pending" } else { "failed" }),
+            );
             patch.insert(
                 "temp_path".to_owned(),
                 Value::String(
@@ -2077,7 +2089,10 @@ impl PipelineShared {
                     outcome.download_url
                 }),
             );
-            patch.insert("error_message".to_owned(), Value::String(err_msg.clone()));
+            patch.insert(
+                "error_message".to_owned(),
+                json!(if will_retry { "" } else { &err_msg }),
+            );
             let it = self
                 .mgr
                 .repo()
@@ -2086,15 +2101,7 @@ impl PipelineShared {
                 .ok()
                 .flatten();
             self.emit_item_updated(it);
-            let is_disk_err = err_msg.starts_with("磁盘")
-                || err_msg.starts_with("写入")
-                || err_msg.starts_with("单文件");
-            if pass_num == 1
-                && self.options.allow_reparse_retry
-                && !page_url.is_empty()
-                && outcome.retryable
-                && !is_disk_err
-            {
+            if will_retry {
                 pass_failed
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -2102,9 +2109,14 @@ impl PipelineShared {
             } else {
                 self.record_failed_url(&uploader_folder, &page_url);
             }
+            let label = if will_retry {
+                "首次下载失败，等待自动重试"
+            } else {
+                "下载失败"
+            };
             self.mgr.events().emit_log(
                 "WARNING",
-                &format!("下载失败: {cur_title} ({err_msg})"),
+                &format!("{label}: {cur_title} ({err_msg})"),
                 Some(self.job_id),
             );
             self.refresh_job_progress(false).await;
@@ -3163,19 +3175,6 @@ impl TaskManager {
                 }
             }
             if !retry_ids.is_empty() && !cancel.is_cancelled() {
-                // Reset retryable pass-1 failures back to `pending` before pass 2
-                // starts so `jobs.failed_items` does not stay inflated alongside
-                // active pass-2 downloads (which caused total progress to show
-                // 100% and then drop back when counts later refreshed).
-                for &iid in &retry_ids {
-                    let mut reset_patch = Map::new();
-                    reset_patch.insert("status".to_owned(), Value::String("pending".to_owned()));
-                    reset_patch.insert("error_message".to_owned(), Value::String(String::new()));
-                    if let Ok(Some(updated)) = self.repo().update_job_item(iid, &reset_patch).await
-                    {
-                        shared.emit_item_updated(Some(updated));
-                    }
-                }
                 self.events()
                     .broadcast("job_items_changed", json!({"job_id": job_id}));
                 shared.refresh_job_progress(true).await;

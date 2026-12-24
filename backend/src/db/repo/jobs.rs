@@ -140,7 +140,7 @@ fn redact_job_error(row: &mut Map<String, Value>, diag: &DiagnosticHandle) {
     }
 }
 
-fn get_job_in(
+pub(super) fn get_job_in(
     conn: &Connection,
     job_id: i64,
     diag: &DiagnosticHandle,

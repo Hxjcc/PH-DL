@@ -6,7 +6,7 @@ use anyhow::anyhow;
 use rusqlite::Connection;
 use serde_json::{Map, Value};
 
-use super::jobs::{expand_queued_baseline_job_pages_in, insert_queued_job_in};
+use super::jobs::{expand_queued_baseline_job_pages_in, get_job_in, insert_queued_job_in};
 use super::{
     Counts, DiagnosticHandle, Repository, TargetVideoCounts, json_i64_field, json_str_field,
     json_str_or_empty, json_truthy, local_day_start_utc, local_today_date, normalize_site,
@@ -141,6 +141,15 @@ fn target_identity_type(norm_site: &str, norm_type: &str) -> String {
     } else {
         norm_type.to_owned()
     }
+}
+
+/// Capture the identities before waiting for a remote unsubscribe. A target
+/// recreated or renamed while the request is in flight must not be removed.
+pub(crate) struct SubscriptionTarget {
+    pub id: i64,
+    site: String,
+    username: String,
+    kind: String,
 }
 
 /// Resolve the canonical target identity used by every lookup: normalized
@@ -339,6 +348,51 @@ fn find_active_baseline_jobs_in(
         out.push(ActiveBaselineJob { id, status, pages });
     }
     Ok(out)
+}
+
+/// Both imports and manual sync use the same scope and queue rules inside
+/// the transaction that marks the target pending. The flag means reused.
+fn ensure_baseline_job_in(
+    conn: &Connection,
+    target: &Map<String, Value>,
+    label: &str,
+    pages: &str,
+    trigger: &str,
+    diag: &DiagnosticHandle,
+) -> anyhow::Result<(Map<String, Value>, bool)> {
+    let id = json_i64_field(target, "id");
+    let active = find_active_baseline_jobs_in(conn, id)?;
+    let mut existing = active
+        .iter()
+        .find(|job| baseline_scope_covers(&job.pages, pages));
+    if existing.is_none()
+        && let Some(queued) = active.iter().find(|job| job.status == "queued")
+        && expand_queued_baseline_job_pages_in(
+            conn,
+            queued.id,
+            &merge_baseline_pages(&queued.pages, pages),
+        )?
+    {
+        existing = Some(queued);
+    }
+    if let Some(job) = existing {
+        let row = get_job_in(conn, job.id, diag)?
+            .ok_or_else(|| anyhow!("active baseline disappeared"))?;
+        return Ok((row, true));
+    }
+    let label = if label.is_empty() {
+        baseline_sync_label(target)
+    } else {
+        label.to_owned()
+    };
+    let params = Map::from_iter([
+        ("target_id".to_owned(), Value::from(id)),
+        ("pages".to_owned(), Value::from(pages)),
+    ]);
+    Ok((
+        insert_queued_job_in(conn, "baseline_sync", trigger, &label, &params, diag)?,
+        false,
+    ))
 }
 
 /// True when `existing_pages` covers every page requested by `requested_pages`.
@@ -694,6 +748,21 @@ impl Repository {
             .await
     }
 
+    pub(crate) async fn queue_existing_target_baseline(
+        &self,
+        target_id: i64,
+        pages: String,
+    ) -> anyhow::Result<Option<(Map<String, Value>, bool)>> {
+        let diag = self.diagnostic.clone();
+        self.db.with_write_tx_opts(move |conn| {
+            let Some(target) = get_target_in(conn, target_id, &diag)? else {
+                return Ok(None);
+            };
+            execute_sql(conn, "UPDATE targets SET baseline_pending=1 WHERE id=? AND last_checked_at IS NULL", (target_id,))?;
+            ensure_baseline_job_in(conn, &target, "", &pages, "manual", &diag).map(Some)
+        }, false, false).await
+    }
+
     /// Atomically upsert a target and, when `spec.init_baseline` is set, insert
     /// its initial queued `baseline_sync` job in the same SQLite transaction.
     ///
@@ -719,66 +788,12 @@ impl Repository {
                         mut target,
                         created,
                     } = upsert_target_in(conn, &spec, &diag)?;
-                    let target_id = json_i64_field(&target, "id");
-                    let mut baseline_reused = false;
-                    let job = if spec.init_baseline {
-                        let active_jobs = find_active_baseline_jobs_in(conn, target_id)?;
-                        if active_jobs
-                            .iter()
-                            .any(|existing| baseline_scope_covers(&existing.pages, &pages))
-                        {
-                            // An existing active baseline job already covers
-                            // the requested page scope: reuse it.
-                            baseline_reused = true;
-                            None
-                        } else if let Some(queued) = active_jobs
-                            .iter()
-                            .find(|existing| existing.status == "queued")
-                        {
-                            // A queued baseline has not started yet: expand
-                            // its scope in place to cover both requests.
-                            let merged = merge_baseline_pages(&queued.pages, &pages);
-                            if expand_queued_baseline_job_pages_in(conn, queued.id, &merged)? {
-                                baseline_reused = true;
-                                None
-                            } else {
-                                let label = if label.is_empty() {
-                                    baseline_sync_label(&target)
-                                } else {
-                                    label
-                                };
-                                let mut params = Map::new();
-                                params.insert("target_id".to_owned(), Value::from(target_id));
-                                params.insert("pages".to_owned(), Value::String(pages));
-                                Some(insert_queued_job_in(
-                                    conn,
-                                    "baseline_sync",
-                                    &trigger,
-                                    &label,
-                                    &params,
-                                    &diag,
-                                )?)
-                            }
-                        } else {
-                            let label = if label.is_empty() {
-                                baseline_sync_label(&target)
-                            } else {
-                                label
-                            };
-                            let mut params = Map::new();
-                            params.insert("target_id".to_owned(), Value::from(target_id));
-                            params.insert("pages".to_owned(), Value::String(pages));
-                            Some(insert_queued_job_in(
-                                conn,
-                                "baseline_sync",
-                                &trigger,
-                                &label,
-                                &params,
-                                &diag,
-                            )?)
-                        }
+                    let (job, baseline_reused) = if spec.init_baseline {
+                        let (job, reused) =
+                            ensure_baseline_job_in(conn, &target, &label, &pages, &trigger, &diag)?;
+                        ((!reused).then_some(job), reused)
                     } else {
-                        None
+                        (None, false)
                     };
                     // Outcome markers are stripped by the API before serializing
                     // the target; they are never written to SQLite.
@@ -1307,11 +1322,112 @@ impl Repository {
         Ok(())
     }
 
+    pub(crate) async fn subscription_targets(
+        &self,
+        site: &str,
+        kind: &str,
+        username: &str,
+        bound_username: &str,
+    ) -> anyhow::Result<Vec<SubscriptionTarget>> {
+        let mut keys = vec![resolve_target_identity(site, username, kind)];
+        if site == "xhamster"
+            && matches!(kind, "creator" | "pornstar")
+            && !bound_username.is_empty()
+        {
+            keys.push(resolve_target_identity(site, bound_username, "users"));
+        }
+        self.db
+            .with_read(move |conn| {
+                let mut targets = Vec::new();
+                for (site, username, _, kind) in keys {
+                    if !username.is_empty()
+                        && let Some(row) = find_target_by_identity(conn, &site, &username, &kind)?
+                    {
+                        targets.push(SubscriptionTarget {
+                            id: json_i64_field(&row, "id"),
+                            site,
+                            username,
+                            kind,
+                        });
+                    }
+                }
+                Ok(targets)
+            })
+            .await
+    }
+
+    pub(crate) async fn delete_subscription_targets(
+        &self,
+        targets: Vec<SubscriptionTarget>,
+    ) -> anyhow::Result<Vec<i64>> {
+        self.db.with_write_tx(move |conn| {
+            let mut removed = Vec::new();
+            for target in targets {
+                let (count, _) = execute_sql(conn, &format!(
+                    "DELETE FROM targets WHERE id=? AND site=? AND LOWER(TRIM(username))=LOWER(?) AND ({TARGET_IDENTITY_TYPE})=?"
+                ), (target.id, target.site, target.username, target.kind))?;
+                if count != 1 {
+                    return Err(anyhow!("追更目标已变更"));
+                }
+                removed.push(target.id);
+            }
+            Ok(removed)
+        }).await
+    }
+
     pub async fn delete_target(&self, target_id: i64) -> anyhow::Result<bool> {
         let rowcount = self
             .db
             .execute_with_options("DELETE FROM targets WHERE id = ?", (target_id,), None, true)
             .await?;
         Ok(rowcount > 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Database;
+
+    #[tokio::test]
+    async fn bound_target_changes_roll_back_the_entire_removal() {
+        let db = Database::new(":memory:");
+        db.connect().await.unwrap();
+        let repo = Repository::new(db.clone());
+        let creator = TargetUpsert::new("Example")
+            .with_site("xhamster")
+            .with_target_type("creator");
+        let bound = TargetUpsert::new("linked")
+            .with_site("xhamster")
+            .with_target_type("users");
+        let channel = TargetUpsert::new("linked")
+            .with_site("xhamster")
+            .with_target_type("channel");
+        repo.upsert_target(&creator).await.unwrap();
+        let first = repo.upsert_target(&bound).await.unwrap();
+        repo.upsert_target(&channel).await.unwrap();
+        let plan = repo
+            .subscription_targets("xhamster", "pornstar", "example", "linked")
+            .await
+            .unwrap();
+        assert_eq!(plan.len(), 2);
+        repo.delete_target(json_i64_field(&first, "id"))
+            .await
+            .unwrap();
+        repo.upsert_target(&bound).await.unwrap();
+        assert!(repo.delete_subscription_targets(plan).await.is_err());
+        assert_eq!(repo.list_targets().await.unwrap().len(), 3);
+        let plan = repo
+            .subscription_targets("xhamster", "creator", "example", "linked")
+            .await
+            .unwrap();
+        assert_eq!(
+            repo.delete_subscription_targets(plan).await.unwrap().len(),
+            2
+        );
+        let left = repo.list_targets().await.unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0]["target_type"], "channel");
+        db.close().await.unwrap();
     }
 }

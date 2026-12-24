@@ -288,6 +288,7 @@ curl -fsS http://127.0.0.1:8080/api/health       # version 应变为 2.1.0
 cd ~/ph-dl
 STAMP=$(date +%Y%m%d-%H%M%S)
 umask 077
+mkdir -p backups
 docker compose stop backend
 sqlite3 data/phdl.db 'PRAGMA user_version;'        # 应为 21
 tar -czf "backups/phdl-before-downgrade-${STAMP}.tgz" .env data
@@ -300,19 +301,41 @@ tar -czf "backups/phdl-before-downgrade-${STAMP}.tgz" .env data
 3. **停止服务，恢复旧数据库（沿用第 1 步同一 shell 会话中的 `STAMP`）。** 只恢复数据库与 `.env`，不要用旧归档整体覆盖 `data/downloads`、`data/temp`（其中可能包含备份之后新产生的文件）：
 
 ```bash
+# 以下步骤遇到错误要停止。保持所有访问该目录的服务离线。
+set -eu
+umask 077
 cd ~/ph-dl
 docker compose down
+RESTORE_DIR=$(mktemp -d ./backups/restore-XXXXXXXX)
+ARCHIVE="backups/phdl-before-upgrade-<升级前备份时间戳>.tgz"
+# 一起提取同一次备份中的主库和可选 WAL，不覆盖生产目录或下载文件。
+tar -xzf "$ARCHIVE" -C "$RESTORE_DIR" --wildcards '.env' 'data/phdl.db*'
+SOURCE="$RESTORE_DIR/data/phdl.db"
+# 若使用在线单文件备份，用以下两行替代上面的 tar 和 SOURCE 赋值
+# SOURCE="backups/phdl-<升级前备份时间戳>.db"
+# cp -p "backups/phdl-env-<升级前备份时间戳>.backup" "$RESTORE_DIR/.env"
+test -s "$SOURCE" && test -s "$RESTORE_DIR/.env" || exit 1
+SNAPSHOT="$RESTORE_DIR/restore.db"
+sqlite3 -bail "$SOURCE" ".backup '$SNAPSHOT'"
+test "$(sqlite3 -bail "$SNAPSHOT" 'PRAGMA user_version;')" = 20
+test "$(sqlite3 -bail "$SNAPSHOT" 'PRAGMA integrity_check;')" = ok
+CHECK='SELECT count(*), max(id) FROM jobs; SELECT count(*) FROM videos; SELECT count(*) FROM targets;'
+source_counts=$(sqlite3 -bail "$SOURCE" "$CHECK")
+snapshot_counts=$(sqlite3 -bail "$SNAPSHOT" "$CHECK")
+test "$source_counts" = "$snapshot_counts"
+printf '%s\n' "$snapshot_counts"
 
-# 保留当前 schema 21 数据库，便于需要时重新升级或比对
-mv data/phdl.db "data/phdl.db.schema21-${STAMP}"
-rm -f data/phdl.db-wal data/phdl.db-shm
-
-# 停服整包备份：只从归档取出 .env 与数据库
-tar -xzf "backups/phdl-before-upgrade-<升级前备份时间戳>.tgz" -C . .env data/phdl.db
-# 若使用 .backup 单文件，则改为：cp -p "backups/phdl-<升级前备份时间戳>.db" data/phdl.db
+# 保留现有库、WAL、共享内存和环境配置，禁止新旧文件混用
+mkdir "$RESTORE_DIR/previous"
+cp -p .env "$RESTORE_DIR/previous/"
+for file in data/phdl.db data/phdl.db-wal data/phdl.db-shm; do
+    if test -f "$file"; then mv "$file" "$RESTORE_DIR/previous/"; fi
+done
+cp -p "$SNAPSHOT" data/phdl.db
+cp -p "$RESTORE_DIR/.env" .env
 ```
 
-- 替换数据库前必须删除旧的 `phdl.db-wal` 与 `phdl.db-shm`，避免旧 WAL 与恢复后的数据库混用。
+- 异常停机时，已提交的记录可能只在 `phdl.db-wal` 中。单独提取主库即使通过完整性检查也可能缺数据。保留原始归档，始终使用同一次备份生成独立快照。若任何步骤失败，保持停服，核对 `RESTORE_DIR` 中的原文件和备份后再继续。
 - 确认 `.env` 中 `PHDL_VERSION=v2.0.0`。若升级时同时更新过 `docker-compose.yml`，回滚后请换回与 `v2.0.0` 匹配的 compose 文件；至少确认挂载路径、端口和必填环境变量兼容。
 
 4. **启动 `v2.0.0` 并验证。**
@@ -337,7 +360,7 @@ find data/temp -type f -newer "backups/phdl-before-upgrade-<升级前备份时�
 逐项处理：
 
 - **新增目标 / 订阅**：备份之后添加的目标在旧库中不存在，需要重新添加。
-- **备份后已下载或已上传的视频**：旧库没有对应记录，下次追更可能重复下载/上传。对照网盘远端与上述文件列表处理；升级前保存的 schema 21 数据库（`data/phdl.db.schema21-${STAMP}`）可用于只读查询这些记录。
+- **备份后已下载或已上传的视频**：旧库没有对应记录，下次追更可能重复下载/上传。对照网盘远端与上述文件列表处理。降级前保存的 schema 21 数据库位于 `$RESTORE_DIR/previous/phdl.db`，可用于只读查询这些记录。
 - **下载断点**：`data/temp/` 中备份之后产生的 `.part` / HLS 分片不会被旧库中的任务引用，确认对应任务不再需要后清理，避免占用磁盘。
 - **旧库中的待上传记录**：可能已在备份后上传成功但旧库仍显示未上传，恢复上传前先核对网盘，避免重复上传。
 
@@ -370,5 +393,5 @@ v2 完全兼容 v1 的 `data/` 目录结构与 SQLite schema（自动检查并�
 
 ### 备份与运行约束
 
-- **单实例约束**：同一份 `data/` 目录只能运行一个后端实例（定时调度与任务队列由单进程管理）。
+- **单实例约束**：同一份 `data/` 目录只能运行一个后端实例。服务在恢复任务前绑定端口并锁定 `data/.phdl.lock`。锁随进程退出释放，空文件可以保留。运行时不要删除或替换锁文件。旧版本没有此锁，升级前仍需停止旧进程。
 - **备份建议**：做文件级备份前先执行 `docker compose stop backend`，再打包备份 `.env`、`data/` 与外部 `rclone` 配置目录；如需在线热备运行中的数据库，请使用 SQLite 的 `.backup` 命令。升级前备份、schema 版本检查与恢复步骤见上文「升级前检查与备份」与「跨 schema 版本降级」。

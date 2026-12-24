@@ -74,17 +74,56 @@ async fn run() -> ExitCode {
     }
 }
 
+/// Keep the file open for the server lifetime. Never unlink a held lock file:
+/// a second opener could otherwise lock a different inode at the same path.
+fn lock_data_dir(settings: &EnvSettings) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(0);
+    }
+    let file = options.open(settings.resolved_data_dir().join(".phdl.lock"))?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: file owns a valid fd for the duration of this call.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(file)
+}
+
 async fn run_server() -> ExitCode {
     let settings = EnvSettings::from_env();
     if let Err(err) = settings.validate_startup() {
         eprintln!("startup refused: {err}");
         return ExitCode::FAILURE;
     }
+    // A rejected startup must never recover, claim or cancel another worker's jobs.
+    let bind_addr = format!("{}:{}", settings.host, settings.port);
+    let listener =
+        match tokio::net::TcpListener::bind((settings.host.as_str(), settings.port)).await {
+            Ok(listener) => listener,
+            Err(err) => {
+                eprintln!("failed to bind {bind_addr}: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
     if let Err(err) = settings.ensure_dirs() {
         eprintln!("failed to prepare data directories: {err}");
         return ExitCode::FAILURE;
     }
 
+    let _data_lock = match lock_data_dir(&settings) {
+        Ok(file) => file,
+        Err(err) => {
+            eprintln!("failed to lock data directory (check for another PH-DL instance): {err}");
+            return ExitCode::FAILURE;
+        }
+    };
     let _log_guard = init_tracing(&settings);
 
     let db = Database::new(settings.db_path());
@@ -93,14 +132,6 @@ async fn run_server() -> ExitCode {
         return ExitCode::FAILURE;
     }
     let repo = Repository::with_rclone_bin(db.clone(), &settings.rclone_bin);
-    let recovered = match repo.recover_interrupted_jobs().await {
-        Ok(count) => count,
-        Err(err) => {
-            eprintln!("failed to recover interrupted jobs: {err:#}");
-            let _ = db.close().await;
-            return ExitCode::FAILURE;
-        }
-    };
     let secret_key = match settings.get_or_create_secret_key() {
         Ok(key) => key,
         Err(err) => {
@@ -119,6 +150,14 @@ async fn run_server() -> ExitCode {
     };
     let auth = AuthManager::from_env(&settings, &secret_key).with_generation(Some(generation));
     let _ = repo.get_settings().await;
+    let recovered = match repo.recover_interrupted_jobs().await {
+        Ok(count) => count,
+        Err(err) => {
+            eprintln!("failed to recover interrupted jobs: {err:#}");
+            let _ = db.close().await;
+            return ExitCode::FAILURE;
+        }
+    };
 
     let events = EventBus::new(500, {
         let repo = repo.clone();
@@ -147,21 +186,6 @@ async fn run_server() -> ExitCode {
     state.tasks.start();
     state.scheduler.start();
     let app = build_router(state.clone());
-    let bind_addr = format!("{}:{}", settings.host, settings.port);
-    let listener =
-        match tokio::net::TcpListener::bind((settings.host.as_str(), settings.port)).await {
-            Ok(listener) => listener,
-            Err(err) => {
-                eprintln!("failed to bind {bind_addr}: {err}");
-                state.scheduler.stop().await;
-                state.tasks.stop().await;
-                state.logins.shutdown().await;
-                state.playback.close().await;
-                loop_monitor.stop().await;
-                let _ = db.close().await;
-                return ExitCode::FAILURE;
-            }
-        };
 
     events.emit_log("INFO", "PH-DL 后端已启动", None);
     if recovered > 0 {

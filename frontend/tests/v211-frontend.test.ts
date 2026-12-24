@@ -19,6 +19,7 @@ import DownloadView from '../src/views/DownloadView.vue'
 import SettingsView from '../src/views/SettingsView.vue'
 import { useAppStore } from '../src/stores/app'
 import { resolveJobCategory } from '../src/utils/jobMeta'
+import { subscriptionTargetLookup } from '../src/utils/subscriptionTargets'
 import { MAX_PAGE_SCOPE, validateSettingsForm } from '../src/utils/formLimits'
 import type {
   JobRecord,
@@ -738,6 +739,25 @@ test('validateSettingsForm reports empty numeric fields without flagging numeric
   )
   assert.ok(validateSettingsForm({ ...base, max_concurrent_downloads: 17 }).some((issue) => issue.field === 'max_concurrent_downloads'))
   assert.ok(validateSettingsForm({ ...base, max_concurrent_downloads: 1.5 }).some((issue) => issue.field === 'max_concurrent_downloads'))
+})
+
+test('subscription removal matches canonical site and type, including only the bound user', () => {
+  const targets: TargetRecord[] = [
+    target,
+    { ...target, id: 43, target_type: 'channel' },
+    { ...target, id: 44, target_type: 'users' },
+    { ...target, id: 45, target_type: 'users', username: 'linked' },
+    { ...target, id: 46, target_type: 'channel', username: 'linked' },
+    { ...target, id: 47, target_type: 'model', site: 'pornhub' },
+  ]
+  const xh = subscriptionTargetLookup('xhamster', targets)
+  const sub: SubscriptionItem = { username: target.username.toUpperCase(), type: 'pornstar', avatar_url: '', display_name: '' }
+  assert.deepEqual(xh(sub).map(t => t.id), [42])
+  assert.deepEqual(xh({ ...sub, bound_username: 'linked' }).map(t => t.id), [42, 45])
+  assert.deepEqual(xh({ ...sub, type: 'user' }).map(t => t.id), [44])
+  assert.deepEqual(xh({ ...sub, type: 'channel', bound_username: 'linked' }).map(t => t.id), [43])
+  assert.deepEqual(subscriptionTargetLookup('pornhub', targets)(sub).map(t => t.id), [47])
+  assert.deepEqual(subscriptionTargetLookup('xhamster', [target])({ ...sub, type: 'users' }), [])
 })
 
 test('unsubscribeSubscription, deleteTarget(unsubscribe), and removeCachedSubscription sync subscription state cleanly', async () => {

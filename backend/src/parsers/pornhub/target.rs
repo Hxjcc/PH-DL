@@ -76,7 +76,7 @@ pub struct SubscribeResult {
 }
 
 impl SubscribeResult {
-    fn new(ok: bool, status: &str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(ok: bool, status: &str, message: impl Into<String>) -> Self {
         Self {
             ok,
             status: status.to_owned(),
@@ -210,18 +210,16 @@ fn extract_ph_csrf_token(html: &str) -> Option<String> {
     (!decoded.is_empty()).then_some(decoded)
 }
 
-fn is_already_unsubscribed_message(lower_msg: &str) -> bool {
-    [
-        "not subscribed",
-        "already unsubscribed",
-        "unsubscribed",
-        "isn't subscribed",
-        "haven't subscribed",
-        "未订阅",
-        "已取消订阅",
-    ]
-    .iter()
-    .any(|needle| lower_msg.contains(needle))
+pub(crate) fn is_already_unsubscribed_message(lower_msg: &str) -> bool {
+    matches!(
+        lower_msg.trim().trim_end_matches(['.', '!', '。', '！']),
+        "not subscribed"
+            | "you are not subscribed"
+            | "already unsubscribed"
+            | "you are already unsubscribed"
+            | "未订阅"
+            | "已取消订阅"
+    )
 }
 
 fn is_login_required_message(lower_msg: &str) -> bool {
@@ -545,6 +543,11 @@ pub async fn perform_unsubscribe(
         .trim()
         .to_owned();
     let lower_msg = message.to_lowercase();
+    if !truthy_scalar_string(payload_map.get("error")).is_empty()
+        || payload_map.get("ok") == Some(&Value::Bool(false))
+    {
+        return SubscribeResult::new(false, "failed", "站点报告退订失败，请刷新后确认");
+    }
     if passed {
         return SubscribeResult::new(
             true,
@@ -556,7 +559,7 @@ pub async fn perform_unsubscribe(
             },
         );
     }
-    if is_already_unsubscribed_message(&lower_msg) {
+    if raw_success.is_none() && is_already_unsubscribed_message(&lower_msg) {
         return SubscribeResult::new(
             true,
             "already_unsubscribed",
@@ -755,8 +758,7 @@ pub async fn unsubscribe_pornhub_target(
         } else {
             norm_type.clone()
         };
-        let mut fallback_match: Option<(String, String, String, String)> = None;
-        let mut scan_complete = true;
+        let mut scan_complete = false;
         let mut page_num: i64 = 1;
 
         while page_num <= 50 {
@@ -781,6 +783,7 @@ pub async fn unsubscribe_pornhub_target(
                 }
             };
             if response.status_code == 404 && page_num > 1 {
+                scan_complete = true;
                 break;
             }
             if response.status_code >= 400 {
@@ -802,51 +805,68 @@ pub async fn unsubscribe_pornhub_target(
             }
 
             let page_token = extract_ph_csrf_token(&response.text);
-            let (has_links, matched_exact) = {
+            let matched_exact = {
                 let document = parse_document(&response.text);
                 let tree = document.root_element();
+                let empty = select_one(
+                    tree,
+                    &[
+                        ".noSubscriptions".to_owned(),
+                        ".emptySubscriptions".to_owned(),
+                    ],
+                )
+                .is_some();
                 let Some(container) = select_one(tree, &main_sels) else {
+                    scan_complete = empty;
+                    last_error = "未识别到订阅列表，无法确认退订状态".to_owned();
                     break;
                 };
                 let links = select_many(container, &link_sels);
                 if links.is_empty() {
-                    (false, None)
+                    scan_complete = empty
+                        || container.children().all(|node| {
+                            node.value()
+                                .as_text()
+                                .is_some_and(|text| text.trim().is_empty())
+                        });
+                    last_error = "无法确认订阅列表是否为空".to_owned();
+                    break;
                 } else {
                     let mut exact: Option<(String, String, String, String)> = None;
                     for link in links {
                         let href = link.attr("href").unwrap_or("").trim();
                         let parts = subscription_url_parts(href);
                         if parts.len() != 2 {
-                            continue;
+                            return SubscribeResult::new(
+                                false,
+                                "failed",
+                                "订阅列表格式发生变化，无法确认退订状态",
+                            );
                         }
                         let mut utype = parts[0].to_lowercase();
                         if utype == "channels" {
                             utype = "channel".to_owned();
                         }
-                        if !parts[1].eq_ignore_ascii_case(&target_low) {
+                        let same_kind = wanted_type == utype
+                            || (matches!(wanted_type.as_str(), "" | "auto" | "model" | "pornstar")
+                                && matches!(utype.as_str(), "model" | "pornstar"));
+                        if !same_kind || !parts[1].eq_ignore_ascii_case(&target_low) {
                             continue;
                         }
                         let uid = find_ph_subscription_card_user_id(link, Some(container));
-                        if uid.is_empty() {
-                            continue;
-                        }
-                        if let Some(ref token) = page_token {
-                            let candidate =
-                                (utype.clone(), uid, token.clone(), current_url.clone());
-                            if wanted_type.is_empty() || utype == wanted_type {
-                                exact = Some(candidate);
-                                break;
-                            } else if fallback_match.is_none() {
-                                fallback_match = Some(candidate);
-                            }
-                        }
+                        let Some(token) = page_token.as_ref().filter(|_| !uid.is_empty()) else {
+                            return SubscribeResult::new(
+                                false,
+                                "failed",
+                                "仍在订阅列表中，但缺少取消订阅信息，请刷新后重试",
+                            );
+                        };
+                        exact = Some((utype, uid, token.clone(), current_url.clone()));
+                        break;
                     }
-                    (true, exact)
+                    exact
                 }
             };
-            if !has_links {
-                break;
-            }
             if let Some((utype, uid, token, referer)) = matched_exact {
                 let unsub_path = if utype == "channel" {
                     format!("/channel/subscribe_remove_json?id={uid}&token={token}")
@@ -864,20 +884,6 @@ pub async fn unsubscribe_pornhub_target(
             page_num += 1;
         }
 
-        if let Some((utype, uid, token, referer)) = fallback_match {
-            let unsub_path = if utype == "channel" {
-                format!("/channel/subscribe_remove_json?id={uid}&token={token}")
-            } else {
-                format!("/user/subscribe_remove_json?id={uid}&token={token}")
-            };
-            let action = SubscribeAction {
-                unsubscribe_url: unsub_path,
-                already_subscribed: true,
-                creator_id: uid,
-                ..SubscribeAction::default()
-            };
-            return perform_unsubscribe(ctx, Some(&action), &referer, norm_user, timeout).await;
-        }
         if scan_complete && page_num <= 50 {
             return SubscribeResult::new(
                 true,

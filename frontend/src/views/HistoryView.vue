@@ -23,7 +23,7 @@ import {
 import { api } from '../api/client'
 import type { VideoFilters, VideoRecord } from '../types/api'
 import { useAppStore } from '../stores/app'
-import { formatBytes, formatDateTime, formatPublishedDate, formatVideoDuration, videoStatusMeta } from '../utils/format'
+import { formatBytes, formatDateTime, formatPublishedDate, formatVideoDuration, videoDeletionNotice, videoStatusMeta } from '../utils/format'
 import {
   buildHistoryQueryKey,
   cancelHistoryPrefetches,
@@ -796,12 +796,11 @@ async function handleRedownload(v: VideoRecord) {
 
 async function handleDelete(v: VideoRecord) {
   try {
-    const res = await api.deleteVideo(v.viewkey, deleteLocalSingle.value)
+    const deleteLocal = deleteLocalSingle.value
+    const res = await api.deleteVideo(v.viewkey, deleteLocal)
     deleteLocalSingle.value = false
-    store.notify(
-      res?.deleted_local_file ? '已删除去重记录及本地视频文件' : '已从去重库删除记录',
-      'info'
-    )
+    const notice = videoDeletionNotice(res, deleteLocal)
+    store.notify(notice.message, notice.type)
     invalidateQueryCache()
     await loadVideos({ silent: true, includeMeta: true })
   } catch (err: unknown) {
@@ -814,11 +813,11 @@ async function handleBatchDelete() {
   if (viewkeys.length === 0 || batchDeleting.value) return
   batchDeleting.value = true
   try {
-    const res = await api.batchDeleteVideos(viewkeys, deleteLocalBatch.value)
+    const deleteLocal = deleteLocalBatch.value
+    const res = await api.batchDeleteVideos(viewkeys, deleteLocal)
     deleteLocalBatch.value = false
-    const fileNote = res.deleted_files_count > 0 ? `（含 ${res.deleted_files_count} 个本地视频文件）` : ''
-    const skipped = res.skipped_active_count || 0
-    store.notify(`已从去重库删除 ${res.deleted_count} 条记录${fileNote}${skipped ? `，跳过 ${skipped} 条处理中记录` : ''}`, 'info')
+    const notice = videoDeletionNotice(res, deleteLocal)
+    store.notify(notice.message, notice.type)
     clearSelection()
     invalidateQueryCache()
     await loadVideos({ silent: true, includeMeta: true })

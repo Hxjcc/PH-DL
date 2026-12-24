@@ -223,6 +223,7 @@ jobs:
       packages: read
     env:
       PHDL_ADMIN_PASSWORD: local-compose-ci-password
+      PHDL_SESSION_TTL_HOURS: '3'
       PHDL_VERSION: ci
       BACKEND_IMAGE: ${{ needs.meta.outputs.backend_image }}
       FRONTEND_IMAGE: ${{ needs.meta.outputs.frontend_image }}
@@ -262,6 +263,8 @@ jobs:
           } > "${override}"
           cat "${override}"
           docker compose -f docker-compose.yml -f "${override}" config --quiet
+          docker compose -f docker-compose.yml -f "${override}" config --format json |
+            jq -e '.services.backend.environment.PHDL_SESSION_TTL_HOURS == "3"'
 
       - name: Start services and verify health with exact digests
         run: |
@@ -271,6 +274,15 @@ jobs:
           docker compose -f docker-compose.yml -f "${override}" up -d --no-build --wait --wait-timeout 120
           curl -fsS http://127.0.0.1:8080/ | grep -F 'id="app"'
           curl -fsS http://127.0.0.1:8080/api/health | jq -e --arg v "$APP_VER" '.status == "ok" and .version == $v'
+
+      - name: Verify login, task list and live events in Chromium
+        run: |
+          set -euo pipefail
+          python3 -m venv "${RUNNER_TEMP}/phdl-smoke"
+          source "${RUNNER_TEMP}/phdl-smoke/bin/activate"
+          python -m pip install --disable-pip-version-check playwright==1.66.0
+          python -m playwright install --with-deps chromium
+          python .github/scripts/test-browser-smoke.py
 
       - name: Show logs on failure
         if: failure()

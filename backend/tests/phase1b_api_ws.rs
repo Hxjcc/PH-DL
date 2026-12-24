@@ -3794,8 +3794,18 @@ async fn subscriptions_unsubscribe_and_target_delete_with_unsubscribe() {
         })
     })));
 
-    // Create two local targets
+    // The subscribed user and a same-name creator are independent targets.
     let xh_target = state
+        .repo
+        .upsert_target(
+            &TargetUpsert::new("scarlettxxx1")
+                .with_site("xhamster")
+                .with_target_type("users"),
+        )
+        .await
+        .unwrap();
+    let xh_tid = xh_target["id"].as_i64().unwrap();
+    let other = state
         .repo
         .upsert_target(
             &TargetUpsert::new("scarlettxxx1")
@@ -3804,7 +3814,6 @@ async fn subscriptions_unsubscribe_and_target_delete_with_unsubscribe() {
         )
         .await
         .unwrap();
-    let xh_tid = xh_target["id"].as_i64().unwrap();
     let ph_target = state
         .repo
         .upsert_target(
@@ -3831,6 +3840,20 @@ async fn subscriptions_unsubscribe_and_target_delete_with_unsubscribe() {
     );
 
     // 2. POST /api/subscriptions/unsubscribe with remove_target=true removes both remote sub and local target
+    let stale = post_json(
+        &client,
+        &format!("{base}/api/subscriptions/unsubscribe"),
+        &headers,
+        &json!({
+            "site": "xhamster", "type": "users", "username": "scarlettxxx1",
+            "entities": [{"entity_model":"userModel","entity_id":314739930}],
+            "remove_target": true, "remove_target_ids": [other["id"]]
+        }),
+    )
+    .await;
+    assert_eq!(stale.status, 409);
+    assert!(unsub_calls.lock().unwrap().is_empty());
+    assert!(state.repo.get_target(xh_tid).await.unwrap().is_some());
     let unsub_resp = post_json(
         &client,
         &format!("{base}/api/subscriptions/unsubscribe"),
@@ -3840,6 +3863,7 @@ async fn subscriptions_unsubscribe_and_target_delete_with_unsubscribe() {
             "type": "users",
             "username": "scarlettxxx1",
             "entities": [{"entity_model": "userModel", "entity_id": 314739930}],
+            "remove_target_ids": [xh_tid],
             "remove_target": true
         }),
     )
@@ -3850,6 +3874,14 @@ async fn subscriptions_unsubscribe_and_target_delete_with_unsubscribe() {
     assert_eq!(unsub_json["status"], json!("unsubscribed"));
     assert_eq!(unsub_json["removed_target_ids"], json!([xh_tid]));
     assert!(state.repo.get_target(xh_tid).await.unwrap().is_none());
+    assert!(
+        state
+            .repo
+            .get_target(other["id"].as_i64().unwrap())
+            .await
+            .unwrap()
+            .is_some()
+    );
 
     // 3. DELETE /api/targets/{ph_tid}?unsubscribe=true removes local target AND calls PornHub unsubscribe
     let del_resp = request(
@@ -3888,4 +3920,293 @@ async fn subscriptions_unsubscribe_and_target_delete_with_unsubscribe() {
     );
 
     cleanup(state, dir).await;
+}
+
+#[tokio::test]
+async fn review_busy_port_must_not_cancel_active_jobs() {
+    let (state, dir) = make_state("busy-port", None).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    state.db.execute(
+        "INSERT INTO jobs (kind, label, status, created_at) VALUES ('manual_urls', 'review', 'running', ?)",
+        (utc_now_iso(),),
+    ).await.unwrap();
+    let output = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_phdl-server"))
+            .env_clear()
+            .current_dir(&dir)
+            .env("PHDL_DATA_DIR", state.env.resolved_data_dir())
+            .env("PHDL_HOST", "127.0.0.1")
+            .env("PHDL_PORT", port.to_string())
+            .env("PHDL_ADMIN_PASSWORD", PASSWORD)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let row = state
+        .db
+        .fetch_one("SELECT status FROM jobs WHERE label='review'", ())
+        .await
+        .unwrap()
+        .unwrap();
+    cleanup(state, dir).await;
+    assert!(!output.status.success(), "duplicate listener started");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("failed to bind"));
+    assert_eq!(
+        row["status"], "running",
+        "a rejected startup changed an existing job"
+    );
+}
+
+#[tokio::test]
+async fn data_lock_rejects_a_second_server_on_a_different_port() {
+    let (state, dir) = make_state("data-lock", None).await;
+    let mut server = tokio::process::Command::new(env!("CARGO_BIN_EXE_phdl-server"));
+    server
+        .env_clear()
+        .current_dir(&dir)
+        .env("PHDL_DATA_DIR", state.env.resolved_data_dir())
+        .env("PHDL_HOST", "127.0.0.1")
+        .env("PHDL_PORT", "0")
+        .env("PHDL_ADMIN_PASSWORD", PASSWORD)
+        .kill_on_drop(true);
+    let mut first = server.stdout(std::process::Stdio::null()).spawn().unwrap();
+    // The secret is generated only after the server has taken the data lock.
+    let key = state.env.resolved_data_dir().join(".secret_key");
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !key.exists() {
+            assert!(first.try_wait().unwrap().is_none());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    state.db.execute("INSERT INTO jobs (kind, label, status, created_at) VALUES ('manual_urls', 'lock', 'running', ?)", (utc_now_iso(),)).await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), server.output()).await;
+    first.kill().await.unwrap();
+    let row = state
+        .db
+        .fetch_one("SELECT status FROM jobs WHERE label='lock'", ())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row["status"], "running");
+    // The lock file persists, but a stopped process must release the lock.
+    // Force a subsequent startup error and check it still leaves the queue alone.
+    std::fs::remove_file(&key).unwrap();
+    std::fs::create_dir(&key).unwrap();
+    let invalid = tokio::time::timeout(Duration::from_secs(5), server.output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("failed to load secret key"));
+    let row = state
+        .db
+        .fetch_one("SELECT status FROM jobs WHERE label='lock'", ())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row["status"], "running");
+    cleanup(state, dir).await;
+    let second = result.unwrap().unwrap();
+    assert!(!second.status.success());
+    assert!(String::from_utf8_lossy(&second.stderr).contains("failed to lock data directory"));
+}
+
+#[tokio::test]
+async fn review_manual_baseline_rolls_back_when_enqueue_fails() {
+    let (state, dir) = make_state("manual-baseline", None).await;
+    let target = state
+        .repo
+        .upsert_target(
+            &TargetUpsert::new("fixture")
+                .with_site("pornhub")
+                .with_target_type("model"),
+        )
+        .await
+        .unwrap();
+    let id = target["id"].as_i64().unwrap();
+    let scheduled = || state.repo.list_targets_filtered(true, None, true);
+    assert_eq!(scheduled().await.unwrap().len(), 1);
+    state
+        .db
+        .execute(
+            "CREATE TRIGGER fail_manual BEFORE INSERT ON jobs WHEN NEW.kind='baseline_sync'
+         BEGIN SELECT RAISE(ABORT,'injected insert error'); END",
+            (),
+        )
+        .await
+        .unwrap();
+    let server = spawn_server(state.clone()).await;
+    let client = http_client();
+    let base = &server.base_url;
+    let (cookie, _) = login(&client, base).await;
+    let res = post_json(
+        &client,
+        &format!("{base}/api/targets/{id}/sync-baseline?pages=1"),
+        &cookie_and_origin(&cookie, base),
+        &json!({}),
+    )
+    .await;
+    let after = scheduled().await.unwrap();
+    let jobs = state.repo.list_queued_job_ids().await.unwrap();
+    state
+        .db
+        .execute("DROP TRIGGER fail_manual", ())
+        .await
+        .unwrap();
+    let sync_url = format!("{base}/api/targets/{id}/sync-baseline");
+    let headers = cookie_and_origin(&cookie, base);
+    let first = post_json(
+        &client,
+        &format!("{sync_url}?pages=1"),
+        &headers,
+        &json!({}),
+    )
+    .await
+    .json();
+    let second = post_json(
+        &client,
+        &format!("{sync_url}?pages=2"),
+        &headers,
+        &json!({}),
+    )
+    .await
+    .json();
+    assert_eq!(first["reused"], false);
+    assert_eq!(second["reused"], true);
+    assert_eq!(first["job"]["id"], second["job"]["id"]);
+    assert_eq!(second["job"]["params"]["pages"], "1-2");
+    assert_eq!(state.tasks.queued_count(), 1);
+    assert!(scheduled().await.unwrap().is_empty());
+    cleanup(state, dir).await;
+    assert_eq!(res.status, 500);
+    assert!(jobs.is_empty());
+    assert_eq!(
+        after.len(),
+        1,
+        "the target disappeared from scheduled scans"
+    );
+}
+
+async fn review_unsubscribe_case(
+    label: &str,
+    site: &str,
+    response: &str,
+) -> (Resp, bool, bool, usize) {
+    use phdl_backend::parsers::client::RawHttpResponse;
+
+    let (state, dir) = make_state(label, None).await;
+    let settings = json!({
+        "ph_cookie":"ss=fixture", "ph_logged_in_username":"sample",
+        "xh_cookie":"UID=99; x_csrf_token=fixture",
+    });
+    state
+        .repo
+        .patch_settings(settings.as_object().unwrap())
+        .await
+        .unwrap();
+    let is_xh = site == "xhamster";
+    let kind = if is_xh { "users" } else { "model" };
+    let user = TargetUpsert::new("example")
+        .with_site(site)
+        .with_target_type(kind);
+    let target = state.repo.upsert_target(&user).await.unwrap();
+    let id = target["id"].as_i64().unwrap();
+    let channel = if is_xh {
+        let spec = TargetUpsert::new("example")
+            .with_site(site)
+            .with_target_type("channel");
+        let row = state.repo.upsert_target(&spec).await.unwrap();
+        Some(row["id"].as_i64().unwrap())
+    } else {
+        None
+    };
+    let posts = Arc::new(AtomicUsize::new(0));
+    let counter = posts.clone();
+    let reply = response.to_owned();
+    state.set_parser_transport(Some(Arc::new(move |req| {
+        let (status_code, text) = if req.method == "POST" {
+            counter.fetch_add(1, Ordering::SeqCst);
+            (200, reply.clone())
+        } else if req.url.ends_with("/subscriptions?page=1") {
+            (200, r#"<ul id="moreData"><li><div class="user-flag"><a class="userLink" href="/model/example">Example</a></div></li></ul>"#.to_owned())
+        } else {
+            (404, String::new())
+        };
+        Box::pin(async move {
+            Ok(RawHttpResponse { status_code, text, final_url:req.url, ..RawHttpResponse::default() })
+        })
+    })));
+    let server = spawn_server(state.clone()).await;
+    let client = http_client();
+    let base = &server.base_url;
+    let (cookie, _) = login(&client, base).await;
+    let mut payload = json!({"site":site,"type":kind,"username":"example","remove_target":true});
+    if is_xh {
+        payload["entities"] = json!([{"entity_model":"userModel","entity_id":123}]);
+    }
+    let res = post_json(
+        &client,
+        &format!("{base}/api/subscriptions/unsubscribe"),
+        &cookie_and_origin(&cookie, base),
+        &payload,
+    )
+    .await;
+    let user_kept = state.repo.get_target(id).await.unwrap().is_some();
+    let channel_kept = match channel {
+        Some(id) => state.repo.get_target(id).await.unwrap().is_some(),
+        None => true,
+    };
+    cleanup(state, dir).await;
+    (res, user_kept, channel_kept, posts.load(Ordering::SeqCst))
+}
+
+#[tokio::test]
+async fn review_unsubscribe_preserves_unrelated_channel() {
+    let (res, user, channel, posts) =
+        review_unsubscribe_case("same-name", "xhamster", r#"{"message":"Unsubscribed"}"#).await;
+    assert_eq!(res.status, 200, "{}", res.text());
+    assert_eq!(posts, 1);
+    assert!(!user);
+    assert!(
+        channel,
+        "also removed the independent channel: {}",
+        res.text()
+    );
+}
+
+#[tokio::test]
+async fn review_unsubscribe_xh_respects_explicit_failure() {
+    let (res, user, _, posts) = review_unsubscribe_case(
+        "xh-error",
+        "xhamster",
+        r#"{"success":false,"error":true,"message":"Operation failed"}"#,
+    )
+    .await;
+    assert_eq!(posts, 1);
+    assert!(user && res.json()["ok"] != true, "{}", res.text());
+}
+
+#[tokio::test]
+async fn review_unsubscribe_ph_visible_card_is_not_absence() {
+    let (res, user, _, posts) = review_unsubscribe_case("ph-card", "pornhub", "{}").await;
+    assert_eq!(posts, 0);
+    assert!(user && res.json()["ok"] != true, "{}", res.text());
+}
+
+#[tokio::test]
+async fn unsubscribe_rejects_ambiguous_and_conflicting_replies() {
+    for body in [
+        r#"{}"#,
+        r#"{"message":"not unsubscribed"}"#,
+        r#"{"error":"server failure","message":"Unsubscribed"}"#,
+        r#"[{"extras":{"result":false,"message":"Unsubscribed"}}]"#,
+    ] {
+        let (res, user, channel, _) = review_unsubscribe_case("ambiguous", "xhamster", body).await;
+        assert!(user && channel && res.status == 502, "{}", res.text());
+    }
 }

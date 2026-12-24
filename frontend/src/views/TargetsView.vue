@@ -1033,9 +1033,9 @@ async function handleSyncBaseline() {
   baselineSubmitting.value = true
   try {
     const res = await api.syncTargetBaseline(baselineTarget.value.id, baselinePages.value)
-    store.notify(`已启动基线同步任务 #${res.job.id}`, 'success')
+    store.notify(`${res.reused ? '已合并到现有' : '已创建'}基线同步任务 #${res.job.id}`, 'success')
     baselineModalOpen.value = false
-    await store.refreshJobs()
+    await Promise.allSettled([store.refreshJobs(), store.refreshTargets()])
   } catch (err: unknown) {
     store.notify(getErrorMessage(err), 'error')
   } finally {
@@ -1343,8 +1343,11 @@ async function handleDelete(t: TargetRecord) {
           <!-- Card Top Row: Status Pill + Enable Switch -->
           <div class="space-y-3 sm:space-y-4">
             <div class="flex items-center justify-between gap-2">
+              <span v-if="t.baseline_pending" class="text-xs font-medium text-amber-600 dark:text-amber-400" title="完成基线后才会参与自动追更，可在任务页查看或重试">
+                {{ t.last_error ? '基线未完成 · 可重试' : '待完成基线' }}
+              </span>
               <span
-                v-if="t.last_error"
+                v-else-if="t.last_error"
                 class="inline-flex items-center gap-1.5 rounded-full border border-red-500/25 bg-red-500/10 px-2.5 py-0.5 text-[11px] font-medium text-red-600 dark:text-red-400"
               >
                 <span class="w-1.5 h-1.5 rounded-full bg-red-500 status-dot-glow-red" />
@@ -1569,7 +1572,8 @@ async function handleDelete(t: TargetRecord) {
                   <Film class="w-3 h-3 opacity-75 shrink-0" />
                   <span>{{ targetVideoCount(t) }}</span>
                 </button>
-                <span v-if="t.last_error" class="text-red-500 truncate">异常</span>
+                <span v-if="t.baseline_pending" class="text-amber-600 truncate" title="请在任务页查看或重试基线任务">基线未完成</span>
+                <span v-else-if="t.last_error" class="text-red-500 truncate">异常</span>
                 <span v-else class="truncate">{{ t.last_checked_at ? formatDateTime(t.last_checked_at).slice(5) : '未检查' }}</span>
               </div>
             </div>
@@ -1643,6 +1647,7 @@ async function handleDelete(t: TargetRecord) {
                       <div v-if="t.preferred_quality" class="text-[11px] text-muted-foreground mt-0.5">
                         偏好画质：{{ t.preferred_quality }}
                       </div>
+                      <div v-if="t.baseline_pending" class="text-[11px] text-amber-600 mt-0.5">基线未完成，请在任务页查看或重试</div>
                       <div v-if="t.last_error" class="text-[11px] text-red-500 mt-0.5">{{ t.last_error }}</div>
                     </div>
                   </div>

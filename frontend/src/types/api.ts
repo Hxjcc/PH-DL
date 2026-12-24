@@ -223,6 +223,7 @@ export interface UnsubscribeRequest {
   display_name?: string
   entities?: SubscriptionEntityRef[]
   remove_target?: boolean
+  remove_target_ids?: number[]
 }
 
 export interface UnsubscribeResult {
@@ -233,11 +234,27 @@ export interface UnsubscribeResult {
 
 export interface UnsubscribeResponse extends UnsubscribeResult {
   removed_target_ids?: number[]
+  removal_error?: string | null
 }
 
 export interface DeleteTargetResponse {
   deleted: true
   unsubscribe?: UnsubscribeResult
+}
+
+export interface DeleteVideoResponse {
+  deleted: true
+  deleted_local_file: boolean
+  file_errors?: string[]
+}
+
+export interface BatchDeleteVideosResponse {
+  deleted_count: number
+  deleted_viewkeys: string[]
+  deleted_files_count: number
+  skipped_active_count?: number
+  skipped_viewkeys?: string[]
+  file_errors?: string[]
 }
 
 export type VideoStatus = 'baseline' | 'downloaded' | 'uploaded'

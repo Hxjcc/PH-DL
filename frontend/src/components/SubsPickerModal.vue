@@ -5,7 +5,8 @@ import { onViewDeactivated } from '../composables/useViewActivation'
 import { Search, Check, RefreshCw, UserRound, Camera, UserMinus } from 'lucide-vue-next'
 import { api } from '../api/client'
 import { useAppStore } from '../stores/app'
-import type { SiteKey, SubscriptionItem, TargetRecord } from '../types/api'
+import type { SiteKey, SubscriptionItem } from '../types/api'
+import { subscriptionTargetLookup } from '../utils/subscriptionTargets'
 import { targetTypeMeta } from '../utils/format'
 import { prepareAvatarDataUrl } from '../utils/avatarImage'
 import { resolveTargetAvatarUrls } from '../utils/avatarCache'
@@ -110,31 +111,9 @@ const typeOptions = computed(() =>
         { label: 'Pornstar', value: 'pornstar' },
       ]
 )
-const trackedTargetsMap = computed(() => {
-  const byPair = new Map<string, TargetRecord>()
-  const byUser = new Map<string, TargetRecord>()
-  for (const target of store.targetsCache || []) {
-    if (String(target?.site || 'pornhub') !== activeSite.value) continue
-    const tType = String(target?.target_type || '').toLowerCase()
-    const uLow = String(target?.username || '').trim().toLowerCase()
-    if (!uLow || tType === 'liked' || tType === 'favorites') continue
-    byPair.set(`${tType}:${uLow}`, target)
-    if (!byUser.has(uLow)) byUser.set(uLow, target)
-  }
-  return { byPair, byUser }
-})
+const trackedTargetsFor = computed(() => subscriptionTargetLookup(activeSite.value, store.targetsCache || []))
 function trackedTargetFor(sub: SubscriptionItem) {
-  const uLow = String(sub?.username || '').trim().toLowerCase()
-  const tType = String(sub?.type || '').toLowerCase()
-  const boundLow = String(sub?.bound_username || '').trim().toLowerCase()
-  if (uLow) {
-    const direct = trackedTargetsMap.value.byPair.get(`${tType}:${uLow}`) || trackedTargetsMap.value.byUser.get(uLow)
-    if (direct) return direct
-  }
-  if (boundLow) {
-    return trackedTargetsMap.value.byPair.get(`users:${boundLow}`) || trackedTargetsMap.value.byUser.get(boundLow) || null
-  }
-  return null
+  return trackedTargetsFor.value(sub)[0] || null
 }
 function isSubTracked(sub: SubscriptionItem) {
   return Boolean(trackedTargetFor(sub))
@@ -369,7 +348,8 @@ function unsubscribeDescription(sub: SubscriptionItem) {
 async function handleUnsubscribe(sub: SubscriptionItem) {
   const key = subKey(sub)
   if (unsubscribingKey.value) return
-  const removeTarget = Boolean(trackedTargetFor(sub) && unsubRemoveTarget.value)
+  const ids = unsubRemoveTarget.value ? trackedTargetsFor.value(sub).map((target) => target.id) : []
+  const requestAtConfirm = requestVersion
   unsubRemoveTarget.value = false
   unsubPopoverOpen.value = false
   unsubscribingKey.value = key
@@ -383,13 +363,17 @@ async function handleUnsubscribe(sub: SubscriptionItem) {
       bound_username: sub.bound_username || '',
       display_name: label,
       entities: sub.entities || [],
-      remove_target: removeTarget,
+      remove_target: ids.length > 0,
+      remove_target_ids: ids.length ? ids : undefined,
     })
-    items.value = items.value.filter((it) => subKey(it) !== key)
-    if (selected.value.has(key)) {
-      const nextSel = new Set(selected.value)
-      nextSel.delete(key)
-      selected.value = nextSel
+    if (!res.ok) throw new Error(res.message || '站点未确认退订')
+    if (requestAtConfirm === requestVersion && activeSite.value === site) {
+      items.value = items.value.filter((it) => subKey(it) !== key)
+      if (selected.value.has(key)) {
+        const nextSel = new Set(selected.value)
+        nextSel.delete(key)
+        selected.value = nextSel
+      }
     }
     store.removeCachedSubscription(site, sub.type, sub.username)
     const removedIds = res.removed_target_ids || []
@@ -398,7 +382,12 @@ async function handleUnsubscribe(sub: SubscriptionItem) {
       store.setTargetsCache(store.targetsCache.filter((t) => !idSet.has(t.id)))
     }
     const suffix = removedIds.length > 0 ? '，并已移除本地追更' : ''
-    store.notify(`已取消站内订阅「${label}」${suffix}`, 'success')
+    if (res.removal_error) {
+      store.notify(res.removal_error, 'warning')
+      void store.refreshTargets().catch(() => {})
+    } else {
+      store.notify(`已取消站内订阅「${label}」${suffix}`, 'success')
+    }
   } catch (err: unknown) {
     store.notify(getErrorMessage(err, '取消站内订阅失败'), 'error')
   } finally {
@@ -632,7 +621,11 @@ function confirm() {
                 <template v-if="trackedTargetFor(sub)" #extra>
                   <label class="flex items-center gap-2 text-xs leading-4 text-foreground cursor-pointer select-none">
                     <Checkbox v-model="unsubRemoveTarget" />
-                    <span>同时移除本地追更目标</span>
+                    <span>同时移除本地追更目标
+                      <span v-for="target in trackedTargetsFor(sub)" :key="target.id" class="block break-all text-muted-foreground">
+                        {{ targetTypeMeta(target.target_type) }} · {{ target.username }} (#{{ target.id }})
+                      </span>
+                    </span>
                   </label>
                 </template>
                 <button

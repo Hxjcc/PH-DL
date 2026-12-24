@@ -8,7 +8,7 @@ import type { JobItemRecord, JobRecord, JobStatus, LogEntry, SettingsInput, Vide
 import { parseVideoLinks, safeExternalVideoUrl } from '../src/utils/videoLinks'
 import { settingsPatch } from '../src/utils/settingsPatch'
 import { buildExportFilename } from '../src/utils/exportFilename'
-import { formatBytes, formatPublishedDate, formatSpeed, formatVideoDuration, siteMeta, targetTypeMeta } from '../src/utils/format'
+import { formatBytes, formatPublishedDate, formatSpeed, formatVideoDuration, siteMeta, targetTypeMeta, videoDeletionNotice } from '../src/utils/format'
 import { parseSpecificVideoDraft, serializeSpecificVideoSpecs } from '../src/utils/specificVideos'
 import {
   buildItemStatusPills,
@@ -1072,4 +1072,38 @@ test('computeJobLiveMetrics applies 70/30 upload weighting, caps active percent 
     { uploadExpected: true },
   )
   assert.equal(staleLive.percent, 70)
+})
+
+test('review: a pending retry must not complete the progress bar before its first byte', () => {
+  const job = {
+    id: 1, kind: 'manual_urls', status: 'running', params: { auto_upload: false },
+    total_items: 1, done_items: 0, failed_items: 1, uploaded_items: 0,
+  } satisfies Partial<JobRecord>
+  // A per-item reset and the aggregate refresh are distinct events.
+  const metrics = computeJobLiveMetrics(job, {}, { pending: 1 })
+  assert.equal(metrics.percent, 0)
+  assert.equal(metrics.failed, 0)
+  const retry = computeJobLiveMetrics(job, {}, [{ id: 42, status: 'pending' }])
+  assert.equal(retry.percent, 0)
+  const final = computeJobLiveMetrics({ ...job, status: 'partial_failed' }, {}, { failed: 1 })
+  assert.equal(final.failed, 1)
+  assert.equal(final.percent, 100)
+})
+
+test('review: single and batch history removal warn when local cleanup fails', async () => {
+  vi.stubGlobal('fetch', vi.fn()
+    .mockResolvedValueOnce(Response.json({ deleted: true, deleted_local_file: false, file_errors: ['文件发生变化'] }))
+    .mockResolvedValueOnce(Response.json({
+      deleted_count: 3, deleted_files_count: 1, skipped_active_count: 1, deleted_viewkeys: ['a', 'b', 'c'],
+      file_errors: ['文件占用', '文件已变化'],
+    })))
+  const single = videoDeletionNotice(await api.deleteVideo('a', true), true)
+  assert.equal(single.type, 'warning')
+  assert.match(single.message, /删除 1 条记录.*本地文件 0 个.*文件发生变化/)
+  const batch = videoDeletionNotice(await api.batchDeleteVideos(['a', 'b', 'c', 'd'], true), true)
+  assert.equal(batch.type, 'warning')
+  assert.match(batch.message, /删除 3 条记录.*本地文件 1 个.*跳过 1 条.*2 项错误.*文件占用/)
+  const success = videoDeletionNotice({ deleted: true, deleted_local_file: false }, false)
+  assert.equal(success.type, 'info')
+  assert.doesNotMatch(success.message, /本地文件|错误/)
 })

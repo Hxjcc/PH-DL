@@ -758,6 +758,38 @@ impl TaskManager {
         Ok((target, summary))
     }
 
+    pub async fn enqueue_existing_target_baseline(
+        &self,
+        target_id: i64,
+        pages: String,
+    ) -> AppResult<(Map<String, Value>, bool)> {
+        let mgr = self.clone();
+        self.queue_change(async move {
+            let _guard = mgr.inner.queue_lock.lock().await;
+            let (job, reused) = mgr
+                .repo()
+                .queue_existing_target_baseline(target_id, pages)
+                .await?
+                .ok_or_else(|| AppError::NotFound("目标不存在".to_owned()))?;
+            if !reused {
+                let id = json_i64(&job, "id");
+                mgr.enqueue_in(&mut mgr.lock_state(), id);
+                mgr.events().emit_log(
+                    "INFO",
+                    &format!("任务已入队: {}", json_str(&job, "label")),
+                    Some(id),
+                );
+            }
+            let summary = mgr.events().job_summary(&job);
+            mgr.events().broadcast("job_updated", Value::Object(job));
+            mgr.events()
+                .broadcast("targets_changed", json!({"affects_history": false}));
+            mgr.events().broadcast("overview_changed", json!({}));
+            Ok((summary, reused))
+        })
+        .await
+    }
+
     pub async fn enqueue_scheduled_job(&self, date: &str) -> AppResult<Option<i64>> {
         let mgr = self.clone();
         let date = date.to_owned();

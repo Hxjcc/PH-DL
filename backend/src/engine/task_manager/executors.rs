@@ -2662,12 +2662,8 @@ impl TaskManager {
                         .await;
                 }
                 if !cancel.is_cancelled() {
-                    if !pending_upload_ids.is_empty() && new_item_ids.is_empty() {
-                        self.events().emit_log(
-                            "INFO",
-                            &format!("已补偿上传 {} 个历史本地文件。", pending_upload_ids.len()),
-                            Some(job_id),
-                        );
+                    if !pending_upload_ids.is_empty() {
+                        self.log_upload_recovery(job_id, &pending_upload_ids).await;
                     }
                     let uploaded_vec: Vec<(String, i64)> =
                         res.uploaded_by_uploader.into_iter().collect();
@@ -2755,6 +2751,38 @@ impl TaskManager {
     }
 
     // ------------------------------------------------------------------
+    async fn log_upload_recovery(&self, job_id: i64, ids: &[i64]) {
+        let Ok(items) = self.repo().get_job_items_by_ids(ids).await else {
+            self.events().emit_log(
+                "WARNING",
+                "无法核对历史文件的补传结果，请查看任务明细",
+                Some(job_id),
+            );
+            return;
+        };
+        let mut uploaded = 0;
+        let mut failed = 0;
+        for item in items.values() {
+            match json_str(item, "status") {
+                "done" => uploaded += 1,
+                "failed" => failed += 1,
+                _ => {}
+            }
+        }
+        let remaining = ids.len() - uploaded - failed;
+        self.events().emit_log(
+            if uploaded == ids.len() {
+                "INFO"
+            } else {
+                "WARNING"
+            },
+            &format!(
+                "历史文件补传结果：成功 {uploaded} 个，待处理 {remaining} 个，失败 {failed} 个。"
+            ),
+            Some(job_id),
+        );
+    }
+
     // 5. baseline_sync
     // ------------------------------------------------------------------
     pub(crate) async fn exec_baseline_sync(

@@ -9,6 +9,7 @@ use crate::parsers::client::{
 };
 use crate::parsers::pornhub::target::{
     SubscribeAction, SubscribeResult, SubscriptionFetchError, SubscriptionList,
+    is_already_unsubscribed_message,
 };
 use crate::parsers::pornhub::video::{truthy_value_string, value_is_truthy};
 use crate::parsers::util::url_path;
@@ -244,17 +245,72 @@ fn is_missing_user_id(value: Option<&Value>) -> bool {
     }
 }
 
-fn has_already_unsubscribed_token(lower_msg: &str) -> bool {
-    [
-        "not subscribed",
-        "already unsubscribed",
-        "unsubscribed",
-        "isn't subscribed",
-        "未订阅",
-        "已取消订阅",
-    ]
-    .iter()
-    .any(|token| lower_msg.contains(token))
+/// An HTTP 200 can carry an error message. Require affirmative evidence
+/// before allowing the API to remove any local tracking records.
+fn confirm_unsubscribe(
+    parsed: Option<&Value>,
+    status: u16,
+    message: &str,
+    extras: &Map<String, Value>,
+) -> SubscribeResult {
+    let object = match parsed {
+        Some(Value::Object(map)) => Some(map),
+        Some(Value::Array(items)) if items.len() == 1 => items[0].as_object(),
+        _ => None,
+    };
+    let Some(object) = object else {
+        return SubscribeResult::new(false, "failed", "无法识别取消订阅响应，请刷新后确认");
+    };
+    let lower = message.to_lowercase();
+    if has_login_token(&lower) || extras.get("userType").and_then(Value::as_str) == Some("guest") {
+        return SubscribeResult::new(false, "login_required", "请检查 xHamster 登录状态");
+    }
+    let mut confirmed = false;
+    for fields in [object, extras] {
+        let failed = value_is_truthy(fields.get("error"))
+            || value_is_truthy(fields.get("showCaptcha"))
+            || fields.get("subscribed") == Some(&Value::Bool(true));
+        if failed
+            || ["success", "ok", "result"].iter().any(|key| {
+                fields.get(*key).is_some_and(|value| {
+                    !matches!(value, Value::Bool(true)) && value.as_i64() != Some(1)
+                })
+            })
+        {
+            return SubscribeResult::new(
+                false,
+                "failed",
+                if message.is_empty() {
+                    "站点报告退订失败"
+                } else {
+                    message
+                },
+            );
+        }
+        confirmed |= ["success", "ok", "result"]
+            .iter()
+            .any(|key| fields.contains_key(*key))
+            || fields.get("subscribed") == Some(&Value::Bool(false));
+    }
+    if !(200..300).contains(&status) {
+        return SubscribeResult::new(false, "failed", format!("HTTP {status}"));
+    }
+    if is_already_unsubscribed_message(&lower) {
+        return SubscribeResult::new(true, "already_unsubscribed", message);
+    }
+    if confirmed
+        || matches!(
+            lower.trim_end_matches(['.', '!', '。', '！']),
+            "unsubscribed" | "successfully unsubscribed" | "取消订阅成功"
+        )
+    {
+        return SubscribeResult::new(true, "unsubscribed", "已取消订阅");
+    }
+    SubscribeResult::new(
+        false,
+        "failed",
+        "未收到站点的退订确认，请刷新订阅列表后重试",
+    )
 }
 
 async fn post_xhamster_subscription_state(
@@ -373,34 +429,6 @@ async fn post_xhamster_subscription_state(
     let (message, extras) = extract_msg_and_extras(parsed.as_ref());
     let lower_msg = message.to_lowercase();
     let status = response.status_code;
-    let ok_status = if desired_state {
-        "subscribed"
-    } else {
-        "unsubscribed"
-    };
-    let already_status = if desired_state {
-        "already_subscribed"
-    } else {
-        "already_unsubscribed"
-    };
-    let already_default = if desired_state {
-        "已订阅"
-    } else {
-        "当前未订阅"
-    };
-    let ok_default = if desired_state {
-        "Subscribed."
-    } else {
-        "Unsubscribed."
-    };
-    let is_already = |low: &str| {
-        if desired_state {
-            has_already_token(low)
-        } else {
-            has_already_unsubscribed_token(low)
-        }
-    };
-
     if status == 401 || status == 403 {
         if value_is_truthy(extras.get("showCaptcha")) {
             return subscription_result(
@@ -419,17 +447,16 @@ async fn post_xhamster_subscription_state(
             },
         );
     }
+    if !desired_state {
+        return confirm_unsubscribe(parsed.as_ref(), status, &message, &extras);
+    }
+    let ok_status = "subscribed";
+    let already_status = "already_subscribed";
+    let already_default = "已订阅";
+    let ok_default = "Subscribed.";
     if status >= 400 {
-        if is_already(&lower_msg) {
-            return subscription_result(
-                true,
-                already_status,
-                if message.is_empty() {
-                    already_default.to_owned()
-                } else {
-                    message
-                },
-            );
+        if has_already_token(&lower_msg) {
+            return subscription_result(true, already_status, message);
         }
         if has_login_token(&lower_msg) {
             return subscription_result(
@@ -470,7 +497,7 @@ async fn post_xhamster_subscription_state(
                 },
             );
         }
-        if is_already(&lower_msg) {
+        if has_already_token(&lower_msg) {
             return subscription_result(
                 true,
                 already_status,
@@ -504,7 +531,7 @@ async fn post_xhamster_subscription_state(
     }
     if let Some(Value::Object(map)) = parsed {
         if value_is_truthy(map.get("error")) && !value_is_truthy(map.get("message")) {
-            if is_already(&lower_msg) {
+            if has_already_token(&lower_msg) {
                 return subscription_result(
                     true,
                     already_status,
@@ -536,23 +563,12 @@ async fn post_xhamster_subscription_state(
                 },
             );
         }
-        if desired_state && has_already_token(&lower_msg) {
+        if has_already_token(&lower_msg) {
             return subscription_result(
                 true,
                 "already_subscribed",
                 if message.is_empty() {
                     "已订阅".to_owned()
-                } else {
-                    message
-                },
-            );
-        }
-        if !desired_state && lower_msg.contains("not subscribed") {
-            return subscription_result(
-                true,
-                "already_unsubscribed",
-                if message.is_empty() {
-                    "当前未订阅".to_owned()
                 } else {
                     message
                 },
@@ -734,17 +750,38 @@ pub async fn unsubscribe_xhamster_target(
         };
     }
 
-    let mut targets: Vec<XhSubscribeEntity> = Vec::new();
-    let mut seen: HashSet<(&'static str, i64)> = HashSet::new();
-    for entity in hinted_entities {
-        if entity.entity_id > 0
-            && let Some(model) = normalize_xh_entity_model(&entity.entity_model)
-            && seen.insert((model, entity.entity_id))
-        {
-            targets.push(XhSubscribeEntity {
-                entity_model: model.to_owned(),
-                entity_id: entity.entity_id,
-            });
+    let creator = matches!(norm_type.as_str(), "creator" | "pornstar");
+    let users = matches!(norm_type.as_str(), "users" | "user");
+    let mut targets = Vec::new();
+    let mut seen = HashSet::new();
+    let mut ghost_user = None;
+    if !norm_bound.is_empty() && !creator {
+        return SubscribeResult::new(false, "failed", "只有创作者可以关联上传账号");
+    }
+    // A bound account is an extra destructive operation. Resolve the current
+    // pair from the site instead of trusting a cached display name or ID.
+    if norm_bound.is_empty() && !(creator && hinted_entities.len() > 1) {
+        for entity in hinted_entities {
+            let Some(model) = normalize_xh_entity_model(&entity.entity_model) else {
+                return SubscribeResult::new(false, "failed", "无法识别订阅类型");
+            };
+            let matches = match model {
+                "channelModel" => norm_type == "channel",
+                "userModel" => users,
+                _ => creator,
+            };
+            if entity.entity_id <= 0 || (!norm_type.is_empty() && !matches) {
+                return SubscribeResult::new(false, "failed", "订阅信息已变更，请刷新后重试");
+            }
+            if seen.insert((model, entity.entity_id)) {
+                targets.push(XhSubscribeEntity {
+                    entity_model: model.to_owned(),
+                    entity_id: entity.entity_id,
+                });
+            }
+        }
+        if targets.len() > 1 {
+            return SubscribeResult::new(false, "failed", "订阅对象不唯一，请刷新后重试");
         }
     }
 
@@ -763,39 +800,81 @@ pub async fn unsubscribe_xhamster_target(
         match fetch_xhamster_subscriptions_detailed(ctx, timeout).await {
             Ok(subs) => {
                 subs_complete = subs.warning.is_empty();
-                let mut matched_exact: Vec<XhSubscribeEntity> = Vec::new();
-                let mut matched_loose: Vec<XhSubscribeEntity> = Vec::new();
+                let mut matched = None;
                 for item in &subs.items {
                     let same_user = item.username.eq_ignore_ascii_case(norm_user);
-                    let same_bound_as_user = !item.bound_username.is_empty()
-                        && item.bound_username.eq_ignore_ascii_case(norm_user);
-                    let same_as_bound = !norm_bound.is_empty()
-                        && (item.username.eq_ignore_ascii_case(norm_bound)
-                            || item.bound_username.eq_ignore_ascii_case(norm_bound));
-                    if same_user && (norm_type.is_empty() || item.target_type == norm_type) {
-                        matched_exact.extend(item.unsubscribe_entities());
-                    } else if same_user || same_bound_as_user || same_as_bound {
-                        matched_loose.extend(item.unsubscribe_entities());
-                    }
-                }
-                let chosen = if !matched_exact.is_empty() {
-                    matched_exact
-                } else {
-                    matched_loose
-                };
-                for entity in chosen {
-                    if let Some(model) = normalize_xh_entity_model(&entity.entity_model)
-                        && entity.entity_id > 0
-                        && seen.insert((model, entity.entity_id))
+                    let same_type = item.target_type == norm_type
+                        || (creator && matches!(item.target_type.as_str(), "creator" | "pornstar"))
+                        || (users && item.target_type == "users");
+                    if same_user && (same_type || norm_type.is_empty()) {
+                        if matched.is_some() {
+                            return SubscribeResult::new(
+                                false,
+                                "failed",
+                                "订阅对象不唯一，请刷新后重试",
+                            );
+                        }
+                        matched = Some(item);
+                    } else if users
+                        && item.bound_username.eq_ignore_ascii_case(norm_user)
+                        && item.bound_entity_id > 0
                     {
                         targets.push(XhSubscribeEntity {
-                            entity_model: model.to_owned(),
-                            entity_id: entity.entity_id,
+                            entity_model: "userModel".to_owned(),
+                            entity_id: item.bound_entity_id,
                         });
+                    } else if creator && same_user && item.target_type == "users" {
+                        // Older creator URLs can disappear while the user subscription survives.
+                        // Do not fall back to the user unless the creator profile actually returns 404.
+                        ghost_user = Some(item.unsubscribe_entities());
+                    }
+                }
+                if (!norm_bound.is_empty() || hinted_entities.len() > 1)
+                    && (!subs_complete
+                        || !matched.is_some_and(|item| {
+                            norm_bound.is_empty()
+                                || item.bound_username.eq_ignore_ascii_case(norm_bound)
+                        }))
+                {
+                    return SubscribeResult::new(
+                        false,
+                        "failed",
+                        "未能确认创作者与上传账号的绑定关系，请刷新后重试",
+                    );
+                }
+                if let Some(item) = matched {
+                    if item.entity_id <= 0
+                        || normalize_xh_entity_model(&item.entity_model).is_none()
+                    {
+                        return SubscribeResult::new(
+                            false,
+                            "failed",
+                            "仍在订阅列表中，但缺少退订信息",
+                        );
+                    }
+                    targets = item.unsubscribe_entities();
+                    if !hinted_entities.is_empty()
+                        && (targets.len() != hinted_entities.len()
+                            || targets
+                                .iter()
+                                .any(|entity| !hinted_entities.contains(entity)))
+                    {
+                        return SubscribeResult::new(
+                            false,
+                            "failed",
+                            "订阅信息已变更，请刷新后重试",
+                        );
                     }
                 }
             }
             Err(SubscriptionFetchError(msg)) => {
+                if !norm_bound.is_empty() || hinted_entities.len() > 1 {
+                    return SubscribeResult::new(
+                        false,
+                        "failed",
+                        "无法核实关联上传账号，请刷新订阅列表后重试",
+                    );
+                }
                 if msg.contains("登录") {
                     return SubscribeResult {
                         ok: false,
@@ -828,6 +907,13 @@ pub async fn unsubscribe_xhamster_target(
         match ctx.fetch_with_pow(&profile_url, options).await {
             Ok(resp) if resp.status_code < 400 => {
                 if let Some(action) = extract_xhamster_subscribe_action_from_html(&resp.text) {
+                    if !action.already_subscribed && !subs_complete {
+                        return SubscribeResult::new(
+                            false,
+                            "failed",
+                            "订阅列表不完整，无法确认退订状态",
+                        );
+                    }
                     if !action.already_subscribed {
                         return SubscribeResult {
                             ok: true,
@@ -849,13 +935,15 @@ pub async fn unsubscribe_xhamster_target(
                 }
             }
             Ok(resp) if resp.status_code == 404 && subs_complete => {
-                return SubscribeResult {
-                    ok: true,
-                    status: "already_unsubscribed".to_owned(),
-                    message: "xHamster 订阅列表中已不存在该账号".to_owned(),
-                    avatar_url: String::new(),
-                    profile_path: String::new(),
-                };
+                if let Some(entities) = ghost_user {
+                    targets = entities;
+                } else {
+                    return SubscribeResult::new(
+                        true,
+                        "already_unsubscribed",
+                        "xHamster 订阅列表中已不存在该账号",
+                    );
+                }
             }
             Ok(resp) => {
                 if lookup_error.is_empty() {
@@ -880,15 +968,6 @@ pub async fn unsubscribe_xhamster_target(
     }
 
     if targets.is_empty() {
-        if subs_complete {
-            return SubscribeResult {
-                ok: true,
-                status: "already_unsubscribed".to_owned(),
-                message: "xHamster 订阅列表中已不存在该账号".to_owned(),
-                avatar_url: String::new(),
-                profile_path: String::new(),
-            };
-        }
         return SubscribeResult {
             ok: false,
             status: "not_found".to_owned(),

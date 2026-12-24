@@ -1,4 +1,17 @@
-import type { SiteKey } from '../types/api'
+import type { BatchDeleteVideosResponse, DeleteVideoResponse, SiteKey } from '../types/api'
+
+export function videoDeletionNotice(result: DeleteVideoResponse | BatchDeleteVideosResponse, deleteLocal: boolean) {
+  const batch = 'deleted_count' in result
+  const deleted = batch ? result.deleted_count : 1
+  const files = batch ? result.deleted_files_count : Number(result.deleted_local_file)
+  const skipped = batch ? result.skipped_active_count || 0 : 0
+  const errors = result.file_errors || []
+  const parts = [`已从去重库删除 ${deleted} 条记录`]
+  if (deleteLocal || files > 0 || errors.length) parts.push(`删除本地文件 ${files} 个`)
+  if (skipped) parts.push(`跳过 ${skipped} 条处理中记录`)
+  if (errors.length) parts.push(`本地清理有 ${errors.length} 项错误。${errors[0]}${errors.length > 1 ? '。详情见实时日志' : ''}`)
+  return { message: parts.join('，'), type: errors.length ? 'warning' : 'info' } as const
+}
 
 type NumericValue = string | number | null | undefined
 type DateValue = string | number | Date | null | undefined

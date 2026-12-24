@@ -5237,6 +5237,17 @@ async fn xhamster_unsubscribe_handles_creator_plus_bound_user_and_404_ghost_user
     );
 
     // 2. Unsubscribing Creator +1 with hinted entities cancels both pornstarModel and userModel
+    let stale_alias = unsubscribe_xhamster_target(
+        &ctx,
+        "creator",
+        "darkscorpion",
+        "unrelated",
+        &creator.unsubscribe_entities(),
+        10.0,
+    )
+    .await;
+    assert!(!stale_alias.ok);
+    assert!(calls.lock().unwrap().is_empty());
     let res1 = unsubscribe_xhamster_target(
         &ctx,
         "creator",

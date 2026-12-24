@@ -124,7 +124,7 @@ TZ=UTC cargo test --locked
 cargo clippy --all-targets -- -D warnings
 ```
 
-- 所有单元测试与集成测试均使用临时目录、临时 SQLite 与本地 Mock HTTP/脚本，无需外网；
+- 默认测试使用临时目录、临时 SQLite 与本地 Mock HTTP/脚本，无需外网。若仓库下已有 `data/phdl.db`，兼容性测试还会只读打开现有库，通过 SQLite Backup API 将已提交的 WAL 记录一起复制到临时快照。若要完全隔离现有数据，可以将 `backend/src`、`backend/tests`、`Cargo.toml` 和 `Cargo.lock` 复制到独立目录运行。
 - `tests/live_probe.rs` 中的实时外网探测测试默认标记 `#[ignore]`，仅在需要验证真实站点连通性时手动运行：`cargo test --locked --test live_probe -- --ignored --nocapture`。
 
 ### 前端（Vue / TypeScript）
@@ -147,6 +147,17 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build -
 ---
 
 ## CI 与镜像发布流程
+
+发布冒烟会核对 Compose 传入的会话有效期，并使用 [Playwright 浏览器测试](../.github/scripts/test-browser-smoke.py) 验证登录、会话有效期、任务页、任务列表和 WebSocket 首个快照。可在隔离的本地测试实例上复用。脚本从进程环境读取 `PHDL_ADMIN_PASSWORD`、`PHDL_PORT` 和 `PHDL_SESSION_TTL_HOURS`，访问回环地址。设置 `PHDL_BROWSER_CHANNEL=chrome` 可使用本机 Chrome。
+
+```bash
+# 在仓库根目录，用独立虚拟环境准备浏览器测试
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install playwright==1.66.0
+python -m playwright install chromium
+python .github/scripts/test-browser-smoke.py
+```
 
 工作流拆分为两个独立文件，日常提交与版本发布解耦：
 

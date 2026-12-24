@@ -1234,7 +1234,15 @@ async function downloadExportTxt() {
         </div>
 
         <div v-else-if="totalAllItems === 0" class="py-4 text-center text-xs text-muted-foreground">
-          <template v-if="isExportJob">
+          <template v-if="!isActive && job.status !== 'completed' && (job.kind === 'baseline_sync' || job.kind === 'check_updates')">
+            {{ job.kind === 'baseline_sync' ? '基线同步' : '检查更新' }}{{ statusMeta.label }}。
+            <span v-if="job.done_items > 0">
+              {{ job.kind === 'baseline_sync' ? '已登记' : '已发现' }} {{ job.done_items }} 个视频，结果可能不完整。
+            </span>
+            <span v-else>未获得完整的扫描结果。</span>
+            <span v-if="canRetry">可在此任务中重试。</span>
+          </template>
+          <template v-else-if="isExportJob">
             {{ hasExportText ? '页面链接导出任务（点击右上角“导出 TXT”下载）' : isActive ? '正在筛选并整理页面链接...' : '没有可导出的符合条件的视频页面链接。' }}
           </template>
           <template v-else-if="job.kind === 'check_updates'">

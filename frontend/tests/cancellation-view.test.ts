@@ -115,3 +115,26 @@ test('quick-fill measures immediately, waits for fonts and two frames, and disar
   assert.equal(frames.size, 0)
   assert.equal(quickScrollReady.value, false)
 })
+
+for (const status of ['failed', 'cancelled'] as const) {
+  for (const kind of ['baseline_sync', 'check_updates'] as const) {
+    test(`review: ${kind} ${status} does not present a successful empty scan`, async () => {
+      const job = { ...makeJob(1, status, {}), kind, error_message: status === 'failed' ? 'fixture error' : '' }
+      const app = createSSRApp(JobCard, { job, defaultExpanded: true }).use(createPinia())
+      const html = await renderToString(app)
+      const text = html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
+      assert.doesNotMatch(text, /基线初始化完成|本次未发现新视频/)
+      assert.match(text, /未获得完整的扫描结果/)
+    })
+  }
+}
+
+test('review: partial and completed scans preserve the correct totals and outcome', async () => {
+  const input = { ...makeJob(1, 'partial_failed', {}), kind: 'baseline_sync', done_items: 4, total_items: 4 }
+  const render = async (job: typeof input) =>
+    renderToString(createSSRApp(JobCard, { job, defaultExpanded: true }).use(createPinia()))
+  const partial = await render(input)
+  assert.match(partial, /已登记 4 个视频，结果可能不完整/)
+  assert.doesNotMatch(partial, /基线初始化完成/)
+  assert.match(await render({ ...input, status: 'completed' }), /基线初始化完成：已登记 4 个/)
+})

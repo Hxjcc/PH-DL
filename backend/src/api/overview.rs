@@ -251,6 +251,8 @@ pub struct UnsubscribeRequest {
     pub entities: Vec<XhSubscribeEntity>,
     #[serde(default)]
     pub remove_target: bool,
+    #[serde(default)]
+    pub remove_target_ids: Option<Vec<i64>>,
 }
 
 pub(crate) async fn execute_site_unsubscribe(
@@ -319,7 +321,16 @@ pub async fn unsubscribe_subscription(
     Json(payload): Json<UnsubscribeRequest>,
 ) -> AppResult<Json<Value>> {
     let norm_site = normalize_site(&payload.site);
-    let norm_type = payload.target_type.trim().to_lowercase();
+    if !matches!(
+        payload.site.trim().to_ascii_lowercase().as_str(),
+        "pornhub" | "ph" | "xhamster" | "xh"
+    ) {
+        return Err(AppError::BadRequest("不支持的订阅站点".to_owned()));
+    }
+    let mut norm_type = payload.target_type.trim().to_lowercase();
+    if norm_type == "user" {
+        norm_type = "users".to_owned();
+    }
     let norm_user = payload.username.trim().to_owned();
     let norm_bound = payload.bound_username.trim().to_owned();
     if matches!(norm_type.as_str(), "liked" | "favorites") || norm_user == "_currentUser_" {
@@ -329,6 +340,32 @@ pub async fn unsubscribe_subscription(
         return Err(AppError::BadRequest("缺少要取消订阅的用户名".to_owned()));
     }
 
+    let targets = if payload.remove_target {
+        let supported = match norm_site.as_str() {
+            "xhamster" => matches!(
+                norm_type.as_str(),
+                "creator" | "pornstar" | "users" | "channel"
+            ),
+            _ => matches!(norm_type.as_str(), "model" | "pornstar"),
+        };
+        if !supported || norm_user.is_empty() {
+            return Err(AppError::BadRequest("无法确认要移除的本地目标".to_owned()));
+        }
+        let targets = state
+            .repo
+            .subscription_targets(&norm_site, &norm_type, &norm_user, &norm_bound)
+            .await?;
+        if let Some(ids) = &payload.remove_target_ids
+            && (ids.len() != targets.len() || targets.iter().any(|t| !ids.contains(&t.id)))
+        {
+            return Err(AppError::Conflict(
+                "追更目标已变更，请刷新后重新确认".to_owned(),
+            ));
+        }
+        targets
+    } else {
+        Vec::new()
+    };
     let settings = state.repo.get_settings().await?;
     let result = execute_site_unsubscribe(
         &state,
@@ -354,7 +391,12 @@ pub async fn unsubscribe_subscription(
         "PornHub"
     };
 
-    if !result.ok {
+    if !result.ok
+        || !matches!(
+            result.status.as_str(),
+            "unsubscribed" | "already_unsubscribed"
+        )
+    {
         let msg = settings.redact_diagnostic(&result.message);
         state.events.emit_log(
             "WARNING",
@@ -367,42 +409,23 @@ pub async fn unsubscribe_subscription(
         return Err(AppError::BadGateway(msg));
     }
 
-    let mut removed_target_ids: Vec<i64> = Vec::new();
-    if payload.remove_target {
-        let existing = state
-            .repo
-            .list_targets_filtered(false, Some(&norm_site), false)
-            .await?;
+    let mut removed_target_ids = Vec::new();
+    let mut removal_error = None;
+    if !targets.is_empty() {
+        match state.repo.delete_subscription_targets(targets).await {
+            Ok(ids) => removed_target_ids = ids,
+            Err(_) => {
+                let warning = "站内已取消订阅，本地追更目标未移除，请刷新后确认";
+                state.events.emit_log("WARNING", warning, None);
+                removal_error = Some(warning);
+            }
+        }
         let data_dir = state.env.resolved_data_dir();
-        for row in existing {
-            let row_type = row
-                .get("target_type")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_lowercase();
-            if matches!(row_type.as_str(), "liked" | "favorites") {
-                continue;
-            }
-            let row_user = row
-                .get("username")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
-            let matches_user = (!norm_user.is_empty() && row_user.eq_ignore_ascii_case(&norm_user))
-                || (!norm_bound.is_empty() && row_user.eq_ignore_ascii_case(&norm_bound));
-            if !matches_user {
-                continue;
-            }
-            if let Some(tid) = row.get("id").and_then(Value::as_i64)
-                && state.repo.delete_target(tid).await?
-            {
-                state
-                    .avatars
-                    .remove_target_avatar_files(&data_dir, tid)
-                    .await;
-                removed_target_ids.push(tid);
-            }
+        for &tid in &removed_target_ids {
+            state
+                .avatars
+                .remove_target_avatar_files(&data_dir, tid)
+                .await;
         }
         if !removed_target_ids.is_empty() {
             state.events.broadcast("history_changed", json!({}));
@@ -428,5 +451,6 @@ pub async fn unsubscribe_subscription(
         "status": result.status,
         "message": result.message,
         "removed_target_ids": removed_target_ids,
+        "removal_error": removal_error,
     })))
 }

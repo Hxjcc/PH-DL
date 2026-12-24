@@ -129,7 +129,7 @@ fn assert_security_headers(headers: &axum::http::HeaderMap, context: &str) {
 }
 
 #[tokio::test]
-async fn all_52_http_routes_auth_origin_and_security_headers_matrix() {
+async fn all_http_routes_auth_origin_and_security_headers_matrix() {
     let (state, _guard) = make_state("route-matrix").await;
     let app = build_router(state.clone());
 
@@ -143,6 +143,7 @@ async fn all_52_http_routes_auth_origin_and_security_headers_matrix() {
     let protected_routes: Vec<(Method, &str)> = vec![
         (Method::GET, "/api/overview"),
         (Method::GET, "/api/subscriptions"),
+        (Method::POST, "/api/subscriptions/unsubscribe"),
         (Method::GET, "/api/settings"),
         (Method::PUT, "/api/settings"),
         (Method::POST, "/api/settings/cookie/test"),
@@ -194,7 +195,56 @@ async fn all_52_http_routes_auth_origin_and_security_headers_matrix() {
         (Method::DELETE, "/api/jobs/1"),
     ];
 
-    assert_eq!(public_routes.len() + protected_routes.len(), 52);
+    // Match each explicit Axum method against a concrete path in the matrix.
+    // A fixed count alone would not detect a newly registered endpoint.
+    let registrations = include_str!("../src/api/mod.rs");
+    let method_re = regex::Regex::new(r"\b(get|post|put|patch|delete|head|options)\s*\(").unwrap();
+    let param_re = regex::Regex::new(r"^\{[^}]+\}$").unwrap();
+    let mut uncovered = public_routes
+        .iter()
+        .chain(&protected_routes)
+        .collect::<Vec<_>>();
+    for registration in registrations.split(".route(").skip(1) {
+        let (path, methods) = registration
+            .trim_start()
+            .strip_prefix('"')
+            .unwrap()
+            .split_once('"')
+            .unwrap();
+        if path == "/api/ws" {
+            continue; // tested via an actual WebSocket handshake
+        }
+        let pattern = path
+            .split('/')
+            .map(|part| {
+                if param_re.is_match(part) {
+                    "[^/]+".to_owned()
+                } else {
+                    regex::escape(part)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        let matcher = regex::Regex::new(&format!("^{pattern}$")).unwrap();
+        let handlers = methods
+            .split(".route_layer(")
+            .next()
+            .unwrap()
+            .split(".merge(")
+            .next()
+            .unwrap();
+        for captures in method_re.captures_iter(handlers) {
+            let verb = &captures[1];
+            let index = uncovered
+                .iter()
+                .position(|(method, url)| {
+                    method.as_str().eq_ignore_ascii_case(verb) && matcher.is_match(url)
+                })
+                .unwrap_or_else(|| panic!("missing route matrix coverage for {verb} {path}"));
+            uncovered.swap_remove(index);
+        }
+    }
+    assert!(uncovered.is_empty(), "stale route cases: {uncovered:?}");
 
     // 1. Every protected route rejects unauthenticated requests with 401 and sets security headers.
     for (method, path) in &protected_routes {
@@ -810,6 +860,38 @@ async fn assert_sqlite_db_opens_losslessly(copy_path: &Path) {
     db.close().await.expect("close db");
 }
 
+fn snapshot_database(src: &Path, dest: &Path) {
+    let db = rusqlite::Connection::open_with_flags(src, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .expect("open source read-only");
+    db.backup("main", dest, None)
+        .expect("snapshot committed data including WAL");
+}
+
+#[test]
+fn snapshot_includes_commits_not_yet_checkpointed() {
+    let guard = TempDirGuard(unique_dir("wal-snapshot"));
+    let src = guard.0.join("source.db");
+    let dest = guard.0.join("snapshot.db");
+    let writer = rusqlite::Connection::open(&src).unwrap();
+    writer
+        .execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+         CREATE TABLE jobs(id INTEGER PRIMARY KEY);
+         PRAGMA wal_checkpoint(TRUNCATE);
+         INSERT INTO jobs VALUES(42);",
+        )
+        .unwrap();
+    assert!(guard.0.join("source.db-wal").metadata().unwrap().len() > 0);
+    snapshot_database(&src, &dest);
+    let snapshot = rusqlite::Connection::open(dest).unwrap();
+    assert_eq!(
+        snapshot
+            .query_row("SELECT id FROM jobs", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        42
+    );
+}
+
 #[tokio::test]
 async fn python_sqlite_database_opens_losslessly_and_queries_cleanly() {
     let guard = TempDirGuard(unique_dir("sqlite-compat"));
@@ -840,7 +922,7 @@ async fn python_sqlite_database_opens_losslessly_and_queries_cleanly() {
         && src.is_file()
     {
         let copy_path = guard.0.join("phdl-real-copy.db");
-        std::fs::copy(src, &copy_path).expect("copy real phdl.db to temp dir");
+        snapshot_database(src, &copy_path);
         assert_sqlite_db_opens_losslessly(&copy_path).await;
     }
 

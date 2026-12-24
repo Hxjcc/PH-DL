@@ -149,33 +149,6 @@ fn validate_baseline_pages(pages: &str) -> AppResult<()> {
     Ok(())
 }
 
-async fn enqueue_baseline_job(
-    state: &AppState,
-    target: &Map<String, Value>,
-    pages: &str,
-) -> AppResult<Option<Value>> {
-    let Some(target_id) = target.get("id").and_then(Value::as_i64) else {
-        return Ok(None);
-    };
-    let label_name = target
-        .get("display_name")
-        .and_then(Value::as_str)
-        .filter(|name| !name.is_empty())
-        .or_else(|| target.get("username").and_then(Value::as_str))
-        .unwrap_or("");
-    let target_type = target
-        .get("target_type")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let label = format!("初始化基线: {label_name} ({target_type})");
-    let mut params = Map::new();
-    params.insert("target_id".to_owned(), Value::from(target_id));
-    params.insert("pages".to_owned(), Value::String(pages.to_owned()));
-    state
-        .enqueue_job("baseline_sync", &label, params, "manual")
-        .await
-}
-
 fn target_json(target: &Map<String, Value>) -> Value {
     let mut attached = attach_avatar_cache_url(target);
     // Upsert outcome markers are internal to the request and never serialized.
@@ -1074,15 +1047,11 @@ pub async fn sync_baseline(
     let query = parse_query(raw_query.as_deref());
     let pages = query_get(&query, "pages").unwrap_or("").to_owned();
     validate_baseline_pages(&pages)?;
-    let Some(target) = state.repo.get_target(target_id).await? else {
-        return Err(AppError::NotFound("目标不存在".to_owned()));
-    };
-    state
-        .repo
-        .mark_unchecked_target_baseline_pending(target_id)
+    let (job, reused) = state
+        .tasks
+        .enqueue_existing_target_baseline(target_id, pages)
         .await?;
-    let job = enqueue_baseline_job(&state, &target, &pages).await?;
-    Ok(Json(json!({"job": job})))
+    Ok(Json(json!({"job": job, "reused": reused})))
 }
 
 pub async fn run_update(State(state): State<AppState>, body: Bytes) -> AppResult<Json<Value>> {
