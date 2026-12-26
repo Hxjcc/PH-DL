@@ -429,6 +429,27 @@ test('resolveJobVisual target lookup cache reflects refreshed target arrays', ()
   assert.equal(resolveJobVisual(job, targetsV2).title, 'Alice V2')
 })
 
+test('upload phase distinguishes sending, verifying and queued work without counting finished entries', () => {
+  const job = { ...makeJob(43, 'running', { auto_upload: true }), total_items: 3, done_items: 3 }
+  const metrics = (phase: string) => computeJobLiveMetrics(job, {
+    1: { job_id: job.id, item_id: 1, phase, bytes_total: 100, bytes_downloaded: 50 },
+  })
+  assert.equal(metrics('uploading').phaseText, '正在上传 1 个视频')
+  assert.equal(metrics('verifying').phaseText, '正在校验 1 个已上传视频')
+  assert.equal(metrics('queued').phaseText, '1 个视频等待上传')
+  const mixed = computeJobLiveMetrics(job, {
+    1: { job_id: job.id, item_id: 1, phase: 'uploading' },
+    2: { job_id: job.id, item_id: 2, phase: 'verifying' },
+    3: { job_id: job.id, item_id: 3, phase: 'queued' },
+  }, { uploading: 3 })
+  assert.equal(mixed.phaseText, '云端上传 (1) · 上传校验 (1) · 等待上传 (1)')
+  assert.equal(mixed.uploadingCount, 3)
+  const detail = computeJobLiveMetrics(job, { 1: { job_id: job.id, item_id: 1, phase: 'uploading', speed_bps: 100 } },
+    [{ id: 1, status: 'done' }, { id: 2, status: 'uploading', progress_phase: 'verifying' }])
+  assert.equal(detail.phaseText, '正在校验 1 个已上传视频')
+  assert.equal(detail.uploadSpeedBps, 0)
+})
+
 test('computeJobLiveMetrics separates download and upload speeds by progress phase', () => {
   const job = { id: 42, kind: 'manual_target', status: 'running', total_items: 10, done_items: 2 } satisfies Partial<JobRecord>
   const liveProgress = {

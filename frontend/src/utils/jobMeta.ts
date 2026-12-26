@@ -552,6 +552,8 @@ export function computeJobLiveMetrics(
   let liveDlCount = 0
   let liveRemuxCount = 0
   let liveUpCount = 0
+  let verifyingCount = 0
+  let queuedUploadCount = 0
   const itemStatusById = Array.isArray(jobItemsOrCounts) && jobItemsOrCounts.length > 0
     ? new Map(jobItemsOrCounts.map((it) => [it.id, it.status]))
     : null
@@ -563,12 +565,12 @@ export function computeJobLiveMetrics(
       const spd = Number(prog.speed_bps || 0)
       const knownStatus = prog.item_id != null ? itemStatusById?.get(Number(prog.item_id)) : undefined
       if (phase === 'uploading' || phase === 'verifying' || phase === 'queued') {
+        if (knownStatus === 'done' || knownStatus === 'skipped' || knownStatus === 'failed' || knownStatus === 'cancelled') continue
         liveUpCount += 1
+        if (phase === 'verifying') verifyingCount += 1
+        if (phase === 'queued') queuedUploadCount += 1
         if (spd > 0) {
           uploadSpeedBps += spd
-        }
-        if (knownStatus === 'done' || knownStatus === 'skipped' || knownStatus === 'failed') {
-          continue
         }
         if (phase === 'verifying') {
           uploadFractional += 0.95
@@ -627,7 +629,13 @@ export function computeJobLiveMetrics(
         if (job?.kind !== 'enrich_metadata') iUploaded += 1
       } else if (it.status === 'downloaded' || it.status === 'uploading') {
         iDone += 1
-        if (it.status === 'uploading') uploadingCount += 1
+        if (it.status === 'uploading') {
+          uploadingCount += 1
+          if (!liveProgressMap?.[it.id]) {
+            if (it.progress_phase === 'verifying') verifyingCount += 1
+            if (it.progress_phase === 'queued') queuedUploadCount += 1
+          }
+        }
       } else if (it.status === 'remuxing') {
         remuxingCount += 1
       } else if (it.status === 'downloading') {
@@ -808,15 +816,23 @@ export function computeJobLiveMetrics(
       const parts = []
       if (downloadingCount > 0) parts.push(`下载 (${downloadingCount})`)
       if (remuxingCount > 0) parts.push(`封装 MP4 (${remuxingCount})`)
-      if (uploadingCount > 0) parts.push(`云端上传 (${uploadingCount})`)
+      const sendingCount = Math.max(0, uploadingCount - verifyingCount - queuedUploadCount)
+      if (sendingCount > 0) parts.push(`云端上传 (${sendingCount})`)
+      if (verifyingCount > 0) parts.push(`上传校验 (${verifyingCount})`)
+      if (queuedUploadCount > 0) parts.push(`等待上传 (${queuedUploadCount})`)
       if (parts.length > 1) {
-        phaseText = `正在并发${parts.join(' · ')}`
+        const prefix = downloadingCount > 0 || remuxingCount > 0 ? '正在并发' : ''
+        phaseText = prefix + parts.join(' · ')
       } else if (downloadingCount > 0) {
         phaseText = `正在下载 ${downloadingCount} 个视频`
       } else if (remuxingCount > 0) {
         phaseText = `正在封装 MP4 (${remuxingCount} 个视频)...`
+      } else if (verifyingCount > 0) {
+        phaseText = `正在校验 ${verifyingCount} 个已上传视频`
+      } else if (queuedUploadCount > 0) {
+        phaseText = `${queuedUploadCount} 个视频等待上传`
       } else {
-        phaseText = `正在校验上传 ${uploadingCount} 个视频至云端...`
+        phaseText = `正在上传 ${sendingCount} 个视频`
       }
     } else {
       phaseText = '正在准备下载队列...'

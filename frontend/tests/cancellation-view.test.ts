@@ -32,6 +32,46 @@ test('a cancelling job renders an amber stopping pill, disabled action and quiet
   assert.equal(jobStatusMeta('cancelling').label, '停止中')
 })
 
+test('upload-only job shows upload speed and progress without a disk or download badge at any waterline', async () => {
+  const pinia = createPinia()
+  const store = useAppStore(pinia)
+  const job = { ...makeJob(42, 'running', { auto_upload: true }), total_items: 6, done_items: 6 }
+  for (let id = 1; id <= 6; id++) {
+    store.liveProgress[id] = {
+      item_id: id, job_id: job.id, phase: 'uploading', bytes_downloaded: 74, bytes_total: 1000, speed_bps: 117 * 1024 ** 2 / 6,
+    }
+  }
+  for (const level of ['green', 'yellow', 'orange', 'red'] as const) {
+    store.schedulerStatus[job.id] = {
+      job_id: job.id, level, free_bytes: 10.4 * 1024 ** 3, waiting_for_space: 0,
+      active_downloads: 0, allowed_downloads: 2, max_downloads: 4,
+    }
+    const html = await renderToString(createSSRApp(JobCard, { job }).use(pinia))
+    assert.match(html, /正在上传 6 个视频/)
+    assert.match(html, /117 MB\/s/)
+    assert.match(html, /72\.2%/)
+    assert.doesNotMatch(html, /下载 0\/|磁盘收紧|磁盘紧张|磁盘余量低|等待上传释放空间|余量 10\.4 GB/)
+    assert.equal(store.schedulerStatus[job.id]?.free_bytes, 10.4 * 1024 ** 3)
+  }
+})
+
+test('disk badge keeps real waits at zero downloads and distinguishes active throttling', async () => {
+  const pinia = createPinia()
+  const store = useAppStore(pinia)
+  const job = { ...makeJob(43, 'running', { auto_upload: true }), total_items: 8, done_items: 6 }
+  const render = async (active: number, waiting: number, limit = 2) => {
+    store.schedulerStatus[job.id] = {
+      job_id: job.id, level: 'yellow', free_bytes: 10.4 * 1024 ** 3,
+      active_downloads: active, allowed_downloads: limit, max_downloads: 4, waiting_for_space: waiting,
+    }
+    return renderToString(createSSRApp(JobCard, { job }).use(pinia))
+  }
+  assert.match(await render(0, 1), /等待上传释放空间/)
+  assert.match(await render(1, 0), /磁盘收紧 10\.4 GB · 下载 1\/2/)
+  assert.doesNotMatch(await render(1, 0, 4), /磁盘收紧/)
+  assert.doesNotMatch(await render(0, 0), /磁盘收紧|下载 0\//)
+})
+
 test('job detail renders routine cancellation notes neutrally and real errors in warning colors', async () => {
   const pinia = createPinia()
   const store = useAppStore(pinia)

@@ -367,13 +367,18 @@ const schedulerChip = computed(() => {
   if (!tracksLiveProgress.value) return null
   const st = store.schedulerStatus[props.job.id]
   if (!st || typeof st !== 'object') return null
+  // The scheduler keeps reporting disk space while uploads drain. The job
+  // badge describes download activity, not the machine's free-space level.
+  const active = st.active_downloads ?? liveMetrics.value.downloadingCount
+  const waiting = Number(st.waiting_for_space || 0)
+  if (active <= 0 && waiting <= 0) return null
   const level = String(st.level || 'green')
   const freeText = st.free_bytes > 0 ? formatBytes(st.free_bytes) : '0 B'
-  const waiting = Number(st.waiting_for_space || 0)
-  const dlInfo = `下载 ${st.active_downloads ?? 0}/${st.allowed_downloads ?? st.max_downloads ?? 0}`
+  const limit = st.allowed_downloads ?? st.max_downloads ?? 0
+  const dlInfo = limit > 0 ? `下载 ${active}/${limit}` : `下载 ${active} 个`
   if (waiting > 0 || level === 'red') {
     return {
-      text: `等待上传释放空间 · 余量 ${freeText}`,
+      text: waiting > 0 ? `等待上传释放空间 · 余量 ${freeText}` : `磁盘余量低 ${freeText} · ${dlInfo}`,
       toneClass: 'border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300',
       dotClass: 'bg-red-500',
     }
@@ -385,7 +390,7 @@ const schedulerChip = computed(() => {
       dotClass: 'bg-orange-500',
     }
   }
-  if (level === 'yellow') {
+  if (level === 'yellow' && (st.max_downloads == null || limit < st.max_downloads)) {
     return {
       text: `磁盘收紧 ${freeText} · ${dlInfo}`,
       toneClass: 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300',

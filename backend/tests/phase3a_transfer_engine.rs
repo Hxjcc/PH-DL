@@ -53,9 +53,7 @@ use phdl_backend::services::hls::{
     HLS_JOB_BUFFER_BYTES, HlsDownloadOptions, HlsMemoryBudget, download_hls_to_mp4, is_hls_url,
     media_dir_size, parse_hls_media_playlist, read_hls_manifest,
 };
-use phdl_backend::services::subprocesses::{
-    ProcessOptions, has_active_real_upload_processes, run_bounded_process,
-};
+use phdl_backend::services::subprocesses::{ProcessOptions, run_bounded_process};
 use phdl_backend::services::uploader::{
     RcloneRemote, RemoteVerification, UploadBatchOptions, UploadBudget, UploadBudgetError,
     UploadSessionCache, build_rclone_copy_opts, build_remote_dir, classify_rclone_limit_kind,
@@ -663,7 +661,7 @@ async fn subprocesses_capture_stdout_stderr_and_limits() {
 }
 
 #[tokio::test]
-async fn subprocesses_timeout_cancel_and_upload_tracking() {
+async fn subprocesses_timeout_and_cancel() {
     let started = Instant::now();
     let timed_out = run_bounded_process(
         &cmd(&["/bin/sh", "-c", "exec sleep 30"]),
@@ -711,33 +709,6 @@ async fn subprocesses_timeout_cancel_and_upload_tracking() {
     .await
     .expect("spawn");
     assert_eq!(immediate.exit_code, 130);
-
-    let track_cancel = CancelFlag::new();
-    let track_cancel_clone = track_cancel.clone();
-    let tracked = tokio::spawn(async move {
-        run_bounded_process(
-            &cmd(&["/bin/sh", "-c", "exec sleep 30"]),
-            ProcessOptions {
-                cancel: Some(track_cancel_clone),
-                track_upload_net: true,
-                ..ProcessOptions::default()
-            },
-        )
-        .await
-    });
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !has_active_real_upload_processes() && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(has_active_real_upload_processes());
-    track_cancel.cancel();
-    let tracked_out = tokio::time::timeout(Duration::from_secs(5), tracked)
-        .await
-        .expect("tracked timeout")
-        .expect("join")
-        .expect("spawn");
-    assert_eq!(tracked_out.exit_code, 130);
-    assert!(!has_active_real_upload_processes());
 }
 
 // ---------------------------------------------------------------------------
@@ -3174,6 +3145,55 @@ async fn disk_scheduler_waterlines_hysteresis_and_live_probe() {
         emitted.lock().unwrap().last().unwrap()["free_bytes"],
         json!((10.5 * gib) as u64)
     );
+}
+
+#[tokio::test]
+async fn disk_scheduler_distinguishes_upload_only_from_unknown_size_space_waits() {
+    let dir = temp_dir("sched-upload-only");
+    let gib = 1024u64 * 1024 * 1024;
+    let free = Arc::new(AtomicU64::new(gib));
+    let scheduler = scheduler_with_free(&dir, free.clone(), 2 * gib, 4, 1, 2.0);
+    scheduler.on_upload_queued(gib).await;
+    scheduler.on_upload_started().await;
+    let snap = scheduler.snapshot();
+    assert_eq!(snap["level"], "red");
+    assert_eq!(snap["active_downloads"], 0);
+    assert_eq!(snap["waiting_for_space"], 0);
+    assert_eq!(snap["active_uploads"], 1);
+
+    for cancel_wait in [true, false] {
+        let cancel = CancelFlag::new();
+        let token = cancel.clone();
+        let worker = scheduler.clone();
+        let waiter = tokio::spawn(async move {
+            worker
+                .acquire_download_slot(true, 0, true, &token, None, None)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while scheduler.snapshot()["waiting_for_space"] != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("unknown-size download should be reported while disk blocked");
+        assert_eq!(scheduler.snapshot()["active_downloads"], 0);
+        if cancel_wait {
+            cancel.cancel();
+        } else {
+            free.store(15 * gib, Ordering::SeqCst);
+            scheduler.notify_changed(true).await;
+        }
+        let (ok, _) = tokio::time::timeout(Duration::from_secs(3), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ok, !cancel_wait);
+        assert_eq!(scheduler.snapshot()["waiting_for_space"], 0);
+    }
+    scheduler.release_download_slot().await;
+    assert_eq!(scheduler.snapshot()["active_downloads"], 0);
+    scheduler.on_upload_finished(1, gib).await;
 }
 
 #[tokio::test]

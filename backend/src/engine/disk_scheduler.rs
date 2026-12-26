@@ -109,6 +109,9 @@ struct DiskSchedulerState {
     pending_upload_bytes: u64,
     avg_video_bytes: u64,
     waiting_large: Vec<u64>,
+    // Size-unknown downloads can also be paused by the red waterline. Count
+    // them for telemetry only, never as large-file priority reservations.
+    waiting_unknown: usize,
     waterline_level: WaterlineLevel,
     sampled_at: Option<Instant>,
     sampled_free: u64,
@@ -136,13 +139,13 @@ pub struct AdaptiveDiskScheduler {
     inner: Arc<AdaptiveDiskSchedulerInner>,
 }
 
-struct RegisteredLargeGuard {
+struct SpaceWaitGuard {
     scheduler: AdaptiveDiskScheduler,
     req: u64,
     active: bool,
 }
 
-impl RegisteredLargeGuard {
+impl SpaceWaitGuard {
     fn new(scheduler: AdaptiveDiskScheduler, req: u64) -> Self {
         Self {
             scheduler,
@@ -150,26 +153,41 @@ impl RegisteredLargeGuard {
             active: false,
         }
     }
+
+    fn register(&mut self, state: &mut DiskSchedulerState) {
+        if self.active {
+            return;
+        }
+        if self.req == 0 {
+            state.waiting_unknown += 1;
+        } else {
+            state.waiting_large.push(self.req);
+        }
+        self.active = true;
+    }
+
+    fn clear(&mut self, state: &mut DiskSchedulerState) {
+        if !self.active {
+            return;
+        }
+        if self.req == 0 {
+            state.waiting_unknown -= 1;
+        } else if let Some(index) = state.waiting_large.iter().position(|req| *req == self.req) {
+            state.waiting_large.remove(index);
+        }
+        self.active = false;
+    }
 }
 
-impl Drop for RegisteredLargeGuard {
+impl Drop for SpaceWaitGuard {
     fn drop(&mut self) {
         if !self.active {
             return;
         }
-        {
-            let mut state = self
-                .scheduler
-                .inner
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(index) = state.waiting_large.iter().position(|req| *req == self.req) {
-                state.waiting_large.remove(index);
-            }
-        }
-        self.scheduler.inner.notify.notify_waiters();
-        self.scheduler.emit_status(false);
+        let scheduler = self.scheduler.clone();
+        self.clear(&mut scheduler.lock_state());
+        scheduler.inner.notify.notify_waiters();
+        scheduler.emit_status(false);
     }
 }
 
@@ -211,6 +229,7 @@ impl AdaptiveDiskScheduler {
                     pending_upload_bytes: 0,
                     avg_video_bytes: Self::DEFAULT_EST_VIDEO_BYTES,
                     waiting_large: Vec::new(),
+                    waiting_unknown: 0,
                     waterline_level: WaterlineLevel::Green,
                     sampled_at: None,
                     sampled_free: 0,
@@ -373,23 +392,33 @@ impl AdaptiveDiskScheduler {
 
     pub fn snapshot_with_sampled_free(&self, sampled_free: Option<u64>) -> Value {
         let (level, allowed, free, headroom) = self.compute_waterline(sampled_free);
-        let (active_downloads, active_uploads, pending_count, pending_bytes, waiting_large) = {
+        let (
+            active_downloads,
+            active_uploads,
+            pending_count,
+            pending_bytes,
+            has_large_waiter,
+            waiting_for_space,
+        ) = {
             let state = self.lock_state();
+            let large = state
+                .waiting_large
+                .iter()
+                .filter(|req| headroom < **req as i128)
+                .count();
+            let unknown = if level == "red" {
+                state.waiting_unknown
+            } else {
+                0
+            };
             (
                 state.active_downloads,
                 state.active_uploads,
                 state.pending_upload_count,
                 state.pending_upload_bytes,
-                state.waiting_large.clone(),
+                !state.waiting_large.is_empty(),
+                large + unknown,
             )
-        };
-        let waiting_for_space = if self.inner.keep_free_bytes > 0 {
-            waiting_large
-                .iter()
-                .filter(|req| headroom < **req as i128)
-                .count()
-        } else {
-            0
         };
         let mut map = Map::new();
         map.insert("level".to_owned(), Value::String(level.clone()));
@@ -424,7 +453,7 @@ impl AdaptiveDiskScheduler {
         );
         map.insert(
             "prefer_largest_upload".to_owned(),
-            Value::Bool(!waiting_large.is_empty() || level != "green"),
+            Value::Bool(has_large_waiter || level != "green"),
         );
         Value::Object(map)
     }
@@ -440,7 +469,7 @@ impl AdaptiveDiskScheduler {
                 state.active_downloads,
                 state.active_uploads,
                 state.pending_upload_count,
-                state.waiting_large.len(),
+                state.waiting_large.len() + state.waiting_unknown,
             );
             if !force
                 && state.last_signature == Some(signature)
@@ -541,7 +570,7 @@ impl AdaptiveDiskScheduler {
             }
         }
         let mut logged_wait = false;
-        let mut large_guard = RegisteredLargeGuard::new(self.clone(), req);
+        let mut space_wait = SpaceWaitGuard::new(self.clone(), req);
         loop {
             if cancel_event.is_cancelled() {
                 return (false, "已取消".to_owned());
@@ -553,6 +582,7 @@ impl AdaptiveDiskScheduler {
             if is_hls && req == 0 && self.inner.keep_free_bytes > 0 && level != "green" {
                 allowed = allowed.min(1);
             }
+            let was_waiting_for_space = space_wait.active;
             let outcome: AcquireOutcome = {
                 let mut state = self.lock_state();
                 let too_many_pending =
@@ -565,9 +595,10 @@ impl AdaptiveDiskScheduler {
                 if level == "red" && headroom > 0 && no_releasable_work {
                     effective_allowed = 1;
                 }
-                if space_blocked && !large_guard.active {
-                    state.waiting_large.push(req);
-                    large_guard.active = true;
+                if space_blocked || (req == 0 && effective_allowed == 0 && !no_releasable_work) {
+                    space_wait.register(&mut state);
+                } else if req == 0 {
+                    space_wait.clear(&mut state);
                 }
                 let blocked_by_large_waiter = !state.waiting_large.is_empty() && req == 0;
                 let fits = if req > 0 {
@@ -581,14 +612,7 @@ impl AdaptiveDiskScheduler {
                         && !too_many_pending
                 };
                 if fits {
-                    if large_guard.active {
-                        if let Some(index) =
-                            state.waiting_large.iter().position(|value| *value == req)
-                        {
-                            state.waiting_large.remove(index);
-                        }
-                        large_guard.active = false;
-                    }
+                    space_wait.clear(&mut state);
                     state.active_downloads += 1;
                     AcquireOutcome::Fits
                 } else if no_releasable_work && self.inner.keep_free_bytes > 0 {
@@ -666,6 +690,10 @@ impl AdaptiveDiskScheduler {
                         if space_blocked || level != "green" || too_many_pending {
                             self.emit_status(true);
                         }
+                    } else if was_waiting_for_space != space_wait.active {
+                        // A queue wait can turn into a disk wait, or vice versa,
+                        // without any slot changing hands.
+                        self.emit_status(true);
                     }
                     tokio::select! {
                         _ = &mut notified => {},
